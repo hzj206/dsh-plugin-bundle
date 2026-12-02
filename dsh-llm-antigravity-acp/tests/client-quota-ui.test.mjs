@@ -3571,3 +3571,59 @@ test('Both usage surfaces offer an unfiltered All range that asks the ledger wit
   assert.equal(findAll(card(), (n) => n.props && 'data-agy-usage-day' in n.props).length, 7)
   settingsView.unmount()
 })
+
+test('Console stylesheet defines DSH dark-theme luminous tokens and UsageTabPanel cross-highlights models across mix strip, chart, and list', async () => {
+  const { registered, mount, document } = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      status: async () => usageStatus(),
+      quota: async () => ({
+        status: 'ok', updatedAt: new Date(FIXED_NOW).toISOString(), accountId: 'default', accountLabel: 'This Mac',
+        groups: [{ kind: 'gemini', name: 'Gemini Models', description: '', buckets: [
+          { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remainingFraction: 0.86, resetTime: isoAfterHours(100) },
+        ] }],
+      }),
+      usageStats: async (request) => usageSnapshot(request),
+    },
+  })
+
+  // Mount the pill so ensureStyles() injects the stylesheet into the sandbox document.
+  const slot = registered.get('conversation.input.right')
+  const view = mount(slot.Component, slot.meta.inject('session-xhighlight'))
+  await flush()
+
+  const bundleSource = readFileSync(libClientPath, 'utf8')
+  assert.match(bundleSource, /body\[data-ds-dark-theme\]/, 'dark-theme tokens target DSH body[data-ds-dark-theme]')
+  assert.match(bundleSource, /--aui-text-warn:#fcd34d/, 'dark warning text is luminous gold instead of dark orange')
+  assert.match(bundleSource, /--aui-text-live:#f9a8d4/, 'dark live badge text is luminous pink instead of dark magenta')
+  assert.match(bundleSource, /--aui-text-ultra:#d8b4fe/, 'dark ULTRA badge text is luminous lavender instead of dark violet')
+
+  // Open popover and switch to Usage tab.
+  findOne(view.tree, (n) => n.tag === 'button').props.onClick()
+  await flush()
+  findOne(view.tree, (n) => n.props && n.props['data-agy-seg'] === 'pill-tab:usage').props.onClick()
+  await flush()
+
+  const panel = () => findOne(view.tree, (n) => n.props && n.props.className === 'dsh-agy-usage-pill')
+  const mixSegs = () => findAll(panel(), (n) => n.props && n.props.className === 'dsh-agy-u-mix-seg')
+  assert.equal(mixSegs().length, 2, 'hero card renders the stacked proportion mix strip')
+
+  // Hovering the first mix segment highlights Hydrogen and dims Neon across list and daily bars.
+  mixSegs()[0].props.onPointerEnter()
+  await flush()
+  assert.equal(mixSegs()[0].props['data-active'], 'true')
+  assert.equal(mixSegs()[1].props['data-dimmed'], 'true')
+  const hoverPill = findOne(panel(), (n) => n.props && n.props.className === 'dsh-agy-u-hover-pill')
+  assert.ok(hoverPill, 'hovering a model displays its inline hero preview pill')
+  assert.match(textOf(hoverPill), /8\.8K/)
+  const neonRow = findOne(panel(), (n) => n.props && n.props['data-agy-usage-model'] === 'gemini-4-neon')
+  assert.equal(neonRow.props['data-dimmed'], 'true')
+  const neonSeg = findOne(panel(), (n) => n.props && n.props.className === 'dsh-agy-usage-seg' && n.props.style.background === '#3b82f6')
+  assert.equal(neonSeg.props['data-dimmed'], 'true', 'non-matching daily chart segments dim during cross-highlight')
+
+  // Leaving clears cross-highlight state.
+  mixSegs()[0].props.onPointerLeave()
+  await flush()
+  assert.equal(findOne(panel(), (n) => n.props && n.props.className === 'dsh-agy-u-hover-pill'), null)
+  view.unmount()
+})
