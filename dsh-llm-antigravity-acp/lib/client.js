@@ -1284,7 +1284,193 @@ window.__ModuleLoader__.load({
       '.dsh-agy-seg-item:focus-visible{outline:none;box-shadow:0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4176e6))}',
       '.dsh-agy-seg-item-active,.dsh-agy-seg-item-active:hover:not(:disabled){background:var(--dsw-alias-bg-layer-3, color-mix(in srgb, currentColor 14%, transparent));color:var(--dsw-alias-label-primary, currentColor);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.14),inset 0 0 0 .5px color-mix(in srgb, currentColor 10%, transparent)}',
       '@media(pointer:coarse){.dsh-agy-seg-item{min-height:26px;padding:3px 11px}.dsh-agy-u-step,.agy-icon-btn{min-height:28px}}',
-      '@media(prefers-reduced-motion:reduce){.dsh-agy-usage-stack,.dsh-agy-usage-share-fill{animation:none}.dsh-agy-usage-detail,.dsh-agy-usage-col,.dsh-agy-seg-item,.agy-icon-btn{transition:none}.agy-icon-btn[data-busy=\"true\"]>svg{animation-duration:1.6s}}'
+      '@media(prefers-reduced-motion:reduce){.dsh-agy-usage-stack,.dsh-agy-usage-share-fill{animation:none}.dsh-agy-usage-detail,.dsh-agy-usage-col,.dsh-agy-seg-item,.agy-icon-btn{transition:none}.agy-icon-btn[data-busy=\"true\"]>svg{animation-duration:1.6s}}',
+
+      // ══════════════════════════════════════════════════════════════════════════
+      // affectUI console — authoritative layer (ported from affectUI items:
+      // usage-meter, metering-chart, compact-breakdown, segmented-control).
+      // Declared last so it wins over the earlier drafts of these selectors.
+      // ══════════════════════════════════════════════════════════════════════════
+      '.agy-console{--aui-radius:10px;--aui-radius-sm:7px;--aui-radius-lg:16px;--aui-ease:cubic-bezier(.22,1,.36,1);--aui-accent:#5e5cff;--aui-ink:var(--dsw-alias-label-primary,#1b1f24);--aui-muted:var(--dsw-alias-label-secondary,#4d5560);--aui-placeholder:var(--dsw-alias-label-tertiary,#78818d);--aui-surface:var(--dsw-alias-bg-layer-2,#fff);--aui-subtle:color-mix(in srgb,currentColor 5.5%,transparent);--aui-border:color-mix(in srgb,currentColor 11%,transparent);--aui-border-strong:color-mix(in srgb,currentColor 22%,transparent);--aui-primary:var(--dsw-alias-state-business-primary,#4f46e5);--aui-focus:var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4f46e5));--aui-blue:#3b82f6;--aui-cyan:#06b6d4;--aui-teal:#14b8a6;--aui-green:#10b981;--aui-amber:#f59e0b;--aui-orange:#f97316;--aui-red:#ef4444;--aui-purple:#8b5cf6;--aui-pink:#ec4899;--aui-lilac:#a78bfa;--aui-mauve:#d18ee8;display:flex;flex-direction:column;gap:13px;min-width:0;white-space:normal;text-align:left;color:var(--aui-ink)}',
+      '.agy-console *::selection{background:color-mix(in srgb,var(--aui-accent) 26%,transparent)}',
+      // ── head: title + quiet line, tab tray, icon action ─────────────────────
+      '.agy-console-head{display:flex;align-items:center;gap:9px;min-width:0}',
+      '.agy-console-heading{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto}',
+      '.agy-console-title{font-size:13px;font-weight:600;line-height:18px;letter-spacing:-.01em;color:var(--aui-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.agy-console-sub{font-size:10.5px;line-height:14px;color:var(--aui-placeholder);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.agy-console-body{display:flex;flex-direction:column;gap:12px;min-width:0}',
+      '.agy-icon-btn{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;width:26px;height:26px;padding:0;border:0.5px solid var(--aui-border);border-radius:8px;background:transparent;color:var(--aui-muted);font:inherit;cursor:pointer;transition:background 120ms ease,color 120ms ease,border-color 120ms ease,transform 120ms ease}',
+      '@media(hover:hover){.agy-icon-btn:hover:not(:disabled){background:var(--aui-subtle);color:var(--aui-ink);border-color:var(--aui-border-strong)}}',
+      '.agy-icon-btn:active:not(:disabled){transform:scale(.94)}',
+      '.agy-icon-btn:disabled{opacity:.5;cursor:default}',
+      '.agy-icon-btn:focus-visible{outline:none;box-shadow:0 0 0 2px var(--aui-focus)}',
+      '.agy-icon-btn[data-busy="true"]>svg{animation:agy-spin .9s linear infinite}',
+      '@keyframes agy-spin{to{transform:rotate(360deg)}}',
+      // ── segmented control: gray tray, raised pill that glides ───────────────
+      '.agy-seg{position:relative;display:inline-flex;align-items:stretch;box-sizing:border-box;padding:2px;border-radius:999px;background:color-mix(in srgb,currentColor 6%,transparent);border:0.5px solid var(--aui-border);max-width:100%;flex:0 0 auto}',
+      '.agy-seg-track{position:relative;display:flex;align-items:stretch;min-width:0}',
+      // The pill is one element sized 1/n and translated by whole pills: no measuring.
+      '.agy-seg-pill{position:absolute;top:0;bottom:0;left:0;border-radius:999px;background:var(--aui-surface);box-shadow:0 1px 2px rgba(0,0,0,.16),0 0 0 .5px color-mix(in srgb,currentColor 9%,transparent);transition:transform 200ms var(--aui-ease),width 200ms var(--aui-ease);pointer-events:none;z-index:0}',
+      '.agy-seg-btn{position:relative;z-index:1;box-sizing:border-box;flex:1 0 auto;min-height:23px;padding:0 10px;border:0;border-radius:999px;background:transparent;color:var(--aui-muted);font:inherit;font-size:11px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;transition:color 140ms ease,opacity 140ms ease;display:inline-flex;align-items:center;justify-content:center;gap:5px}',
+      '@media(hover:hover){.agy-seg-btn:hover:not(:disabled):not([aria-checked="true"]):not([aria-selected="true"]){color:var(--aui-ink)}}',
+      '.agy-seg-btn[aria-checked="true"],.agy-seg-btn[aria-selected="true"]{color:var(--aui-ink);font-weight:600}',
+      '.agy-seg-btn:disabled{opacity:.45;cursor:default}',
+      '.agy-seg-btn:focus-visible{outline:none;box-shadow:0 0 0 2px var(--aui-focus)}',
+      '.agy-seg-btn:active:not(:disabled){transform:scale(.97)}',
+      '.agy-seg-count{font-variant-numeric:tabular-nums;font-size:10px;padding:0 4px;border-radius:999px;background:color-mix(in srgb,currentColor 10%,transparent)}',
+      '.agy-seg-sm .agy-seg-btn{min-height:21px;padding:0 8px;font-size:10.5px}',
+      // ── usage meter: stacked credits bar + thin limit rows ──────────────────
+      '.agy-meter{display:flex;flex-direction:column;gap:9px;padding:12px 13px 11px;border-radius:var(--aui-radius-lg);background:color-mix(in srgb,currentColor 4%,transparent);border:0.5px solid var(--aui-border)}',
+      '.agy-meter-top{display:flex;align-items:baseline;justify-content:space-between;gap:10px;min-width:0}',
+      '.agy-meter-label{font-size:11px;font-weight:500;color:var(--aui-muted);white-space:nowrap}',
+      '.agy-meter-reset{font-size:10px;line-height:14px;color:var(--aui-placeholder);font-variant-numeric:tabular-nums;white-space:nowrap}',
+      '.agy-meter-main{display:flex;align-items:baseline;gap:7px;min-width:0}',
+      '.agy-meter-value{font-size:30px;font-weight:640;line-height:1;letter-spacing:-.035em;font-variant-numeric:tabular-nums;color:var(--aui-ink)}',
+      '.agy-meter-value[data-tone="low"]{color:var(--aui-red)}',
+      '.agy-meter-value[data-tone="mid"]{color:#b45309}',
+      '.agy-meter-unit{font-size:10.5px;color:var(--aui-placeholder)}',
+      '.agy-meter-note{display:inline-flex;align-items:center;gap:4px;margin-left:auto;padding:1px 7px;border-radius:999px;font-size:9.5px;line-height:15px;font-weight:600;letter-spacing:.01em;white-space:nowrap}',
+      '.agy-meter-note::before{content:"";width:5px;height:5px;border-radius:999px;background:currentColor}',
+      '.agy-meter-note[data-tone="low"]{background:color-mix(in srgb,var(--aui-red) 13%,transparent);color:var(--aui-red)}',
+      '.agy-meter-note[data-tone="mid"]{background:color-mix(in srgb,var(--aui-amber) 16%,transparent);color:#8a5a00}',
+      // The credits bar: segments glide to new widths, fills from zero on first view
+      '.agy-meter-bar{display:flex;gap:2px;width:100%;height:9px;border-radius:999px;overflow:hidden;background:color-mix(in srgb,currentColor 8%,transparent)}',
+      '.agy-meter-fill{display:block;height:100%;border-radius:999px;transform-origin:left;animation:agy-fill 620ms var(--aui-ease) backwards;transition:width 420ms var(--aui-ease)}',
+      '@keyframes agy-fill{from{transform:scaleX(0);opacity:.5}to{transform:scaleX(1);opacity:1}}',
+      '.agy-meter-fill[data-tone="low"]{background:linear-gradient(90deg,var(--aui-orange),var(--aui-red))}',
+      '.agy-meter-fill[data-tone="mid"]{background:linear-gradient(90deg,var(--aui-green),var(--aui-amber))}',
+      '.agy-meter-fill[data-tone="ok"]{background:linear-gradient(90deg,var(--aui-teal),var(--aui-blue))}',
+      // Limit rows: label · thin track · value · reset
+      '.agy-meter-rows{display:flex;flex-direction:column;gap:1px;margin-top:1px}',
+      '.agy-meter-row{display:grid;grid-template-columns:auto minmax(46px,1fr) auto auto;align-items:center;gap:9px;padding:5px 11px;border-radius:9px;line-height:17px;transition:background 120ms ease}',
+      '@media(hover:hover){.agy-meter-row:hover{background:var(--aui-subtle)}}',
+      '.agy-meter-row-label{font-size:11px;color:var(--aui-muted);white-space:nowrap}',
+      '.agy-meter-row-value{font-size:11.5px;font-weight:600;font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap;color:var(--aui-ink)}',
+      '.agy-meter-row-reset{font-size:10px;color:var(--aui-placeholder);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap;min-width:52px}',
+      '.agy-meter-row[data-bucket-disabled="true"] .agy-meter-row-label{color:var(--aui-placeholder)}',
+      '.agy-meter-row[data-bucket-disabled="true"] .agy-meter-row-value{font-weight:500;color:var(--aui-placeholder)}',
+      '.agy-meter-track{display:block;height:5px;border-radius:999px;background:color-mix(in srgb,currentColor 10%,transparent);overflow:hidden;min-width:0}',
+      '.agy-meter-track>span{display:block;height:100%;border-radius:999px;transform-origin:left;animation:agy-fill 620ms var(--aui-ease) backwards;transition:width 420ms var(--aui-ease)}',
+      // paused window: striped track reads as "does not apply"
+      '.agy-meter-track[data-paused="true"]{background:repeating-linear-gradient(135deg,color-mix(in srgb,currentColor 9%,transparent) 0 3px,transparent 3px 6px)}',
+      // ── user / usage panel: hero totals, metering chart, breakdown ──────────
+      '.dsh-agy-u-hero{display:flex;flex-direction:column;gap:6px;padding:12px 13px 11px;border-radius:var(--aui-radius-lg);background:linear-gradient(180deg,color-mix(in srgb,var(--aui-accent) 7%,transparent),color-mix(in srgb,var(--aui-lilac) 4%,transparent));border:0.5px solid color-mix(in srgb,var(--aui-accent) 16%,transparent)}',
+      '.dsh-agy-u-hero-top{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}',
+      '.dsh-agy-u-hero-label{display:inline-flex;align-items:center;gap:5px;font-size:10px;letter-spacing:.07em;text-transform:uppercase;color:var(--aui-muted);white-space:nowrap}',
+      '.dsh-agy-u-hero-main{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;min-width:0}',
+      '.dsh-agy-u-hero-value{font-size:32px;font-weight:640;line-height:.98;letter-spacing:-.04em;font-variant-numeric:tabular-nums;color:var(--aui-ink)}',
+      '.dsh-agy-u-price{display:inline-flex;align-items:baseline;gap:2px;padding:1.5px 8px;border-radius:999px;font-size:10.5px;font-weight:650;font-variant-numeric:tabular-nums;background:color-mix(in srgb,var(--aui-green) 15%,transparent);color:#0f6b47;white-space:nowrap}',
+      '.dsh-agy-u-hero-sub{display:flex;flex-wrap:wrap;align-items:center;gap:2px 9px;font-size:10.5px;line-height:15px;font-variant-numeric:tabular-nums;color:var(--aui-placeholder)}',
+      '.dsh-agy-u-hero-sub b{font-weight:600;color:var(--aui-muted)}',
+      '.dsh-agy-u-hit{display:inline-flex;align-items:center;gap:4px;font-weight:600;color:var(--aui-muted)}',
+      '.dsh-agy-u-hit::before{content:"";width:5px;height:5px;border-radius:999px;background:var(--aui-teal)}',
+      '.dsh-agy-u-live{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border-radius:999px;background:color-mix(in srgb,var(--aui-pink) 14%,transparent);color:#b0246d;font-size:9.5px;font-weight:650;letter-spacing:.02em;white-space:nowrap}',
+      '.dsh-agy-u-live::before{content:"";width:5px;height:5px;border-radius:999px;background:var(--aui-pink);animation:agy-pulse 1.8s ease-in-out infinite}',
+      '@keyframes agy-pulse{0%,100%{opacity:1}50%{opacity:.35}}',
+      // ── metering chart: gradient bars, live bar, wave in ────────────────────
+      '.dsh-agy-usage-chart{position:relative;display:flex;flex-direction:column;min-width:0}',
+      '.dsh-agy-usage-bars{position:relative;display:flex;align-items:flex-end;gap:4px;height:66px;padding:0 1px}',
+      '.dsh-agy-usage-chart-compact .dsh-agy-usage-bars{height:58px}',
+      '.dsh-agy-usage-bars::after{content:"";position:absolute;left:0;right:0;bottom:0;height:1px;background:var(--aui-border);pointer-events:none}',
+      '.dsh-agy-usage-col{position:relative;display:flex;align-items:flex-end;justify-content:center;flex:1 1 0;min-width:0;height:100%;padding:0;border:0;border-radius:4px 4px 2px 2px;background:transparent;color:inherit;cursor:pointer;transition:background 120ms ease}',
+      '@media(hover:hover){.dsh-agy-usage-col:hover{background:color-mix(in srgb,var(--aui-accent) 9%,transparent)}}',
+      '.dsh-agy-usage-col:focus-visible{outline:none;box-shadow:0 0 0 2px var(--aui-focus);z-index:2}',
+      '.dsh-agy-usage-col[data-agy-inspected="true"]{background:color-mix(in srgb,var(--aui-accent) 12%,transparent)}',
+      '.dsh-agy-usage-col-out{opacity:.4}',
+      '.dsh-agy-usage-stack{position:relative;display:flex;flex-direction:column-reverse;width:100%;min-width:0;border-radius:3px 3px 1px 1px;overflow:hidden;transform-origin:bottom;animation:agy-rise 620ms var(--aui-ease) backwards}',
+      '@keyframes agy-rise{from{transform:scaleY(.04);opacity:.35}to{transform:scaleY(1);opacity:1}}',
+      '.dsh-agy-usage-seg{display:block;width:100%;flex-basis:0;transition:flex-grow 420ms var(--aui-ease)}',
+      '.dsh-agy-usage-stack::after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(180deg,rgba(255,255,255,.26),rgba(255,255,255,.04) 52%,rgba(0,0,0,.06))}',
+      '.dsh-agy-usage-seg+.dsh-agy-usage-seg{border-top:0.5px solid color-mix(in srgb,var(--aui-surface) 55%,transparent)}',
+      // today: accent fill + sheen that keeps running
+      '.dsh-agy-usage-col-live .dsh-agy-usage-stack{box-shadow:0 0 0 1px color-mix(in srgb,var(--aui-accent) 45%,transparent),0 3px 14px color-mix(in srgb,var(--aui-accent) 34%,transparent)}',
+      '.dsh-agy-usage-col-live .dsh-agy-usage-seg{background:var(--aui-accent)!important}',
+      '.dsh-agy-usage-sheen{position:absolute;inset:0;border-radius:inherit;pointer-events:none;background:linear-gradient(180deg,transparent,rgba(255,255,255,.5),transparent);transform:translateY(-100%);animation:agy-sheen 2.6s var(--aui-ease) infinite}',
+      '@keyframes agy-sheen{0%{transform:translateY(-100%)}55%,100%{transform:translateY(100%)}}',
+      '.dsh-agy-usage-labels{display:flex;justify-content:space-between;gap:4px;margin-top:5px;min-width:0}',
+      '.dsh-agy-usage-day-label{flex:0 0 auto;font-size:9.5px;line-height:13px;color:var(--aui-placeholder);font-variant-numeric:tabular-nums;white-space:nowrap}',
+      '.dsh-agy-usage-day-label-today{color:var(--aui-ink);font-weight:650}',
+      // tag that follows the pointed bar (chart only, never overflows the card)
+      '.dsh-agy-usage-tip{position:absolute;left:50%;bottom:calc(100% + 7px);transform:translate(-50%,4px);z-index:6;box-sizing:border-box;min-width:140px;max-width:230px;padding:7px 10px;border-radius:10px;background:var(--aui-ink);color:var(--aui-surface);box-shadow:0 8px 24px rgba(0,0,0,.24);font-size:10.5px;line-height:15px;white-space:normal;text-align:left;opacity:0;pointer-events:none;transition:opacity 130ms ease,transform 130ms ease}',
+      '.dsh-agy-usage-col:hover .dsh-agy-usage-tip,.dsh-agy-usage-col:focus-visible .dsh-agy-usage-tip,.dsh-agy-usage-col[data-agy-inspected="true"] .dsh-agy-usage-tip{opacity:1;transform:translate(-50%,0)}',
+      '.dsh-agy-usage-col-first .dsh-agy-usage-tip{left:0;transform:translate(0,4px)}',
+      '.dsh-agy-usage-col-first:hover .dsh-agy-usage-tip,.dsh-agy-usage-col-first:focus-visible .dsh-agy-usage-tip,.dsh-agy-usage-col-first[data-agy-inspected="true"] .dsh-agy-usage-tip{transform:translate(0,0)}',
+      '.dsh-agy-usage-col-last .dsh-agy-usage-tip{left:auto;right:0;transform:translate(0,4px)}',
+      '.dsh-agy-usage-col-last:hover .dsh-agy-usage-tip,.dsh-agy-usage-col-last:focus-visible .dsh-agy-usage-tip,.dsh-agy-usage-col-last[data-agy-inspected="true"] .dsh-agy-usage-tip{transform:translate(0,0)}',
+      '.dsh-agy-usage-tip-title{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-weight:650;margin-bottom:4px;font-variant-numeric:tabular-nums}',
+      '.dsh-agy-usage-tip-row{display:flex;align-items:center;gap:6px}',
+      '.dsh-agy-usage-tip-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.88}',
+      '.dsh-agy-usage-tip-val{font-variant-numeric:tabular-nums;font-weight:600}',
+      '.dsh-agy-usage-tip-pct{opacity:.7;font-variant-numeric:tabular-nums;min-width:30px;text-align:right}',
+      '.dsh-agy-usage-dot{display:inline-block;flex:0 0 auto;width:7px;height:7px;border-radius:999px}',
+      // in-flow readout under the compact plot
+      '.dsh-agy-u-reader{display:flex;align-items:center;gap:8px;margin-top:7px;min-width:0}',
+      '.dsh-agy-u-readout{flex:1 1 auto;min-width:0;font-size:10.5px;line-height:15px;color:var(--aui-placeholder);font-variant-numeric:tabular-nums;white-space:normal;overflow-wrap:anywhere}',
+      '.dsh-agy-u-readout b{font-weight:650;color:var(--aui-ink)}',
+      '.dsh-agy-u-segment-values{display:flex;flex-wrap:wrap;gap:1px 8px;margin-top:2px;font-size:10px;line-height:14px}',
+      '.dsh-agy-u-step{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;width:23px;height:23px;padding:0;border:0.5px solid var(--aui-border);border-radius:7px;background:transparent;color:var(--aui-muted);font:inherit;font-size:13px;line-height:1;cursor:pointer;transition:background 110ms ease,color 110ms ease,transform 110ms ease,opacity 110ms ease}',
+      '@media(hover:hover){.dsh-agy-u-step:hover:not(:disabled){background:var(--aui-subtle);color:var(--aui-ink)}}',
+      '.dsh-agy-u-step:active:not(:disabled){transform:scale(.93)}',
+      '.dsh-agy-u-step:disabled{opacity:.3;cursor:default}',
+      '.dsh-agy-u-step:focus-visible{outline:none;box-shadow:0 0 0 2px var(--aui-focus)}',
+      // ── compact breakdown: ranked rows, hover dims the rest ─────────────────
+      '.dsh-agy-usage-models{display:flex;flex-direction:column;min-width:0}',
+      '.dsh-agy-usage-models-compact{max-height:none;margin-top:0}',
+      '.dsh-agy-usage-model{min-width:0;border-top:0.5px solid color-mix(in srgb,currentColor 7%,transparent);transition:opacity 150ms ease}',
+      '.dsh-agy-usage-model:first-child{border-top:0}',
+      '.dsh-agy-usage-models:hover .dsh-agy-usage-model:not(:hover){opacity:.55}',
+      '.dsh-agy-usage-model-head{box-sizing:border-box;display:flex;align-items:center;gap:7px;width:100%;min-height:29px;padding:5px 3px;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;font-size:11.5px;line-height:17px;text-align:left;cursor:pointer;transition:background 110ms ease}',
+      '@media(hover:hover){.dsh-agy-usage-model-head:hover{background:var(--aui-subtle)}}',
+      '.dsh-agy-usage-model-head:focus-visible{outline:none;box-shadow:0 0 0 2px var(--aui-focus)}',
+      '.dsh-agy-usage-model-rank{flex:0 0 auto;min-width:12px;text-align:right;font-size:9.5px;font-variant-numeric:tabular-nums;color:var(--aui-placeholder)}',
+      '.dsh-agy-usage-model-name{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--aui-ink)}',
+      '.dsh-agy-usage-model-share{flex:1 1 26px;min-width:26px;height:3px;border-radius:999px;background:color-mix(in srgb,currentColor 9%,transparent);overflow:hidden}',
+      '.dsh-agy-usage-share-fill{display:block;height:100%;border-radius:999px;transform-origin:left;animation:agy-grow-x 560ms var(--aui-ease) backwards;transition:width 420ms var(--aui-ease)}',
+      '@keyframes agy-grow-x{from{transform:scaleX(0)}to{transform:scaleX(1)}}',
+      '.dsh-agy-usage-model-pct{flex:0 0 auto;min-width:30px;text-align:right;font-size:10px;font-variant-numeric:tabular-nums;color:var(--aui-placeholder)}',
+      '.dsh-agy-usage-model-tokens{flex:0 0 auto;min-width:50px;text-align:right;font-variant-numeric:tabular-nums;font-weight:600;color:var(--aui-ink)}',
+      '.dsh-agy-usage-model-usd{flex:0 0 auto;min-width:54px;text-align:right;font-variant-numeric:tabular-nums;color:var(--aui-placeholder);font-size:10.5px}',
+      '.dsh-agy-usage-model .dsh-agy-chevron{width:10px;height:10px;opacity:.45;flex:0 0 auto}',
+      '.dsh-agy-usage-detail{display:grid;grid-template-rows:0fr;transition:grid-template-rows 220ms var(--aui-ease)}',
+      '.dsh-agy-usage-model-open .dsh-agy-usage-detail{grid-template-rows:1fr}',
+      '.dsh-agy-usage-detail-inner{min-height:0;overflow:hidden;padding:0 3px}',
+      '.dsh-agy-usage-kv{display:flex;flex-wrap:wrap;gap:2px 12px;padding:2px 3px 7px;font-size:10.5px;line-height:15px;color:var(--aui-placeholder)}',
+      '.dsh-agy-usage-kv b{color:var(--aui-ink);font-weight:600;font-variant-numeric:tabular-nums;margin-left:4px}',
+      '.dsh-agy-usage-detail-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;padding:2px 3px 8px}',
+      '.dsh-agy-usage-detail-cell{display:flex;flex-direction:column;gap:1px;padding:6px 9px;border-radius:9px;background:var(--aui-subtle)}',
+      '.dsh-agy-usage-detail-label{font-size:10px;line-height:13px;color:var(--aui-placeholder)}',
+      '.dsh-agy-usage-detail-value{font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--aui-ink)}',
+      '.dsh-agy-usage-detail-pct{font-size:10px;line-height:13px;color:var(--aui-placeholder);font-variant-numeric:tabular-nums}',
+      '.dsh-agy-usage-empty{padding:14px 3px;font-size:11.5px;color:var(--aui-placeholder);text-align:center}',
+      // ── settings card: same language, roomier ───────────────────────────────
+      '.dsh-agy-usage-card{--aui-radius-lg:16px;display:flex;flex-direction:column;gap:14px;padding:16px 17px;border:0.5px solid var(--dsw-alias-settings-card-stroke,color-mix(in srgb,currentColor 13%,transparent));border-radius:18px;background:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-layer-2,transparent))}',
+      '.dsh-agy-usage-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}',
+      '.dsh-agy-usage-title{font-size:15px;font-weight:640;letter-spacing:-.015em;color:var(--dsw-alias-label-primary)}',
+      '.dsh-agy-usage-subtitle{font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-tertiary,currentColor);margin-top:2px}',
+      '.dsh-agy-usage-controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px 9px}',
+      '.dsh-agy-usage-range-label{font-size:11.5px;color:var(--dsw-alias-label-tertiary,currentColor);font-variant-numeric:tabular-nums}',
+      '.dsh-agy-usage-toggle{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--dsw-alias-label-secondary,currentColor);cursor:pointer;user-select:none}',
+      '.dsh-agy-usage-toggle input{margin:0;accent-color:var(--dsw-alias-state-business-primary,#4f46e5);cursor:pointer}',
+      '.dsh-agy-kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}',
+      '@media (max-width:620px){.dsh-agy-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}',
+      '.dsh-agy-kpi{position:relative;display:flex;flex-direction:column;gap:3px;padding:11px 13px 11px 15px;border-radius:14px;background:color-mix(in srgb,currentColor 4%,transparent);border:0.5px solid color-mix(in srgb,currentColor 9%,transparent);overflow:hidden;transition:border-color 140ms ease}',
+      '@media(hover:hover){.dsh-agy-kpi:hover{border-color:color-mix(in srgb,currentColor 16%,transparent)}}',
+      '.dsh-agy-kpi-accent{position:absolute;left:0;top:10px;bottom:10px;width:3px;border-radius:999px}',
+      '.dsh-agy-kpi-label{font-size:11px;line-height:15px;color:var(--dsw-alias-label-secondary,currentColor)}',
+      '.dsh-agy-kpi-value{font-size:24px;font-weight:640;line-height:1.05;letter-spacing:-.03em;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-primary)}',
+      '.dsh-agy-kpi-sub{display:flex;flex-wrap:wrap;gap:2px 8px;font-size:10.5px;line-height:14px;color:var(--dsw-alias-label-tertiary,currentColor);font-variant-numeric:tabular-nums}',
+      '.dsh-agy-kpi-sub b{color:var(--dsw-alias-label-secondary,currentColor);font-weight:600}',
+      '.dsh-agy-usage-chart-block{display:flex;flex-direction:column;gap:2px;padding:12px 14px 10px;border-radius:16px;background:color-mix(in srgb,currentColor 3.5%,transparent);border:0.5px solid color-mix(in srgb,currentColor 9%,transparent)}',
+      '.dsh-agy-usage-chart-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11.5px;color:var(--dsw-alias-label-secondary,currentColor);margin-bottom:10px}',
+      '.dsh-agy-usage-chart-head b{font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-primary)}',
+      '.dsh-agy-usage-models-block{display:flex;flex-direction:column;padding:6px 10px 8px;border-radius:16px;background:color-mix(in srgb,currentColor 3.5%,transparent);border:0.5px solid color-mix(in srgb,currentColor 9%,transparent)}',
+      '.dsh-agy-usage-models-title{font-size:11.5px;font-weight:600;color:var(--dsw-alias-label-secondary,currentColor);padding:7px 3px 3px}',
+      '.dsh-agy-usage-models-block .dsh-agy-usage-models{max-height:none}',
+      '.dsh-agy-usage-legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:10px;min-width:0}',
+      '.dsh-agy-usage-legend-item{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;line-height:15px;color:var(--dsw-alias-label-secondary,currentColor);white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}',
+      '.dsh-agy-usage-foot{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary,currentColor)}',
+      '@media(pointer:coarse){.agy-seg-btn{min-height:30px;padding:0 12px}.agy-icon-btn,.dsh-agy-u-step{width:30px;height:30px}.dsh-agy-usage-model-head{min-height:36px}}',
+      '@media(prefers-reduced-motion:reduce){.agy-meter-fill,.agy-meter-track>span,.dsh-agy-usage-stack,.dsh-agy-usage-share-fill,.dsh-agy-usage-sheen,.dsh-agy-u-live::before,.agy-icon-btn[data-busy="true"]>svg{animation:none!important}.agy-seg-pill,.agy-meter-fill,.agy-meter-track>span,.dsh-agy-usage-seg,.dsh-agy-usage-share-fill,.dsh-agy-usage-detail,.dsh-agy-usage-tip,.agy-seg-btn,.agy-icon-btn,.dsh-agy-u-step,.dsh-agy-usage-model{transition:none!important}}',
     ].join('\n') + '\n' + MS.CSS
     const STYLE_ID = 'antigravity-acp-rows-style'
     function ensureStyles() {
@@ -1735,39 +1921,80 @@ window.__ModuleLoader__.load({
       return null
     }
 
+    /**
+     * affectUI Segmented Control: a gray tray with one raised pill that glides to
+     * the picked option in 200ms. The pill is a single element moved with a
+     * transform measured from the active button, so labels keep natural widths
+     * and neighbours never shift when the selection changes.
+     */
     function Segmented(props) {
+      const items = Array.isArray(props.items) ? props.items : []
       const tablist = props.role === 'tablist'
-      const items = props.items
-      const current = Math.max(0, items.findIndex((item) => item.value === props.value))
-      return h('div', { className: `dsh-agy-seg${props.size === 'sm' ? ' dsh-agy-seg-sm' : ''}`, role: tablist ? 'tablist' : 'radiogroup', 'aria-label': props['aria-label'] },
-        ...items.map((item, i) => {
-          const active = item.value === props.value
-          return h('button', {
-            key: String(item.value), type: 'button', tabIndex: i === current ? 0 : -1,
-            ...(tablist ? { role: 'tab', 'aria-selected': String(active) } : { role: 'radio', 'aria-checked': String(active) }),
+      const activeIndex = Math.max(0, items.findIndex((item) => item.value === props.value))
+      const trackRef = React.useRef(null)
+      // Without a laid-out DOM (the UI sandbox) the pill simply stays hidden.
+      const [pill, setPill] = React.useState(null)
+      React.useEffect(() => {
+        const root = trackRef.current
+        if (!root || typeof root.querySelectorAll !== 'function') return
+        const buttons = root.querySelectorAll('button')
+        const el = buttons && buttons[activeIndex]
+        if (!el || typeof el.offsetLeft !== 'number') return
+        setPill({ x: el.offsetLeft, w: el.offsetWidth })
+      }, [activeIndex, props.value, items.length])
+      const buttonAt = (index) => {
+        const root = trackRef.current
+        return root && typeof root.querySelectorAll === 'function' ? root.querySelectorAll('button')[index] : undefined
+      }
+      return h('div', {
+        className: `agy-seg${props.size === 'sm' ? ' agy-seg-sm' : ''}`,
+        role: tablist ? 'tablist' : 'radiogroup',
+        'aria-label': props['aria-label'],
+        'data-agy-seg-group': props.name || undefined,
+      },
+        h('div', { className: 'agy-seg-track', ref: trackRef, style: { position: 'relative' } },
+          pill === null
+            ? null
+            : h('span', {
+              className: 'agy-seg-pill',
+              'aria-hidden': 'true',
+              style: { width: `${pill.w}px`, transform: `translateX(${pill.x}px)` },
+            }),
+          ...items.map((item, i) => h('button', {
+            key: String(item.value),
+            type: 'button',
+            ...(tablist ? { role: 'tab' } : { role: 'radio' }),
+            ...(tablist
+              ? { 'aria-selected': i === activeIndex ? 'true' : 'false' }
+              : { 'aria-checked': i === activeIndex ? 'true' : 'false' }),
+            tabIndex: i === activeIndex ? 0 : -1,
             ...(item.title ? { title: item.title } : {}),
-            className: `dsh-agy-seg-item${active ? ' dsh-agy-seg-item-active' : ''}`,
+            className: 'agy-seg-btn',
             disabled: props.disabled === true,
             'data-agy-seg': `${props.name || 'seg'}:${String(item.value)}`,
-            onClick: () => { if (props.disabled !== true && !active) props.onChange(item.value) },
+            onClick: () => { if (props.disabled !== true && i !== activeIndex) props.onChange(item.value) },
             onKeyDown: (event) => {
+              if (props.disabled === true) return
               const next = usageArrowIndex(event.key, i, items.length)
-              if (next === null || props.disabled === true) return
-              event.preventDefault()
-              event.currentTarget.parentElement.querySelectorAll('button')[next]?.focus()
-              if (items[next].value !== props.value) props.onChange(items[next].value)
+              if (next === null) return
+              event.preventDefault?.()
+              const target = items[next]
+              if (target === undefined) return
+              props.onChange(target.value)
+              buttonAt(next)?.focus?.()
             },
-          }, item.label)
-        }))
+          }, item.label)),
+        ),
+      )
     }
 
     const hasCount = (n) => Number.isFinite(n) && n >= 0
+    /** Label of one timeline period: a grouped `all` bucket shows both of its ends. */
     const usagePeriod = (d) => d.endDay && d.endDay !== d.day ? `${d.day} – ${d.endDay}` : d.day
-    // Rank, label, and numeric share repeat this decorative ink scale in text.
+    /** Readable value of one period, used by the tag and the compact readout. */
     const usageDayValue = (d) => d.isFuture && !d.totalTokens ? t('Upcoming', '尚未到达')
       : !hasCount(d.totalTokens) ? '—' : d.totalTokens ? `${tokens(d.totalTokens)} tokens` : t('no usage', '无用量')
 
-    /** The compact plot has an in-flow readout: never position a tooltip outside the popover. */
     function UsageChart(props) {
       const daily = Array.isArray(props.daily) ? props.daily.filter((d) => d && d.day) : []
       const compact = props.compact === true
@@ -1799,11 +2026,15 @@ window.__ModuleLoader__.load({
             const period = usagePeriod(d)
             const title = `${period} · ${usageDayValue(d)}`
             const edge = i === 0 ? ' dsh-agy-usage-col-first' : (i === last ? ' dsh-agy-usage-col-last' : '')
+            // Today still counting: affectUI's live bar (accent fill + running sheen).
+            const isLive = d.isToday === true && d.inRange !== false
             return h('button', {
               key: d.day, type: 'button', tabIndex: i === index ? 0 : -1,
-              className: `dsh-agy-usage-col${d.isToday ? ' dsh-agy-usage-col-today' : ''}${d.inRange === false ? ' dsh-agy-usage-col-out' : ''}${edge}`,
+              className: `dsh-agy-usage-col${d.isToday ? ' dsh-agy-usage-col-today' : ''}${isLive ? ' dsh-agy-usage-col-live' : ''}${d.inRange === false ? ' dsh-agy-usage-col-out' : ''}${edge}`,
               'data-agy-usage-day': d.day, 'data-agy-usage-day-total': String(total),
-              'data-agy-inspected': compact && i === index ? 'true' : undefined,
+              // The tag follows a pointed or focused bar; the default cursor must not
+              // cover the hero numbers before the user shows any interest.
+              'data-agy-inspected': selected === i ? 'true' : undefined,
               'aria-label': [title, ...segs.map((seg) => `${seg.name}: ${formatInt(seg.totalTokens)} tokens`)].join(' · '),
               onPointerEnter: (e) => { if (compact && e.pointerType !== 'touch') select(i) },
               onClick: () => select(i), onFocus: () => select(i),
@@ -1816,16 +2047,22 @@ window.__ModuleLoader__.load({
               },
             }, total > 0 ? h('span', {
               className: 'dsh-agy-usage-stack', 'aria-hidden': 'true', style: { height: `${Math.max(2.5, total / max * 100)}%` },
-            }, ...segs.map((seg) => h('span', {
-              key: seg.familyId, className: 'dsh-agy-usage-seg',
-              style: { flexGrow: Math.max(0, Number(seg.totalTokens) || 0), background: usageColor(seg.colorGroup) },
-            }))) : null,
-            compact ? null : h('span', { className: 'dsh-agy-usage-tip', 'data-agy-usage-tip': d.day, 'aria-hidden': 'true' },
-              h('span', { className: 'dsh-agy-usage-tip-title' }, title),
-              ...segs.slice(0, 6).map((seg) => h('span', { key: seg.familyId, className: 'dsh-agy-usage-tip-row' },
+            },
+              ...segs.map((seg) => h('span', {
+                key: seg.familyId, className: 'dsh-agy-usage-seg',
+                style: { flexGrow: Math.max(0, Number(seg.totalTokens) || 0), background: usageColor(seg.colorGroup) },
+              })),
+              isLive ? h('span', { className: 'dsh-agy-usage-sheen' }) : null) : null,
+            // The tag rides with the bar on hover, focus or the inspected day.
+            h('span', { className: 'dsh-agy-usage-tip', 'data-agy-usage-tip': d.day, 'aria-hidden': 'true' },
+              h('span', { className: 'dsh-agy-usage-tip-title' },
+                h('span', null, period),
+                h('span', null, usageDayValue(d))),
+              ...segs.slice(0, 5).map((seg) => h('span', { key: seg.familyId, className: 'dsh-agy-usage-tip-row' },
                 h('span', { className: 'dsh-agy-usage-dot', style: { background: usageColor(seg.colorGroup) } }),
                 h('span', { className: 'dsh-agy-usage-tip-name' }, seg.name),
-                h('span', { className: 'dsh-agy-usage-tip-val' }, tokens(seg.totalTokens))))))
+                h('span', { className: 'dsh-agy-usage-tip-val' }, tokens(seg.totalTokens)),
+                h('span', { className: 'dsh-agy-usage-tip-pct' }, total > 0 ? pct((Number(seg.totalTokens) || 0) / total) : '—')))))
           })),
         h('div', { className: 'dsh-agy-usage-labels', 'aria-hidden': 'true' },
           ...daily.map((d, i) => sparse && i !== 0 && i !== last ? null : h('span', {
@@ -1883,6 +2120,7 @@ window.__ModuleLoader__.load({
                     ...(animate ? { animationDelay: `${Math.min(i, 12) * 40}ms` } : {}),
                   },
                 })),
+              h('span', { className: 'dsh-agy-usage-model-pct', 'aria-hidden': 'true' }, `${Math.round((Number(m.share) || 0) * 100)}%`),
               h('span', { className: 'dsh-agy-usage-model-tokens' }, tokens(totalTokens)),
               compact ? null : h('span', { className: 'dsh-agy-usage-model-usd' }, formatUsd(m.estimatedUsd)),
               chevron(isOpen)),
@@ -1959,7 +2197,10 @@ window.__ModuleLoader__.load({
         failed ? h('div', { role: 'alert', className: 'dsh-agy-quota-error' }, props.error) : null,
         h('div', { className: 'dsh-agy-u-hero', 'data-agy-usage-hero': 'true', ...(loading ? { 'data-busy': 'true', 'aria-busy': 'true', 'data-stale': s === null ? 'true' : undefined } : {}) },
           h('div', { className: 'dsh-agy-u-hero-top' },
-            h('span', { className: 'dsh-agy-u-hero-label' }, t('Total tokens', '总消耗')),
+            h('span', { className: 'dsh-agy-u-hero-label' }, t('Total tokens', '总消耗'),
+              s && Array.isArray(s.daily) && s.daily.some((d) => d.isToday && d.inRange !== false)
+                ? h('span', { className: 'dsh-agy-u-live', 'data-agy-usage-live': 'true' }, t('Real-time', '实时'))
+                : null),
             h('span', {
               className: 'dsh-agy-u-price',
               'data-agy-usage-usd': formatUsd(totals.estimatedUsd),
@@ -3873,7 +4114,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'agy-meter-main' },
               h('span', {
                 className: 'agy-meter-value',
-                ...(primary.remainingFraction < 0.15 ? { 'data-tone': 'low' } : {}),
+                ...(primary.remainingFraction < 0.15 ? { 'data-tone': 'low' } : primary.remainingFraction < 0.35 ? { 'data-tone': 'mid' } : {}),
               }, pct(primary.remainingFraction)),
               h('span', { className: 'agy-meter-unit' }, t('remaining', '剩余')),
               // Colour alone is not a status: say it in words too.
@@ -3882,7 +4123,12 @@ window.__ModuleLoader__.load({
                 : primary.remainingFraction < 0.35
                   ? h('span', { className: 'agy-meter-note', 'data-tone': 'mid' }, t('running low', '余量偏紧'))
                   : null),
-            bar(primary.remainingFraction, '100%', 6)) : null,
+            h('div', { className: 'agy-meter-bar' },
+              h('span', {
+                className: 'agy-meter-fill',
+                'data-tone': primary.remainingFraction < 0.15 ? 'low' : primary.remainingFraction < 0.35 ? 'mid' : 'ok',
+                style: { width: pct(primary.remainingFraction) },
+              }))) : null,
           secondary.length > 0 ? h('div', { className: 'agy-meter-rows' }, ...secondary.map((b) => {
             const paused = bucketPaused(b)
             return h('div', {
@@ -3893,15 +4139,15 @@ window.__ModuleLoader__.load({
               className: 'agy-meter-row',
             },
               h('span', { className: 'agy-meter-row-label' }, windowLabel(b)),
-              // A styled track reads at 4px where the inline bar's 16% fill vanished.
-              paused ? h('span') : h('span', { className: 'agy-meter-track', 'aria-hidden': 'true' },
-                h('span', {
+              // A styled track reads at 5px where the inline bar's fill vanished;
+              // a paused window shows the striped "does not apply" track instead.
+              h('span', { className: 'agy-meter-track', 'aria-hidden': 'true', ...(paused ? { 'data-paused': 'true' } : {}) },
+                paused ? null : h('span', {
                   style: {
-                    display: 'block',
-                    height: '100%',
                     width: pct(b.remainingFraction),
-                    borderRadius: 999,
-                    background: toneColor(b.remainingFraction),
+                    background: b.remainingFraction < 0.15 ? 'linear-gradient(90deg,var(--aui-orange),var(--aui-red))'
+                      : b.remainingFraction < 0.35 ? 'linear-gradient(90deg,var(--aui-green),var(--aui-amber))'
+                        : 'linear-gradient(90deg,var(--aui-teal),var(--aui-blue))',
                   },
                 })),
               h('span', { className: 'agy-meter-row-value' }, paused ? t('n/a', '不适用') : pct(b.remainingFraction)),

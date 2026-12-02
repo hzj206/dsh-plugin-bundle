@@ -525,12 +525,15 @@ test('QuotaPill bar color thresholds, error state, non-weekly fallback, and prov
 
   const dialog = findOne(view.tree, (n) => n.props && n.props.role === 'dialog')
   const [primaryNode, secondaryNode] = findAll(dialog, (n) => n.props && 'data-bucket-role' in n.props)
-  const primaryFill = findOne(primaryNode, (n) => n.tag === 'span' && n.props['aria-hidden'] === 'true').children[0]
-  const secondaryFill = findOne(secondaryNode, (n) => n.tag === 'span' && n.props['aria-hidden'] === 'true').children[0]
+  // The plan window is an affectUI credits bar: one fill with a tone gradient.
+  const primaryFill = findOne(primaryNode, (n) => n.props && n.props.className === 'agy-meter-fill')
+  const secondaryFill = findOne(secondaryNode, (n) => n.props && n.props.style
+    && typeof n.props.style.background === 'string' && typeof n.props.style.width === 'string')
   assert.equal(primaryFill.props.style.width, '10%')
-  assert.equal(primaryFill.props.style.background, '#d9534f')
+  assert.equal(primaryFill.props['data-tone'], 'low', 'under 15% the fill switches to the red tone')
+  // The plan window's gradient comes from its tone class, not an inline colour.
   assert.equal(secondaryFill.props.style.width, '25%')
-  assert.equal(secondaryFill.props.style.background, '#e0a800')
+  assert.match(secondaryFill.props.style.background, /--aui-amber/)
 
   // Fallback to buckets[0] when plan has no weekly bucket
   snapshot = {
@@ -3225,7 +3228,10 @@ test('QuotaPill adds a 额度/用量 segmented switcher: quota view is unchanged
   // The compact plot keeps its readout in flow (never a tooltip that escapes the card).
   const readout = () => findOne(panel(), (n) => n.props && n.props.className === 'dsh-agy-u-readout')
   assert.match(textOf(readout()), /2026-11-26 · 420 tokens/, 'the readout starts on today')
-  assert.equal(findOne(chart, (n) => n.props && n.props.className === 'dsh-agy-usage-tip'), null, 'no hover tooltip in the compact plot')
+  // Every bar carries its tag; the first/last variants keep it inside the card.
+  const tags = findAll(chart, (n) => n.props && n.props.className === 'dsh-agy-usage-tip')
+  assert.equal(tags.length, 7, 'each bar has a tag with its per-model percentages')
+  assert.match(textOf(tags[0]), /100%/)
   cols[0].props.onClick()
   await flush()
   assert.equal(readout().props['data-agy-usage-tip'], '2026-11-23')
@@ -3255,7 +3261,7 @@ test('QuotaPill adds a 额度/用量 segmented switcher: quota view is unchanged
   assert.ok(findAll(chart, (n) => n.props && n.props.className === 'dsh-agy-usage-day-label dsh-agy-usage-day-label-today').length === 1)
 
   const modelRows = findAll(panel(), (n) => n.props && 'data-agy-usage-model-toggle' in n.props)
-  assert.deepEqual(modelRows.map(textOf), ['1Gemini 4 Hydrogen8.8K', '2Gemini 4 Neon7.3K'], 'ranking shows its rank, dot, name, share bar, and total')
+  assert.deepEqual(modelRows.map(textOf), ['1Gemini 4 Hydrogen55%8.8K', '2Gemini 4 Neon45%7.3K'], 'ranking shows its rank, dot, name, share bar, share and total')
   assert.equal(modelRows[0].props['aria-expanded'], false)
   modelRows[1].props.onClick()
   await flush()
@@ -3460,7 +3466,7 @@ test('SettingsCard renders the Token usage dashboard behind the host capability 
   seg('dash-group:variant').props.onClick()
   await flush()
   assert.equal(calls[3].groupBy, 'variant')
-  assert.deepEqual(findAll(card(), (n) => n.props && 'data-agy-usage-model-toggle' in n.props).map(textOf), ['1Gemini 4 Neon (XHigh)6.9K$0.01', '2Gemini 4 Neon (High)420<$0.01'], 'ranked rows carry their position')
+  assert.deepEqual(findAll(card(), (n) => n.props && 'data-agy-usage-model-toggle' in n.props).map(textOf), ['1Gemini 4 Neon (XHigh)94%6.9K$0.01', '2Gemini 4 Neon (High)6%420<$0.01'], 'ranked rows carry their position and share')
   assert.deepEqual(findAll(card(), (n) => n.props && n.props.className === 'dsh-agy-usage-legend-item').map(textOf), ['Gemini 4 Neon'], 'the legend collapses variants back to one family')
   const toggle = () => findOne(card(), (n) => n.props && n.props['data-agy-usage-include-cli'] === 'true')
   assert.equal(toggle().props.checked, false)
