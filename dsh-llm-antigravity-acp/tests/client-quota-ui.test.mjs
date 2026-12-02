@@ -3115,7 +3115,7 @@ function usageSnapshot({ range = 'week', accountId = 'default', groupBy = 'famil
     status: 'ok',
     updatedAt: new Date(FIXED_NOW).toISOString(),
     range,
-    rangeLabel: range === 'month' ? '11/1 – 11/26' : range === '30d' ? '10/28 – 11/26' : range === 'today' ? '2026-11-26' : '11/23 – 11/29',
+    rangeLabel: range === 'all' ? '2026-11-17 – 2026-11-26' : range === 'month' ? '11/1 – 11/26' : range === '30d' ? '10/28 – 11/26' : range === 'today' ? '2026-11-26' : '11/23 – 11/29',
     accountId,
     groupBy,
     includeStandaloneCli,
@@ -3191,7 +3191,7 @@ test('QuotaPill adds a 额度/用量 segmented switcher: quota view is unchanged
   assert.equal(textOf(seg('pill-tab:usage')), '用量')
   assert.equal(calls.length, 0, 'usage is never read while the quota view is shown')
   assert.equal(findAll(dialog(), (n) => n.props && 'data-bucket-role' in n.props).length, 2, 'the default view is still the quota view')
-  assert.equal(dialog().props.style.minWidth, 268)
+  assert.equal(dialog().props.style.minWidth, 300, 'one width for both views: switching tabs does not jump the edge')
 
   // Switch to the Usage tab: one lazy read follows the account serving the model on screen.
   seg('pill-tab:usage').props.onClick()
@@ -3201,7 +3201,7 @@ test('QuotaPill adds a 额度/用量 segmented switcher: quota view is unchanged
   assert.deepEqual(plain(calls), [{ accountId: 'default', range: 'week', groupBy: 'family', force: false }])
   assert.equal(seg('pill-tab:usage').props['aria-selected'], 'true')
   assert.equal(findAll(dialog(), (n) => n.props && 'data-bucket-role' in n.props).length, 0, 'quota windows are replaced by analytics')
-  assert.equal(dialog().props.style.minWidth, 300)
+  assert.equal(dialog().props.style.minWidth, 300, 'the usage view keeps the same width')
   // Every setState rebuilds the mini-React tree, so nodes are re-queried after each click.
   const panel = () => findOne(dialog(), (n) => n.props && n.props.className === 'dsh-agy-usage-pill')
   const toggleOf = (name) => findOne(panel(), (n) => n.props && n.props['data-agy-usage-model-toggle'] === name)
@@ -3211,19 +3211,37 @@ test('QuotaPill adds a 额度/用量 segmented switcher: quota view is unchanged
   assert.equal(findOne(panel(), (n) => n.props && 'data-agy-usage-total' in n.props).props['data-agy-usage-total'], '16.1K')
   assert.equal(textOf(findOne(panel(), (n) => n.props && 'data-agy-usage-usd' in n.props)), '≈ $0.03', 'the USD badge sits beside the total')
   assert.equal(findOne(panel(), (n) => n.props && 'data-agy-usage-cache-hit' in n.props).props['data-agy-usage-cache-hit'], '74%')
-  const summary = textOf(findOne(panel(), (n) => n.props && n.props.className === 'dsh-agy-usage-pill-sub'))
+  const summary = textOf(findOne(panel(), (n) => n.props && String(n.props.className || '').includes('dsh-agy-usage-pill-sub')))
   assert.match(summary, /缓存命中 74%/)
   assert.match(summary, /4 次调用/)
   assert.match(summary, /缓存节省 \$0\.02/)
 
   const chart = findOne(panel(), (n) => n.props && 'data-agy-usage-chart' in n.props)
-  assert.equal(chart.props['data-agy-usage-chart'], 'week:default', 'the chart is keyed to the view so it re-animates only on change')
+  assert.equal(chart.props['data-agy-usage-chart'], `week:default:${new Date(FIXED_NOW).toISOString()}`, 'the chart is keyed to the view and its snapshot so it re-animates only on change')
   const cols = findAll(chart, (n) => n.props && 'data-agy-usage-day' in n.props)
   assert.equal(cols.length, 7)
   assert.equal(cols[0].props['data-agy-usage-day-total'], '6900')
   assert.equal(cols[1].props['data-agy-usage-day-total'], '0')
-  assert.match(textOf(findOne(cols[0], (n) => n.props && 'data-agy-usage-tip' in n.props)), /2026-11-23 · 6\.9K/)
-  assert.match(textOf(findOne(cols[1], (n) => n.props && 'data-agy-usage-tip' in n.props)), /无用量/)
+  // The compact plot keeps its readout in flow (never a tooltip that escapes the card).
+  const readout = () => findOne(panel(), (n) => n.props && n.props.className === 'dsh-agy-u-readout')
+  assert.match(textOf(readout()), /2026-11-26 · 420 tokens/, 'the readout starts on today')
+  assert.equal(findOne(chart, (n) => n.props && n.props.className === 'dsh-agy-usage-tip'), null, 'no hover tooltip in the compact plot')
+  cols[0].props.onClick()
+  await flush()
+  assert.equal(readout().props['data-agy-usage-tip'], '2026-11-23')
+  assert.match(textOf(readout()), /2026-11-23 · 6\.9K tokens/)
+  assert.match(textOf(readout()), /Gemini 4 Neon: 6\.9K/)
+  // Arrow keys move both the readout and real DOM focus.
+  assert.equal(cols[0].props.tabIndex, -1)
+  assert.equal(findAll(panel(), (n) => n.props && 'data-agy-usage-day' in n.props && n.props.tabIndex === 0).length, 1)
+  // Step buttons walk the timeline without a pointer.
+  const nextStep = findOne(panel(), (n) => n.props && n.props['data-agy-usage-step'] === '1')
+  assert.ok(nextStep, 'the readout pairs with step controls')
+  nextStep.props.onClick()
+  await flush()
+  assert.equal(readout().props['data-agy-usage-tip'], '2026-11-24')
+  assert.match(textOf(readout()), /无用量/)
+  assert.equal(findOne(panel(), (n) => n.props && n.props['data-agy-usage-step'] === '1').props.disabled, false)
   const stack = findOne(cols[0], (n) => n.props && n.props.className === 'dsh-agy-usage-stack')
   assert.equal(stack.props.style.height, `${(6900 / 8800) * 100}%`, 'bars scale against the busiest day')
   assert.equal(findOne(cols[2], (n) => n.props && n.props.className === 'dsh-agy-usage-stack').props.style.height, '100%')
@@ -3231,12 +3249,13 @@ test('QuotaPill adds a 额度/用量 segmented switcher: quota view is unchanged
   assert.equal(findOne(cols[1], (n) => n.props && n.props.className === 'dsh-agy-usage-stack'), null, 'an empty day draws no bar')
   assert.equal(findOne(cols[3], (n) => n.props && n.props.className === 'dsh-agy-usage-stack').props.style.animationDelay, undefined, 'motion is off in a sandbox without matchMedia')
   const segs = findAll(stack, (n) => n.props && n.props.className === 'dsh-agy-usage-seg')
-  assert.equal(segs[0].props.style.background, '#3b82f6', 'Neon uses its palette color')
+  // The same model colour everywhere, so the popover and the dashboard teach one palette.
+  assert.equal(segs[0].props.style.background, '#3b82f6', 'compact segments keep the model colour')
   assert.equal(segs[0].props.style.flexGrow, 6900, 'segments size by token share')
   assert.ok(findAll(chart, (n) => n.props && n.props.className === 'dsh-agy-usage-day-label dsh-agy-usage-day-label-today').length === 1)
 
   const modelRows = findAll(panel(), (n) => n.props && 'data-agy-usage-model-toggle' in n.props)
-  assert.deepEqual(modelRows.map(textOf), ['Gemini 4 Hydrogen8.8K', 'Gemini 4 Neon7.3K'], 'ranking shows a color dot, name, share bar, and total')
+  assert.deepEqual(modelRows.map(textOf), ['1Gemini 4 Hydrogen8.8K', '2Gemini 4 Neon7.3K'], 'ranking shows its rank, dot, name, share bar, and total')
   assert.equal(modelRows[0].props['aria-expanded'], false)
   modelRows[1].props.onClick()
   await flush()
@@ -3264,7 +3283,8 @@ test('QuotaPill adds a 额度/用量 segmented switcher: quota view is unchanged
   await flush()
   assert.equal(calls.length, 2)
   assert.deepEqual(plain(calls[1]), { accountId: 'default', range: 'month', groupBy: 'family', force: false })
-  assert.equal(seg('pill-range:month').props['aria-selected'], 'true')
+  assert.equal(seg('pill-range:month').props['aria-checked'], 'true')
+  assert.equal(seg('pill-range:week').props['aria-checked'], 'false')
   assert.equal(findOne(dialog(), (n) => n.props && n.props.className === 'dsh-agy-usage-pill').props['data-agy-usage-range'], 'month')
   assert.equal(textOf(seg('pill-usage-account:default')), '本机')
   assert.equal(textOf(seg('pill-usage-account:acc-work')), 'Work')
@@ -3410,7 +3430,7 @@ test('SettingsCard renders the Token usage dashboard behind the host capability 
 
   const seg = (key) => findOne(card(), (n) => n.props && n.props['data-agy-seg'] === key)
   const segPrefix = (prefix) => findAll(card(), (n) => n.props && n.props['data-agy-seg'] && String(n.props['data-agy-seg']).startsWith(prefix))
-  assert.deepEqual(segPrefix('dash-range:').map(textOf), ['今日', '本周', '本月', '近30天'])
+  assert.deepEqual(segPrefix('dash-range:').map(textOf), ['今日', '本周', '本月', '近30天', '全部'])
   assert.deepEqual(segPrefix('dash-account:').map(textOf), ['全部账号', '本机', 'Work'])
   assert.deepEqual(segPrefix('dash-group:').map(textOf), ['按模型', '按挡位'])
 
@@ -3435,12 +3455,12 @@ test('SettingsCard renders the Token usage dashboard behind the host capability 
   await flush()
   assert.equal(calls[2].accountId, 'acc-work')
   assert.equal(card().props['data-agy-usage-account'], 'acc-work')
-  assert.equal(seg('dash-account:acc-work').props['aria-selected'], 'true')
-  assert.equal(seg('dash-account:all').props['aria-selected'], 'false')
+  assert.equal(seg('dash-account:acc-work').props['aria-checked'], 'true')
+  assert.equal(seg('dash-account:all').props['aria-checked'], 'false')
   seg('dash-group:variant').props.onClick()
   await flush()
   assert.equal(calls[3].groupBy, 'variant')
-  assert.deepEqual(findAll(card(), (n) => n.props && 'data-agy-usage-model-toggle' in n.props).map(textOf), ['Gemini 4 Neon (XHigh)6.9K$0.01', 'Gemini 4 Neon (High)420<$0.01'])
+  assert.deepEqual(findAll(card(), (n) => n.props && 'data-agy-usage-model-toggle' in n.props).map(textOf), ['1Gemini 4 Neon (XHigh)6.9K$0.01', '2Gemini 4 Neon (High)420<$0.01'], 'ranked rows carry their position')
   assert.deepEqual(findAll(card(), (n) => n.props && n.props.className === 'dsh-agy-usage-legend-item').map(textOf), ['Gemini 4 Neon'], 'the legend collapses variants back to one family')
   const toggle = () => findOne(card(), (n) => n.props && n.props['data-agy-usage-include-cli'] === 'true')
   assert.equal(toggle().props.checked, false)
@@ -3488,4 +3508,60 @@ test('SettingsCard and QuotaPill hide every usage surface when the host does not
   assert.equal(findAll(dialog, (n) => n.tag === 'button')[0].props.title, '刷新', 'the refresh button stays first inside the dialog')
   assert.equal(calls.length, 0, 'the ledger is never read')
   pillView.unmount()
+})
+
+test('Both usage surfaces offer an unfiltered All range that asks the ledger with no date cutoff', async () => {
+  const calls = []
+  const { registered, mount } = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      status: async () => usageStatus(),
+      warmup: async () => usageStatus(),
+      quota: async () => ({ status: 'ok', updatedAt: new Date(FIXED_NOW).toISOString(), accountId: 'default', accountLabel: 'This Mac', groups: [] }),
+      usageStats: async (request) => { calls.push({ ...request }); return usageSnapshot(request) },
+    },
+  })
+  const plain = (value) => JSON.parse(JSON.stringify(value))
+
+  // Composer pill: the fourth chip is 全部.
+  const pillSlot = registered.get('conversation.input.right')
+  const pillView = mount(pillSlot.Component, pillSlot.meta.inject('session-usage-all'))
+  await flush()
+  findOne(pillView.tree, (n) => n.tag === 'button').props.onClick()
+  await flush()
+  const seg = (key) => findOne(pillView.tree, (n) => n.props && n.props['data-agy-seg'] === key)
+  seg('pill-tab:usage').props.onClick()
+  await flush()
+  assert.deepEqual(
+    findAll(pillView.tree, (n) => n.props && n.props['data-agy-seg'] && String(n.props['data-agy-seg']).startsWith('pill-range:')).map(textOf),
+    ['今日', '本周', '本月', '全部'],
+    'the pill offers an unfiltered range',
+  )
+  seg('pill-range:all').props.onClick()
+  await flush()
+  assert.deepEqual(plain(calls[calls.length - 1]), { accountId: 'default', range: 'all', groupBy: 'family', force: false })
+  assert.equal(seg('pill-range:all').props['aria-checked'], 'true')
+  assert.equal(seg('pill-range:week').props['aria-checked'], 'false')
+  const pillPanel = findOne(pillView.tree, (n) => n.props && n.props.className === 'dsh-agy-usage-pill')
+  assert.equal(pillPanel.props['data-agy-usage-range'], 'all')
+  assert.equal(findOne(pillView.tree, (n) => n.props && 'data-agy-usage-total' in n.props).props['data-agy-usage-total'], '16.1K')
+  pillView.unmount()
+
+  // Settings dashboard: 全部 sits beside the bounded ranges and drives the same request.
+  const settingsSlot = registered.get('settings.section')
+  const settingsView = mount(settingsSlot.Component, settingsSlot.meta.inject())
+  await flush()
+  const before = calls.length
+  const card = () => findOne(settingsView.tree, (n) => n.props && 'data-agy-usage-card' in n.props)
+  const dashSeg = (key) => findOne(card(), (n) => n.props && n.props['data-agy-seg'] === key)
+  dashSeg('dash-range:all').props.onClick()
+  await flush()
+  assert.equal(calls.length, before + 1)
+  assert.equal(calls[calls.length - 1].range, 'all')
+  assert.equal(dashSeg('dash-range:all').props['aria-checked'], 'true')
+  assert.equal(card().props['data-agy-usage-range'], 'all')
+  assert.equal(textOf(findOne(card(), (n) => n.props && 'data-agy-usage-range-label' in n.props)), '2026-11-17 – 2026-11-26')
+  // `all` keeps every row it returns: no day is dropped from the timeline.
+  assert.equal(findAll(card(), (n) => n.props && 'data-agy-usage-day' in n.props).length, 7)
+  settingsView.unmount()
 })

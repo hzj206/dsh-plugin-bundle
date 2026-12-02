@@ -65,7 +65,7 @@ function parseQuotaRequest(value: unknown): QuotaRequest | undefined {
   }
 }
 
-const VALID_USAGE_RANGES = new Set<string>(['today', 'week', 'month', '30d'])
+const VALID_USAGE_RANGES = new Set<string>(['today', 'week', 'month', '30d', 'all'])
 const VALID_USAGE_GROUP_BY = new Set<string>(['family', 'variant'])
 
 /** Validate an optional `usageStats` RPC request. */

@@ -38,7 +38,7 @@ function parseQuotaRequest(value) {
         ...typeof sessionId === 'string' ? { sessionId: sessionId.trim() } : {},
     };
 }
-const VALID_USAGE_RANGES = new Set(['today', 'week', 'month', '30d']);
+const VALID_USAGE_RANGES = new Set(['today', 'week', 'month', '30d', 'all']);
 const VALID_USAGE_GROUP_BY = new Set(['family', 'variant']);
 /** Validate an optional `usageStats` RPC request. */
 export function parseUsageStatsRequest(value) {

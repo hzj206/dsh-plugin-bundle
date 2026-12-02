@@ -568,3 +568,94 @@ test('usageStats RPC request validation rejects malformed filters and the descri
   assert.equal(descriptor.parameters[0].acceptsUndefined, true)
   assert.equal(descriptor.id, 'dsh-llm-antigravity-acp#antigravityAcp/usageStats')
 })
+
+test('range all keeps the entire persisted history with no date cutoff and a bounded timeline', () => {
+  const f = fixture()
+  try {
+    const store = f.store()
+    // Existing ranges stay date-bounded, so October is invisible to them.
+    const week = store.query(f.accounts, { range: 'week', force: true })
+    assert.ok(!week.models.some(m => m.familyId === 'claude-opus-5-5'))
+    const month = store.query(f.accounts, { range: 'month' })
+    assert.ok(month.models.some(m => m.familyId === 'claude-opus-5-5'))
+
+    const all = store.query(f.accounts, { range: 'all' })
+    assert.equal(all.status, 'ok')
+    assert.equal(all.range, 'all')
+    // Earliest and latest accounting days of the selected view, nothing else.
+    assert.equal(all.rangeLabel, '2026-10-20 – 2026-11-26')
+    assert.equal(all.daily[0].day, '2026-10-20')
+    const lastPeriod = all.daily[all.daily.length - 1]
+    assert.equal(lastPeriod.endDay ?? lastPeriod.day, '2026-11-26', 'the last period reaches the newest accounting day')
+    // A long history is grouped so the chart never draws one bar per day.
+    assert.ok(all.daily.length > 0 && all.daily.length <= 36, `bounded periods (${all.daily.length})`)
+    // Every period carries a label; grouped ones also carry their inclusive end.
+    for (const point of all.daily) {
+      assert.ok(point.label.length > 0)
+      if (point.endDay !== undefined) assert.ok(point.endDay >= point.day)
+      assert.equal(point.inRange, true, 'all has no out-of-range padding')
+      assert.equal(point.isFuture, false, 'history has no future period')
+    }
+    // The timeline and the totals agree to the token.
+    assert.equal(all.daily.reduce((sum, d) => sum + d.totalTokens, 0), all.totals.totalTokens)
+    // October usage (10M in + 50M cache + 1M out) is inside `all` but outside `month`.
+    assert.equal(all.totals.totalTokens, month.totals.totalTokens + 10_000 + 50_000 + 1_000)
+    assert.equal(all.models.find(m => m.familyId === 'claude-opus-5-5').totalTokens, 5_000)
+
+    // Account filtering narrows the span as well as the numbers.
+    const work = store.query(f.accounts, { range: 'all', accountId: 'acc-work' })
+    assert.equal(work.rangeLabel, '2026-11-23')
+    assert.equal(work.daily.length, 1)
+    assert.equal(work.totals.totalTokens, 1050)
+
+    // The standalone CLI history joins only when asked, and moves the span.
+    const withCli = store.query(f.accounts, { range: 'all', includeStandaloneCli: true })
+    assert.equal(withCli.totals.totalTokens, all.totals.totalTokens + 1100)
+    assert.equal(withCli.rangeLabel, all.rangeLabel)
+  } finally {
+    rmSync(f.root, { recursive: true, force: true })
+  }
+})
+
+test('range all answers an empty ledger without inventing a timeline', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-usage-all-empty-'))
+  try {
+    const accounts = [{ accountId: 'default', label: 'This PC', system: true, appDir: join(root, 'none'), geminiDir: root, homeDir: root }]
+    const snap = new UsageLedgerStore(join(root, 'ledger.json'), { now: () => NOW }).query(accounts, { range: 'all', force: true })
+    assert.equal(snap.status, 'ok')
+    assert.equal(snap.range, 'all')
+    assert.equal(snap.rangeLabel, '')
+    assert.deepEqual(snap.daily, [])
+    assert.equal(snap.totals.totalTokens, 0)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('range all survives a ledger hour that spans months and weeks', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-usage-all-span-'))
+  try {
+    const home = join(root, 'home')
+    const base = join(root, 'cache')
+    const accounts = [{ accountId: 'default', label: '本机', system: true, appDir: join(base, 'agy'), geminiDir: base, homeDir: home }]
+    const dir = join(accounts[0].appDir, 'conversations')
+    // One step in January and one in December of the same year: a ~11 month span.
+    const january = new Date(2026, 0, 5, 9).getTime() / 1000
+    const december = new Date(2026, 11, 20, 9).getTime() / 1000
+    writeConversationDb(dir, 'span.db', {
+      steps: [
+        { startSec: january, model: NEON_HIGH, input: 100, output: 10, cacheRead: 0, thought: 0, textOut: 10, requestId: 'req-jan' },
+        { startSec: december, model: NEON_HIGH, input: 200, output: 20, cacheRead: 0, thought: 0, textOut: 20, requestId: 'req-dec' },
+      ],
+    })
+    const snap = new UsageLedgerStore(join(base, 'ledger.json'), { now: () => NOW }).query(accounts, { range: 'all', force: true })
+    assert.equal(snap.rangeLabel, '2026-01-05 – 2026-12-20')
+    assert.ok(snap.daily.length <= 36, `monthly grouping keeps the timeline bounded (${snap.daily.length})`)
+    assert.equal(snap.daily[0].day, '2026-01-05')
+    assert.equal(snap.daily[snap.daily.length - 1].endDay ?? snap.daily[snap.daily.length - 1].day, '2026-12-20')
+    assert.equal(snap.daily.reduce((sum, d) => sum + d.totalTokens, 0), 330)
+    assert.equal(snap.totals.totalTokens, 330)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

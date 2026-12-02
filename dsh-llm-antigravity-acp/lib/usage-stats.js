@@ -534,6 +534,80 @@ function resolveRangeBounds(range, nowMs) {
         rangeLabel: `${compactDayLabel(start)} – ${compactDayLabel(todayKey)}`,
     };
 }
+const MAX_HISTORY_PERIODS = 36;
+const DAY_MS = 86_400_000;
+/** Group only the chart, never the ledger query; do not allocate every day in a long history. */
+function allHistoryPeriods(sources) {
+    let first;
+    let last;
+    for (const { selected, buckets } of sources) {
+        if (!selected)
+            continue;
+        for (const { day } of buckets) {
+            if (first === undefined || day < first)
+                first = day;
+            if (last === undefined || day > last)
+                last = day;
+        }
+    }
+    if (first === undefined || last === undefined)
+        return [];
+    // The keys already represent local civil dates. Arithmetic on their UTC
+    // midnights counts calendar days correctly across 23- and 25-hour DST days.
+    const start = Date.parse(`${first}T00:00:00Z`);
+    const end = Date.parse(`${last}T00:00:00Z`);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) {
+        // Old ledgers can contain a malformed timestamp. Keep its tokens visible.
+        return [{ day: first, endDay: last, label: `${first} – ${last}` }];
+    }
+    const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+    const days = (end - start) / DAY_MS + 1;
+    const periods = [];
+    if (days <= MAX_HISTORY_PERIODS * 7) {
+        const step = days <= MAX_HISTORY_PERIODS ? 1 : 7;
+        for (let cursor = start; cursor <= end; cursor += step * DAY_MS) {
+            const day = isoDay(cursor);
+            const label = compactDayLabel(day);
+            if (step === 1)
+                periods.push({ day, label });
+            else {
+                const endDay = isoDay(Math.min(cursor + (step - 1) * DAY_MS, end));
+                periods.push({ day, endDay, label: day === endDay ? label : `${label}–${compactDayLabel(endDay)}` });
+            }
+        }
+    }
+    else {
+        const monthIndex = (day) => Number(day.slice(0, 4)) * 12 + Number(day.slice(5, 7)) - 1;
+        const monthStart = (index) => Date.UTC(Math.floor(index / 12), index % 12, 1);
+        const startMonth = monthIndex(first);
+        const endMonth = monthIndex(last);
+        const step = Math.ceil((endMonth - startMonth + 1) / MAX_HISTORY_PERIODS);
+        for (let month = startMonth; month <= endMonth; month += step) {
+            const day = isoDay(Math.max(start, monthStart(month)));
+            const endDay = isoDay(Math.min(end, monthStart(month + step) - DAY_MS));
+            const from = day.slice(0, 7);
+            const to = endDay.slice(0, 7);
+            periods.push({ day, endDay, label: from === to ? from : `${from}–${to}` });
+        }
+    }
+    return periods;
+}
+/** Locate the unique inclusive period containing a ledger day, if the chart displays it. */
+function periodForDay(periods, day) {
+    let lo = 0;
+    let hi = periods.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const period = periods[mid];
+        if (day < period.day)
+            hi = mid - 1;
+        else if (day > (period.endDay ?? period.day))
+            lo = mid + 1;
+        else
+            return period;
+    }
+    return undefined;
+}
 // ── SQLite Single-File Read-Only Scanner ─────────────────────────────────────
 function asBytes(raw) {
     if (raw instanceof Uint8Array)
@@ -919,12 +993,19 @@ export class UsageLedgerStore {
         else {
             cachedFiles = Object.keys(ledger.files).length;
         }
-        const bounds = resolveRangeBounds(range, nowMs);
+        // `all` keeps every persisted row: the ledger's own earliest and latest days
+        // become the timeline, so an unused month never pads the chart with zeros.
+        const todayKey = localDayKey(new Date(nowMs));
+        const bounds = range === 'all'
+            ? { filterStart: '', filterEnd: '\uffff', todayKey, chartDays: [], rangeLabel: '' }
+            : resolveRangeBounds(range, nowMs);
         const chartDaySet = new Set(bounds.chartDays);
         const systemAccountId = accounts.find(a => a.system)?.accountId ?? accounts[0]?.accountId ?? 'default';
         const totalsMut = createMutableCounters();
         const modelMap = new Map();
         const dailyMap = new Map();
+        /** Rows the chart may show; assigned to a period once the timeline is known. */
+        const chartRows = [];
         for (const day of bounds.chartDays) {
             dailyMap.set(day, { counters: createMutableCounters(), segments: new Map() });
         }
@@ -947,8 +1028,9 @@ export class UsageLedgerStore {
             const matchesAccountFilter = accountId === 'all' || creditedAccountId === accountId;
             for (const row of entry.buckets) {
                 const inFilterRange = row.day >= bounds.filterStart && row.day <= bounds.filterEnd;
-                const inChartRange = chartDaySet.has(row.day);
-                if (!inFilterRange && !inChartRange)
+                // `all` has no cutoff, so every row it keeps can reach the chart.
+                const onChart = range === 'all' || chartDaySet.has(row.day);
+                if (!inFilterRange && !onChart)
                     continue;
                 // Re-resolve model names dynamically in case new enum mappings or user aliases were learned.
                 const resolved = row.modelEnum !== undefined
@@ -992,27 +1074,42 @@ export class UsageLedgerStore {
                     }
                     addBucketToCounters(mEntry.counters, row, cost);
                 }
-                if (inChartRange) {
-                    const dayBucket = dailyMap.get(row.day);
-                    if (dayBucket !== undefined) {
-                        addBucketToCounters(dayBucket.counters, row, cost);
-                        const seg = dayBucket.segments.get(familyId);
-                        const rowTokens = row.inputTokens + row.cacheReadTokens + row.cacheWriteTokens + row.outputTokens;
-                        if (seg !== undefined) {
-                            seg.totalTokens += rowTokens;
-                            seg.estimatedUsd += cost.estimatedUsd;
-                        }
-                        else {
-                            dayBucket.segments.set(familyId, {
-                                familyId,
-                                name: displayFamilyName,
-                                colorGroup,
-                                totalTokens: rowTokens,
-                                estimatedUsd: cost.estimatedUsd,
-                            });
-                        }
-                    }
-                }
+                if (onChart)
+                    chartRows.push({ row, familyId, displayFamilyName, colorGroup, cost });
+            }
+        }
+        // The timeline: fixed days for a bounded range, or the selected view's own
+        // history for `all`, grouped so a long ledger never draws thousands of bars.
+        const periods = range === 'all'
+            ? allHistoryPeriods([{ selected: true, buckets: chartRows.map(item => item.row) }])
+            : bounds.chartDays.map(day => ({ day, label: compactDayLabel(day) }));
+        for (const period of periods) {
+            if (!dailyMap.has(period.day)) {
+                dailyMap.set(period.day, { counters: createMutableCounters(), segments: new Map() });
+            }
+        }
+        for (const item of chartRows) {
+            const period = periodForDay(periods, item.row.day);
+            if (period === undefined)
+                continue;
+            const dayBucket = dailyMap.get(period.day);
+            if (dayBucket === undefined)
+                continue;
+            addBucketToCounters(dayBucket.counters, item.row, item.cost);
+            const seg = dayBucket.segments.get(item.familyId);
+            const rowTokens = item.row.inputTokens + item.row.cacheReadTokens + item.row.cacheWriteTokens + item.row.outputTokens;
+            if (seg !== undefined) {
+                seg.totalTokens += rowTokens;
+                seg.estimatedUsd += item.cost.estimatedUsd;
+            }
+            else {
+                dayBucket.segments.set(item.familyId, {
+                    familyId: item.familyId,
+                    name: item.displayFamilyName,
+                    colorGroup: item.colorGroup,
+                    totalTokens: rowTokens,
+                    estimatedUsd: item.cost.estimatedUsd,
+                });
             }
         }
         const totals = finalizeCounters(totalsMut);
@@ -1030,8 +1127,8 @@ export class UsageLedgerStore {
             };
         })
             .sort((a, b) => b.totalTokens - a.totalTokens || b.calls - a.calls || a.name.localeCompare(b.name));
-        const daily = bounds.chartDays.map((day) => {
-            const bucket = dailyMap.get(day);
+        const daily = periods.map((period) => {
+            const bucket = dailyMap.get(period.day) ?? { counters: createMutableCounters(), segments: new Map() };
             const finalized = finalizeCounters(bucket.counters);
             const segments = [...bucket.segments.values()]
                 .map(s => ({
@@ -1039,16 +1136,26 @@ export class UsageLedgerStore {
                 estimatedUsd: Math.round(s.estimatedUsd * 10_000) / 10_000,
             }))
                 .sort((a, b) => b.totalTokens - a.totalTokens);
+            const periodEnd = period.endDay ?? period.day;
             return {
-                day,
-                label: compactDayLabel(day),
-                isToday: day === bounds.todayKey,
-                isFuture: day > bounds.todayKey,
-                inRange: day >= bounds.filterStart && day <= bounds.filterEnd,
+                day: period.day,
+                ...(period.endDay !== undefined ? { endDay: period.endDay } : {}),
+                label: period.label,
+                isToday: bounds.todayKey >= period.day && bounds.todayKey <= periodEnd,
+                isFuture: period.day > bounds.todayKey,
+                inRange: range === 'all' || (period.day >= bounds.filterStart && period.day <= bounds.filterEnd),
                 ...finalized,
                 segments,
             };
         });
+        // `all` names its own span; a bounded range already has one.
+        const rangeLabel = range === 'all'
+            ? periods.length === 0
+                ? ''
+                : periods.length === 1 && periods[0].endDay === undefined
+                    ? periods[0].day
+                    : `${periods[0].day} – ${periods[periods.length - 1].endDay ?? periods[periods.length - 1].day}`
+            : bounds.rangeLabel;
         let allAccountsTotalTokens = 0;
         const rawAccountRows = accounts.map((acc) => {
             const finalized = finalizeCounters(accountMutMap.get(acc.accountId) ?? createMutableCounters());
@@ -1069,7 +1176,7 @@ export class UsageLedgerStore {
             status: 'ok',
             updatedAt: new Date(nowMs).toISOString(),
             range,
-            rangeLabel: bounds.rangeLabel,
+            rangeLabel,
             accountId,
             groupBy,
             includeStandaloneCli,
