@@ -490,6 +490,7 @@ export class AntigravityRuntime {
             for (const conv of this.conversations.values()) {
                 if (conv.accountId !== id)
                     continue;
+                this.dropTurn(conv, 'The account serving this conversation was removed.');
                 void this.resetSession(conv);
                 conv.accountId = undefined;
             }
@@ -668,7 +669,7 @@ export class AntigravityRuntime {
             }
         }
         if (this.recomputeUnionCatalog())
-            this.host.onModelsChanged();
+            this.notifyModelsChanged();
     }
     recomputeUnionCatalog() {
         const inventories = [];
@@ -719,29 +720,33 @@ export class AntigravityRuntime {
                 });
             }
             if (this.recomputeUnionCatalog()) {
-                this.host.onModelsChanged();
+                this.notifyModelsChanged();
                 return;
             }
         }
         if (this.catalog.observe(options, available, this.providerVisible())) {
-            this.host.onModelsChanged();
+            this.notifyModelsChanged();
         }
     }
     /**
      * Read the stored email, refresh-token presence, and upstream Cloud Code
      * tier/catalog/quota of configured accounts.
-     * @param _fetchAll - reserved for callers requesting explicit inspection of every account.
+     * @param fetchQuota - when true, also inspect active accounts' quota.
      */
     async refreshAccountEmails(fetchQuota = false) {
+        if (this.disposed)
+            return;
         const epoch = this.identityEpoch;
         await Promise.all([...this.slots.values()].map(async (slot) => {
+            if (this.disposed)
+                return;
             const credOpts = this.credentialOptionsFor(slot);
             const identity = await readAccountIdentity(slot.layout, this.host.runCommand, this.platform, credOpts).catch(() => ({
                 email: undefined,
                 hasRefreshToken: false,
                 raw: undefined,
             }));
-            if (this.identityEpoch !== epoch)
+            if (this.disposed || this.identityEpoch !== epoch)
                 return;
             slot.email = identity.email;
             slot.hasRefreshToken = identity.hasRefreshToken;
@@ -751,7 +756,7 @@ export class AntigravityRuntime {
             const isSuspended = this.health.get(slot.layout.id)?.tosSuspended === true;
             if (fetchQuota && slot.layout.enabled && !isSuspended && identity.email !== undefined && identity.email.length > 0) {
                 const snap = await this.quota.readFor(slot.layout.id, slot.env, false, slot.layout, credOpts).catch(() => undefined);
-                if (this.identityEpoch !== epoch)
+                if (this.disposed || this.identityEpoch !== epoch)
                     return;
                 if (snap !== undefined) {
                     if (snap.status === 'ok')
@@ -1307,6 +1312,7 @@ export class AntigravityRuntime {
     async warmupSlotViaAcp(slot) {
         try {
             const proc = await this.ensureSlotReady(slot);
+            this.pool.touch(slot.layout.id);
             const result = await proc.newSession({
                 cwd: slot.preflight?.workspace ?? slot.layout.workspace,
                 mcpServers: [],
@@ -2153,7 +2159,7 @@ export class AntigravityRuntime {
         slot.preflightBinarySig = this.binaryStatSignature(slot.preflight.binary);
         this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`);
         if (prev !== unlock.status)
-            this.host.onModelsChanged();
+            this.notifyModelsChanged();
     }
     onProcessExit(proc, error) {
         for (const slot of this.slots.values()) {
@@ -2499,21 +2505,7 @@ export class AntigravityRuntime {
                         conv.usageCursor = batch.maxIdx;
                         conv.health.observeStepBatchHealth(options.model, effort, batch);
                         turn.recordStepBatch(batch);
-                        const lastStep = batch.steps[batch.steps.length - 1];
-                        if (batch.steps.length > 1 && lastStep !== undefined) {
-                            const sumOut = batch.usage.outputTokens ?? 0;
-                            const sumThought = batch.usage.thoughtTokens ?? 0;
-                            const latestUsage = {
-                                inputTokens: lastStep.inputTokens,
-                                outputTokens: sumOut,
-                                cachedReadTokens: lastStep.cachedReadTokens,
-                                cachedWriteTokens: lastStep.cachedWriteTokens,
-                                thoughtTokens: sumThought,
-                                totalTokens: lastStep.inputTokens + lastStep.cachedReadTokens + lastStep.cachedWriteTokens + sumOut,
-                            };
-                            return { usage: latestUsage, calls: 1 };
-                        }
-                        return { usage: batch.usage, calls: batch.calls };
+                        return summarizeStepBatchUsage(batch);
                     }
                     if (source !== 'gen')
                         return undefined;
@@ -2728,7 +2720,7 @@ export class AntigravityRuntime {
             return undefined;
         if (this.usageSource(conv, dbPath) !== 'gen')
             return undefined;
-        const model = conv.model ?? 'gemini-4-argon';
+        const model = conv.model ?? 'gemini-4-hydrogen';
         const effort = conv.effort ?? this.defaultEffort();
         let verdict;
         const unlock = await this.gateMutex.acquire(conv.key);
@@ -3095,7 +3087,7 @@ export class AntigravityRuntime {
                     await this.quotaFor(target.layout.id, false).catch(() => undefined);
                 }
                 if (this.recomputeUnionCatalog())
-                    this.host.onModelsChanged();
+                    this.notifyModelsChanged();
                 return this.status();
             }
             finally {
@@ -3137,7 +3129,7 @@ export class AntigravityRuntime {
                 await this.quotaFor(target.layout.id, false).catch(() => undefined);
             }
             if (this.recomputeUnionCatalog())
-                this.host.onModelsChanged();
+                this.notifyModelsChanged();
             return this.status();
         }
         finally {
@@ -3271,7 +3263,7 @@ export class AntigravityRuntime {
         this.quota.clearAccount(targetSlot.layout.id);
         await this.quotaFor(targetSlot.layout.id, true).catch(() => undefined);
         if (this.recomputeUnionCatalog())
-            this.host.onModelsChanged();
+            this.notifyModelsChanged();
         return {
             accountId: targetSlot.layout.id,
             email,
@@ -3439,6 +3431,11 @@ export class AntigravityRuntime {
             : [binary, 'acp', '--login'];
         const child = this.host.spawnAcp(argv, slot.layout.workspace, slot.env);
         const { url, detail, outputTail } = await readLoginUrl(child, 45_000);
+        if (this.disposed) {
+            child.terminate();
+            await child.exited.catch(() => undefined);
+            throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT');
+        }
         if (url.length === 0) {
             child.terminate();
             const reason = detail.length > 0 ? ` (${detail})` : '';
@@ -3515,7 +3512,7 @@ export class AntigravityRuntime {
             this.quota.clearAccount(slot.layout.id);
             await this.quotaFor(slot.layout.id, true).catch(() => undefined);
             if (this.recomputeUnionCatalog())
-                this.host.onModelsChanged();
+                this.notifyModelsChanged();
         };
         if (this.platform === 'win32' && slot.layout.system) {
             if (outcome.code !== 0) {

@@ -82,6 +82,7 @@ test('observeSlotCatalog keeps xhigh efforts through union catalog and adapter.r
     defaultEffort: () => 'high',
     contextWindowFor: () => 1048576,
     recomputeUnionCatalog: AntigravityRuntime.prototype.recomputeUnionCatalog,
+    notifyModelsChanged: AntigravityRuntime.prototype.notifyModelsChanged,
     observeSlotCatalog: AntigravityRuntime.prototype.observeSlotCatalog,
   }
 

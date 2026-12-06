@@ -687,6 +687,7 @@ export class AntigravityRuntime implements AccountAdmin {
       if (live.has(id)) continue
       for (const conv of this.conversations.values()) {
         if (conv.accountId !== id) continue
+        this.dropTurn(conv, 'The account serving this conversation was removed.')
         void this.resetSession(conv)
         conv.accountId = undefined
       }
@@ -861,7 +862,7 @@ export class AntigravityRuntime implements AccountAdmin {
         if (key === 'claude') this.pool.exhaustFor(slot.layout.id, 'gpt-oss', weekly.resetTime)
       }
     }
-    if (this.recomputeUnionCatalog()) this.host.onModelsChanged()
+    if (this.recomputeUnionCatalog()) this.notifyModelsChanged()
   }
 
   private recomputeUnionCatalog(): boolean {
@@ -915,30 +916,32 @@ export class AntigravityRuntime implements AccountAdmin {
         })
       }
       if (this.recomputeUnionCatalog()) {
-        this.host.onModelsChanged()
+        this.notifyModelsChanged()
         return
       }
     }
     if (this.catalog.observe(options, available, this.providerVisible())) {
-      this.host.onModelsChanged()
+      this.notifyModelsChanged()
     }
   }
 
   /**
    * Read the stored email, refresh-token presence, and upstream Cloud Code
    * tier/catalog/quota of configured accounts.
-   * @param _fetchAll - reserved for callers requesting explicit inspection of every account.
+   * @param fetchQuota - when true, also inspect active accounts' quota.
    */
   async refreshAccountEmails(fetchQuota = false): Promise<void> {
+    if (this.disposed) return
     const epoch = this.identityEpoch
     await Promise.all([...this.slots.values()].map(async (slot) => {
+      if (this.disposed) return
       const credOpts = this.credentialOptionsFor(slot)
       const identity = await readAccountIdentity(slot.layout, this.host.runCommand, this.platform, credOpts).catch(() => ({
         email: undefined,
         hasRefreshToken: false,
         raw: undefined,
       }))
-      if (this.identityEpoch !== epoch) return
+      if (this.disposed || this.identityEpoch !== epoch) return
       slot.email = identity.email
       slot.hasRefreshToken = identity.hasRefreshToken
       // Anti-risk hygiene: never auto-probe disabled or ToS-suspended accounts in the background.
@@ -947,7 +950,7 @@ export class AntigravityRuntime implements AccountAdmin {
       const isSuspended = this.health.get(slot.layout.id)?.tosSuspended === true
       if (fetchQuota && slot.layout.enabled && !isSuspended && identity.email !== undefined && identity.email.length > 0) {
         const snap = await this.quota.readFor(slot.layout.id, slot.env, false, slot.layout, credOpts).catch(() => undefined)
-        if (this.identityEpoch !== epoch) return
+        if (this.disposed || this.identityEpoch !== epoch) return
         if (snap !== undefined) {
           if (snap.status === 'ok') this.applyQuotaToSlot(slot, snap)
           else this.noteQuotaHealth(slot, snap)
@@ -1489,6 +1492,7 @@ export class AntigravityRuntime implements AccountAdmin {
   private async warmupSlotViaAcp(slot: AccountSlot): Promise<void> {
     try {
       const proc = await this.ensureSlotReady(slot)
+      this.pool.touch(slot.layout.id)
       const result = await proc.newSession({
         cwd: slot.preflight?.workspace ?? slot.layout.workspace,
         mcpServers: [],
@@ -2363,7 +2367,7 @@ export class AntigravityRuntime implements AccountAdmin {
     slot.preflight = { ...slot.preflight, version, unlock }
     slot.preflightBinarySig = this.binaryStatSignature(slot.preflight.binary)
     this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`)
-    if (prev !== unlock.status) this.host.onModelsChanged()
+    if (prev !== unlock.status) this.notifyModelsChanged()
   }
 
   private onProcessExit(proc: AcpProcess, error: Error): void {
@@ -2739,21 +2743,7 @@ export class AntigravityRuntime implements AccountAdmin {
             conv.usageCursor = batch.maxIdx
             conv.health.observeStepBatchHealth(options.model, effort, batch)
             turn.recordStepBatch(batch)
-            const lastStep = batch.steps[batch.steps.length - 1]
-            if (batch.steps.length > 1 && lastStep !== undefined) {
-              const sumOut = batch.usage.outputTokens ?? 0
-              const sumThought = batch.usage.thoughtTokens ?? 0
-              const latestUsage: NonNullable<AcpPromptResult['usage']> = {
-                inputTokens: lastStep.inputTokens,
-                outputTokens: sumOut,
-                cachedReadTokens: lastStep.cachedReadTokens,
-                cachedWriteTokens: lastStep.cachedWriteTokens,
-                thoughtTokens: sumThought,
-                totalTokens: lastStep.inputTokens + lastStep.cachedReadTokens + lastStep.cachedWriteTokens + sumOut,
-              }
-              return { usage: latestUsage, calls: 1 }
-            }
-            return { usage: batch.usage, calls: batch.calls }
+            return summarizeStepBatchUsage(batch)
           }
           if (source !== 'gen') return undefined
           // A tool step already read its generation in the gate and a text step in the
@@ -2955,7 +2945,7 @@ export class AntigravityRuntime implements AccountAdmin {
     const dbPath = sessionDbPath(slot.layout.geminiDir, conv.sessionId)
     if (!existsSync(dbPath)) return undefined
     if (this.usageSource(conv, dbPath) !== 'gen') return undefined
-    const model = conv.model ?? 'gemini-4-argon'
+    const model = conv.model ?? 'gemini-4-hydrogen'
     const effort = conv.effort ?? this.defaultEffort()
 
     let verdict: DegradeFingerprintResult | undefined
@@ -3315,7 +3305,7 @@ export class AntigravityRuntime implements AccountAdmin {
         if (this.quota.peekFor(target.layout.id) === undefined) {
           await this.quotaFor(target.layout.id, false).catch(() => undefined)
         }
-        if (this.recomputeUnionCatalog()) this.host.onModelsChanged()
+        if (this.recomputeUnionCatalog()) this.notifyModelsChanged()
         return this.status()
       } finally {
         release()
@@ -3361,7 +3351,7 @@ export class AntigravityRuntime implements AccountAdmin {
       if (this.quota.peekFor(target.layout.id) === undefined) {
         await this.quotaFor(target.layout.id, false).catch(() => undefined)
       }
-      if (this.recomputeUnionCatalog()) this.host.onModelsChanged()
+      if (this.recomputeUnionCatalog()) this.notifyModelsChanged()
       return this.status()
     } finally {
       release()
@@ -3498,7 +3488,7 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     this.quota.clearAccount(targetSlot.layout.id)
     await this.quotaFor(targetSlot.layout.id, true).catch(() => undefined)
-    if (this.recomputeUnionCatalog()) this.host.onModelsChanged()
+    if (this.recomputeUnionCatalog()) this.notifyModelsChanged()
     return {
       accountId: targetSlot.layout.id,
       email,
@@ -3665,6 +3655,11 @@ export class AntigravityRuntime implements AccountAdmin {
       : [binary, 'acp', '--login']
     const child = this.host.spawnAcp(argv, slot.layout.workspace, slot.env)
     const { url, detail, outputTail } = await readLoginUrl(child, 45_000)
+    if (this.disposed) {
+      child.terminate()
+      await child.exited.catch(() => undefined)
+      throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
+    }
     if (url.length === 0) {
       child.terminate()
       const reason = detail.length > 0 ? ` (${detail})` : ''
@@ -3736,7 +3731,7 @@ export class AntigravityRuntime implements AccountAdmin {
       }
       this.quota.clearAccount(slot.layout.id)
       await this.quotaFor(slot.layout.id, true).catch(() => undefined)
-      if (this.recomputeUnionCatalog()) this.host.onModelsChanged()
+      if (this.recomputeUnionCatalog()) this.notifyModelsChanged()
     }
     if (this.platform === 'win32' && slot.layout.system) {
       if (outcome.code !== 0) {
