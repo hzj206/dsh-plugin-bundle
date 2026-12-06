@@ -64,11 +64,12 @@ test('D3: isGemini4Flagship covers Neon and Hydrogen while excluding orchestrato
   assert.equal(isHighSpeedGemini4('gemini-4-argon'), false)
   assert.equal(isHighReasoningEffort('high'), true)
   assert.equal(isHighReasoningEffort('xhigh'), true)
+  assert.equal(isHighReasoningEffort('max'), true)
   assert.equal(isHighReasoningEffort('medium'), false)
   assert.equal(isHighReasoningEffort('low'), false)
 })
 
-test('D3: Neon xhigh catches 128K truncation & zero-thought while ignoring buffered single-chunk bursts', () => {
+test('D3: Neon xhigh catches 128K truncation & corroborated zero-thought while ignoring buffered single-chunk bursts', () => {
   // 128K head-slice truncation on Neon xhigh -> degraded (+5)
   const truncated = evaluateDegradeFingerprint({
     model: 'gemini-4-neon',
@@ -83,8 +84,8 @@ test('D3: Neon xhigh catches 128K truncation & zero-thought while ignoring buffe
   assert.equal(truncated.degraded, true)
   assert.ok(truncated.signals.some(s => s.kind === 'context_truncated'))
 
-  // Zero thought under xhigh effort -> degraded (+3)
-  const zeroThought = evaluateDegradeFingerprint({
+  // Zero thought alone on an exact-prefix cache step records shallow_thought but requires a second signal to degrade.
+  const loneZeroThought = evaluateDegradeFingerprint({
     model: 'gemini-4-neon',
     effort: 'xhigh',
     step: {
@@ -92,9 +93,22 @@ test('D3: Neon xhigh catches 128K truncation & zero-thought while ignoring buffe
       textOutTokens: 180, ttftSeconds: 4.2, streamSeconds: 2.0, wallSeconds: 6.2,
     },
   })
-  assert.equal(zeroThought.evaluated, true)
-  assert.equal(zeroThought.degraded, true)
-  assert.ok(zeroThought.signals.some(s => s.kind === 'shallow_thought' && s.points === 3))
+  assert.equal(loneZeroThought.evaluated, true)
+  assert.equal(loneZeroThought.degraded, false)
+  assert.ok(loneZeroThought.signals.some(s => s.kind === 'shallow_thought' && s.points === 3))
+
+  // Zero thought corroborated by 2048-block quantized cache -> degraded.
+  const corroboratedZeroThought = evaluateDegradeFingerprint({
+    model: 'gemini-4-neon',
+    effort: 'xhigh',
+    step: {
+      inputTokens: 12_000, cachedReadTokens: 81_920, outputTokens: 180, thoughtTokens: 0,
+      textOutTokens: 180, ttftSeconds: 4.2, streamSeconds: 2.0, wallSeconds: 6.2,
+    },
+  })
+  assert.equal(corroboratedZeroThought.degraded, true)
+  assert.ok(corroboratedZeroThought.signals.some(s => s.kind === 'shallow_thought'))
+  assert.ok(corroboratedZeroThought.signals.some(s => s.kind === 'block_cache'))
 
   // Real Neon buffered single-chunk delivery (streamSeconds=0.071 -> 12,011 tok/s artifact, wallTps=65)
   const bufferedBurst = evaluateDegradeFingerprint({
@@ -110,7 +124,7 @@ test('D3: Neon xhigh catches 128K truncation & zero-thought while ignoring buffe
   assert.equal(bufferedBurst.signals.some(s => s.kind === 'fast_decode'), false)
 })
 
-test('D3: Hydrogen calibration keeps healthy high-speed 508K decodes clean while catching truncation and zero-thought', () => {
+test('D3: Hydrogen calibration keeps healthy high-speed 508K decodes clean while catching truncation and corroborated zero-thought', () => {
   // Real healthy Hydrogen sample from production (508K exact cache, 245 wall tok/s, 4.3s TTFT, 299 thought)
   const healthyFast = evaluateDegradeFingerprint({
     model: 'gemini-4-hydrogen',
@@ -138,13 +152,13 @@ test('D3: Hydrogen calibration keeps healthy high-speed 508K decodes clean while
   assert.equal(truncated.degraded, true)
   assert.ok(truncated.signals.some(s => s.kind === 'context_truncated'))
 
-  // Zero thought on Hydrogen xhigh -> caught (+3)
+  // Zero thought corroborated by block-aligned cache on Hydrogen xhigh -> caught
   const zeroThought = evaluateDegradeFingerprint({
     model: 'gemini-4-hydrogen',
     effort: 'xhigh',
     isToolStep: true,
     step: {
-      inputTokens: 5_000, cachedReadTokens: 50_111, outputTokens: 90, thoughtTokens: 0,
+      inputTokens: 5_000, cachedReadTokens: 49_152, outputTokens: 90, thoughtTokens: 0,
       textOutTokens: 90, ttftSeconds: 2.5, streamSeconds: 0.9, wallSeconds: 3.4,
     },
   })

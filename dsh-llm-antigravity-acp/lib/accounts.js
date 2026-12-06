@@ -520,9 +520,9 @@ function shellQuote(value) {
  * @param platform - target platform, injectable for tests.
  * @returns true when a new keychain had to be created.
  */
-export async function ensureLayout(layout, run, platform = process.platform) {
+export async function ensureLayout(layout, run, platform = process.platform, engineMode = 'bridge') {
     mkdirSync(layout.homeDir, { recursive: true });
-    prepareHome(layout.geminiDir, layout.homeDir);
+    prepareHome(layout.geminiDir, layout.homeDir, engineMode);
     if (layout.system || platform !== 'darwin')
         return false;
     return ensureLoginKeychain(layout, run);

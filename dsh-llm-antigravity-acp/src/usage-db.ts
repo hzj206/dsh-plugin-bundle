@@ -61,8 +61,8 @@ export interface StepUsageSample {
   calls: number
   /** Summed usage, `totalTokens = input + cachedRead + cachedWrite + output`. */
   usage: NonNullable<AcpPromptResult['usage']>
-  /** Per-model-step billed counters, oldest first. */
-  steps: DecodedModelUsage[]
+  /** Per-model-step billed counters (with optional provider stream duration), oldest first. */
+  steps: Array<DecodedModelUsage & { streamSeconds?: number }>
 }
 
 /** Aggregated model-step usage and per-step records read after a step cursor. */
@@ -116,6 +116,25 @@ export interface DegradeSignal {
   ttftSeconds?: number
 }
 
+/** Gemini 4 flagship families judged by the route-health fingerprint. */
+export const GEMINI4_FAMILIES = ['hydrogen', 'neon', 'carbon', 'argon'] as const
+/** One Gemini 4 flagship family. */
+export type Gemini4Family = typeof GEMINI4_FAMILIES[number]
+/** Per-family wall-clock decode ceilings in tokens per second; `0` disables `fast_decode` for that family. */
+export type FastDecodeCeilings = Partial<Record<Gemini4Family, number>>
+
+/**
+ * Default wall-clock decode ceilings: the p99 of each family's steps in the
+ * official Antigravity App (local `gen_metadata`, 60 days, outputs >= 350
+ * tokens) plus about 20%: Hydrogen 274, Neon 146, Carbon 106, Argon 97 tok/s.
+ */
+export const DEFAULT_FAST_DECODE_WALL_TPS: Readonly<Record<Gemini4Family, number>> = {
+  hydrogen: 330,
+  neon: 175,
+  carbon: 130,
+  argon: 120,
+}
+
 /** Inputs required to evaluate the 5-dimensional fingerprint on one model step. */
 export interface DegradeFingerprintInput {
   model: string
@@ -141,6 +160,8 @@ export interface DegradeFingerprintInput {
   prevTotalInput?: number
   /** Consecutive immediately preceding steps with `cachedReadTokens >= 4096` divisible by `2048`. */
   priorBlockAlignedCount?: number
+  /** Per-family wall-clock decode ceilings; missing families use {@link DEFAULT_FAST_DECODE_WALL_TPS}. */
+  fastDecodeWallTps?: FastDecodeCeilings
 }
 
 /** Scored verdict of the 5-dimensional composite shadow-degradation evaluator. */
@@ -672,7 +693,22 @@ export function readModelStepTail(dbPath: string, limit: number): StepUsageBatch
  * @returns true for `high` and `xhigh`.
  */
 export function isHighReasoningEffort(effort: string | undefined): boolean {
-  return effort === 'high' || effort === 'xhigh'
+  return effort === 'high' || effort === 'xhigh' || effort === 'max'
+}
+
+/**
+ * Resolve which Gemini 4 flagship family one model id belongs to, excluding
+ * orchestrator wrapper models that dispatch across heterogeneous sub-models.
+ * @param model - model id or display name.
+ * @returns the flagship family id, or undefined for other models.
+ */
+export function gemini4Family(model: string): Gemini4Family | undefined {
+  if (/orchestrator/i.test(model)) return undefined
+  if (/hydrogen/i.test(model)) return 'hydrogen'
+  if (/neon/i.test(model)) return 'neon'
+  if (/carbon/i.test(model)) return 'carbon'
+  if (/argon/i.test(model)) return 'argon'
+  return undefined
 }
 
 /**
@@ -684,8 +720,7 @@ export function isHighReasoningEffort(effort: string | undefined): boolean {
  * @returns true for Argon, Carbon, Gemini 4 Neon, or Gemini 4 Hydrogen variants.
  */
 export function isGemini4Flagship(model: string): boolean {
-  if (/orchestrator/i.test(model)) return false
-  return /(?:argon|carbon|gemini[-\s_]*4[-\s_]*(?:neon|hydrogen))/i.test(model)
+  return gemini4Family(model) !== undefined
 }
 
 /**
@@ -695,8 +730,7 @@ export function isGemini4Flagship(model: string): boolean {
  * @returns true for Gemini 4 Hydrogen variants.
  */
 export function isHighSpeedGemini4(model: string): boolean {
-  if (/orchestrator/i.test(model)) return false
-  return /gemini[-\s_]*4[-\s_]*hydrogen/i.test(model)
+  return gemini4Family(model) === 'hydrogen'
 }
 
 /**
@@ -720,7 +754,8 @@ export function evaluateDegradeFingerprint(input: DegradeFingerprintInput): Degr
   const blockAlignedCache = step.cachedReadTokens >= 4_096 && step.cachedReadTokens % 2048 === 0
   const exactPrefixCache = step.cachedReadTokens > 0 && step.cachedReadTokens % 2048 !== 0
 
-  if (!isGemini4Flagship(input.model) || (contextTokens === 0 && step.outputTokens === 0)) {
+  const family = gemini4Family(input.model)
+  if (family === undefined || (contextTokens === 0 && step.outputTokens === 0)) {
     return {
       evaluated: false,
       degraded: false,
@@ -783,28 +818,16 @@ export function evaluateDegradeFingerprint(input: DegradeFingerprintInput): Degr
     })
   }
 
-  // F3: Fallback-tier decode velocity ceiling (+2, +3 on a cold-prefix burst).
-  // Require streamSeconds >= 0.5 (0.8 on Hydrogen) so single-chunk buffered tool/finish
-  // deliveries (~0.07s) cannot produce artificial 3,000-30,000 tok/s spikes.
-  // Hydrogen is natively a high-throughput Gemini 4 model (healthy p90 ~159 tok/s wall,
-  // bursts to ~320 tok/s), so it uses a higher physical velocity ceiling than Argon/Carbon/Neon.
-  const highSpeedFamily = isHighSpeedGemini4(input.model)
-  const fastStream = highSpeedFamily
-    ? (step.streamSeconds >= 0.8 && step.textOutTokens >= 200 && rawStreamTps >= 450)
-    : (step.streamSeconds >= 0.5 && step.textOutTokens >= 200 && rawStreamTps >= 220)
-  const fastWall = highSpeedFamily
-    ? (step.outputTokens >= 350 && rawWallTps >= 380)
-    : (step.outputTokens >= 350 && rawWallTps >= 180)
-  if (fastStream || fastWall) {
-    // No prefix cache read plus a sub-5.5s TTFT and a fast decode: only the fallback pool
-    // answers a cold 2048-block prompt that fast, so the cold burst corroborates by itself.
-    const coldBurst = step.cachedReadTokens === 0 && fastWall && step.ttftSeconds > 0 && step.ttftSeconds < 5.5
-    const pts = coldBurst ? 3 : 2
-    score += pts
+  // F3: Wall-clock decode speed above the family's ceiling (+2). Text-only stream speed is not
+  // judged: text that follows thinking or a tool call often arrives in one burst, so its
+  // stream window can be near zero on a healthy route.
+  const wallCeiling = input.fastDecodeWallTps?.[family] ?? DEFAULT_FAST_DECODE_WALL_TPS[family]
+  if (wallCeiling > 0 && step.outputTokens >= 350 && rawWallTps >= wallCeiling) {
+    score += 2
     signals.push({
       kind: 'fast_decode',
-      points: pts,
-      detail: fastStream ? `${Math.round(rawStreamTps)} tok/s` : `${Math.round(rawWallTps)} tok/s`,
+      points: 2,
+      detail: `${Math.round(rawWallTps)} tok/s`,
       streamTps,
       wallTps,
     })
@@ -824,7 +847,7 @@ export function evaluateDegradeFingerprint(input: DegradeFingerprintInput): Degr
     })
   }
 
-  // F5: Zero or shallow thinking under High / XHigh effort.
+  // F5: Zero thinking under High / XHigh / Max effort.
   if (isHighReasoningEffort(input.effort)) {
     const nonTrivialZeroThought = step.thoughtTokens === 0
       && (step.outputTokens >= 60 || (input.isToolStep === true && step.outputTokens > 0))
@@ -838,25 +861,16 @@ export function evaluateDegradeFingerprint(input: DegradeFingerprintInput): Degr
         thoughtTokens: 0,
         ttftSeconds,
       })
-    } else if (!highSpeedFamily && step.outputTokens >= 400 && step.ttftSeconds > 0 && step.ttftSeconds < 4.5 && step.thoughtTokens < 650) {
-      score += 1
-      signals.push({
-        kind: 'shallow_thought',
-        points: 1,
-        detail: `${step.ttftSeconds.toFixed(1)}s`,
-        thoughtTokens: step.thoughtTokens,
-        ttftSeconds,
-      })
     }
   }
 
-  // `block_cache` is a granularity artifact rather than proof of fallback routing: on its own it
-  // may raise the displayed score, but a non-`block_cache` signal must corroborate the verdict.
-  const hadCorroboratingSignal = signals.some(signal => signal.kind !== 'block_cache')
+  // Truncation proves the model never saw the full request. Every other signal also appears on
+  // healthy routes (cache expiry, fast families, adaptive thinking), so it needs a second one.
+  const truncated = signals.some(signal => signal.kind === 'context_truncated')
 
   return {
     evaluated: true,
-    degraded: score >= 3 && hadCorroboratingSignal,
+    degraded: truncated || signals.length >= 2,
     score,
     signals,
     streamTps,

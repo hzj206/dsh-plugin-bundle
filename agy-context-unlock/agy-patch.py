@@ -1041,12 +1041,21 @@ def patch_env(data, funcs, text_va, text_off, arch):
 
     hits = [m.start() for m in re.finditer(re.escape(GETENV_STUB_ARM64), body)]
     if len(hits) != 1:
-        # Check if `bl os.Getenv` is already wired inside store.AutoCompactOverride
+        # Check if `bl os.Getenv` is already wired inside store.AutoCompactOverride (direct or 1-hop helper).
         getenv_va = text_va + funcs["os.Getenv"][0]
+        text_limit = text_va + (len(data) - text_off)
         for rel in range(0, len(body) - 4, 4):
             w = struct.unpack_from("<I", body, rel)[0]
-            if decode_bl_target(site_va + rel, w) == getenv_va:
+            callee_va = decode_bl_target(site_va + rel, w)
+            if callee_va == getenv_va:
                 return False, f"[EnvFix] {FUNC_OVERRIDE}: already patched"
+            if callee_va is not None and text_va <= callee_va < text_limit:
+                callee_off = text_off + (callee_va - text_va)
+                callee_body = data[callee_off:min(len(data), callee_off + 128)]
+                for c_rel in range(0, len(callee_body) - 4, 4):
+                    cw = struct.unpack_from("<I", callee_body, c_rel)[0]
+                    if decode_bl_target(callee_va + c_rel, cw) == getenv_va:
+                        return False, f"[EnvFix] {FUNC_OVERRIDE}: already reads {ENV_NAME.decode()} natively"
         raise PatchError(f"{FUNC_OVERRIDE}: expected 1 folded Getenv stub, found {len(hits)}")
 
     site = start + hits[0]

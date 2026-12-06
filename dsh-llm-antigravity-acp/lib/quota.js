@@ -309,6 +309,7 @@ export class QuotaReader {
     cached = new Map();
     errorBackoff = new Map();
     inflight = new Map();
+    unhealthyHosts = new Map();
     /**
      * @param binary - returns the agy executable for CLI fallback.
      * @param run - helper command runner.
@@ -375,6 +376,7 @@ export class QuotaReader {
     clear() {
         this.cached.clear();
         this.errorBackoff.clear();
+        this.unhealthyHosts.clear();
     }
     /** Forget the cached snapshot and error backoff of one account. */
     clearAccount(accountId) {
@@ -397,6 +399,7 @@ export class QuotaReader {
                     layout,
                     env,
                     runCommand: this.run,
+                    unhealthyHosts: this.unhealthyHosts,
                     ...(this.transport !== undefined ? { transport: this.transport } : {}),
                     ...(credentialOptions !== undefined ? { credentialOptions } : {}),
                 });

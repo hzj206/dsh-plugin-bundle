@@ -834,6 +834,7 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
     '超长续写3 段',
     '降智处理128K截断重答',
     '引擎模式DSH 工具桥接',
+    '提示词混淆开启（默认）',
     '压缩触发计量按真实账单校准（推荐）',
     '额度查询方式Cloud Code 直连（含套餐等级）',
   ])
@@ -844,8 +845,9 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
   assert.match(hintText(rows[2]), /自动接着写/)
   assert.match(hintText(rows[3]), /128K截断重答/)
   assert.match(hintText(rows[4]), /谁来读文件/)
-  assert.match(hintText(rows[5]), /真实计费 token/)
-  assert.match(hintText(rows[6]), /零 OAuth 提取/)
+  assert.match(hintText(rows[5]), /零宽空格/)
+  assert.match(hintText(rows[6]), /真实计费 token/)
+  assert.match(hintText(rows[7]), /零 OAuth 提取/)
 
   // The row opens the choice list inline; the current value carries the check.
   rows[0].props.onClick()
@@ -1021,13 +1023,13 @@ test('SettingsCard keeps its four choice rows mutually exclusive', async () => {
   assert.equal(choices().length, 5)
   assert.equal(expandedRows()[0].props['aria-expanded'], true)
 
-  // Click "默认思考" -> the window panel folds away, only the 4 efforts show.
+  // Click "默认思考" -> the window panel folds away, only the 5 efforts show.
   expandedRows()[1].props.onClick()
   await flush()
   assert.equal(expandedRows()[0].props['aria-expanded'], false)
   assert.equal(expandedRows()[1].props['aria-expanded'], true)
-  assert.equal(choices().length, 4)
-  assert.deepEqual(choices().map(textOf), ['Low', 'Medium', 'High', 'XHigh'])
+  assert.equal(choices().length, 5)
+  assert.deepEqual(choices().map(textOf), ['Low', 'Medium', 'High', 'XHigh', 'Max'])
 
   // Click "超长续写" -> the effort panel folds away, only the 3 decodes show.
   expandedRows()[2].props.onClick()
@@ -1051,11 +1053,18 @@ test('SettingsCard keeps its four choice rows mutually exclusive', async () => {
   assert.equal(expandedRows()[4].props['aria-expanded'], true)
   assert.deepEqual(choices().map(textOf), ['DSH 工具桥接', '原生 Agent（满血）'])
 
-  // Click "压缩触发计量" -> the engine panel folds away, only the 2 compaction modes show.
+  // Click "提示词混淆" -> the engine panel folds away, only the 2 cloaking choices show.
   expandedRows()[5].props.onClick()
   await flush()
   assert.equal(expandedRows()[4].props['aria-expanded'], false)
   assert.equal(expandedRows()[5].props['aria-expanded'], true)
+  assert.deepEqual(choices().map(textOf), ['开启（默认）', '关闭（原样发送）'])
+
+  // Click "压缩触发计量" -> the promptCloak panel folds away, only the 2 compaction modes show.
+  expandedRows()[6].props.onClick()
+  await flush()
+  assert.equal(expandedRows()[5].props['aria-expanded'], false)
+  assert.equal(expandedRows()[6].props['aria-expanded'], true)
   assert.deepEqual(choices().map(textOf), ['按真实账单校准（推荐）', 'DSH 默认字符估算'])
 
   view.unmount()
@@ -1068,12 +1077,15 @@ test('SettingsCard switches the degraded-route level, engine mode, and compactio
   const view = mount(slot.Component, slot.meta.inject())
   await flush()
 
-  const degradeRow = () => findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[3]
-  const engineRow = () => findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[4]
-  const compactionRow = () => findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[5]
-  const quotaQueryRow = () => findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[6]
+  const rowByPrefix = (prefix) => findOne(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined && textOf(node).startsWith(prefix))
+  const degradeRow = () => rowByPrefix('Degraded route')
+  const engineRow = () => rowByPrefix('Engine mode')
+  const promptCloakRow = () => rowByPrefix('Prompt cloaking')
+  const compactionRow = () => rowByPrefix('Compaction meter')
+  const quotaQueryRow = () => rowByPrefix('Quota query')
   assert.equal(textOf(degradeRow()), 'Degraded routeRe-answer on 128K truncation')
   assert.equal(textOf(engineRow()), 'Engine modeDSH tool bridge')
+  assert.equal(textOf(promptCloakRow()), 'Prompt cloakingEnabled (default)')
   assert.equal(textOf(compactionRow()), 'Compaction meterReal billed usage (recommended)')
   assert.equal(textOf(quotaQueryRow()), 'Quota queryCloud Code direct (with plan tier)')
   degradeRow().props.onClick()
@@ -1095,6 +1107,7 @@ test('SettingsCard switches the degraded-route level, engine mode, and compactio
   await flush()
   assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { engineMode: 'native' }])
   assert.equal(textOf(engineRow()), 'Engine modeNative agent (full strength)')
+  assert.equal(promptCloakRow(), null, 'Prompt cloaking row hides automatically in native mode')
 
   compactionRow().props.onClick()
   await flush()
@@ -1155,13 +1168,14 @@ test('SettingsCard paints status with interactive choice rows while quota is sti
   // The status half is already on screen ...
   assert.match(textOf(view.tree), /已连接/)
   const rows = findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
-  assert.equal(rows.length, 7, 'all seven choice rows render before quota resolves')
+  assert.equal(rows.length, 8, 'all eight choice rows render before quota resolves')
   assert.deepEqual(rows.map(textOf), [
     '上下文窗口自动 (1M)',
     '默认思考High',
     '超长续写3 段',
     '降智处理128K截断重答',
     '引擎模式DSH 工具桥接',
+    '提示词混淆开启（默认）',
     '压缩触发计量按真实账单校准（推荐）',
     '额度查询方式Cloud Code 直连（含套餐等级）',
   ])
@@ -3414,10 +3428,10 @@ test('SettingsCard renders the Token usage dashboard behind the host capability 
   assert.match(textOf(card()), /本地只读账本 · 零联网请求/)
   // The settings choice rows keep their positions; only the two model toggles follow them.
   const expandedRows = findAll(view.tree, (n) => n.props && n.props['aria-expanded'] !== undefined)
-  assert.equal(textOf(expandedRows[6]), '额度查询方式纯 agy 进程（零 OAuth 提取）')
+  assert.equal(textOf(expandedRows[7]), '额度查询方式纯 agy 进程（零 OAuth 提取）')
   const toggles = findAll(view.tree, (n) => n.props && 'data-agy-usage-model-toggle' in n.props)
   assert.deepEqual(toggles.map((n) => n.props['data-agy-usage-model-toggle']), ['Gemini 4 Hydrogen', 'Gemini 4 Neon'])
-  assert.ok(expandedRows.indexOf(toggles[0]) > 6, 'model toggles render after the seven settings rows')
+  assert.ok(expandedRows.indexOf(toggles[0]) > 7, 'model toggles render after the eight settings rows')
 
   const kpi = (key) => findOne(card(), (n) => n.props && n.props['data-agy-kpi'] === key)
   assert.equal(textOf(kpi('total')), '总消耗16.1KAPI 牌价 ≈ $0.03')
@@ -3501,7 +3515,7 @@ test('SettingsCard and QuotaPill hide every usage surface when the host does not
   await flush()
   assert.equal(findOne(settingsView.tree, (n) => n.props && 'data-agy-usage-card' in n.props), null, 'no dashboard card')
   assert.equal(findOne(settingsView.tree, (n) => n.props && 'data-agy-usage-model-toggle' in n.props), null, 'no model toggles')
-  assert.match(textOf(findAll(settingsView.tree, (n) => n.props && n.props['aria-expanded'] !== undefined)[6]), /^额度查询方式/, 'the settings rows end with the quota query row as before')
+  assert.match(textOf(findAll(settingsView.tree, (n) => n.props && n.props['aria-expanded'] !== undefined)[7]), /^额度查询方式/, 'the settings rows end with the quota query row as before')
   settingsView.unmount()
 
   const pillSlot = registered.get('conversation.input.right')

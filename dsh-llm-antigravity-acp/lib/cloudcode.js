@@ -59,8 +59,7 @@ const OAUTH_CANDIDATE_CLIENTS = [
 const TOKEN_REFRESH_SKEW_MS = 5 * 60_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const ENDPOINT_UNHEALTHY_TTL_MS = 60_000;
-const unhealthyUntil = new Map();
-function orderedHosts(now = Date.now()) {
+function orderedHosts(unhealthyUntil, now = Date.now()) {
     const healthy = [];
     const degraded = [];
     for (const host of CLOUD_CODE_HOSTS) {
@@ -75,10 +74,10 @@ function orderedHosts(now = Date.now()) {
     }
     return [...healthy, ...degraded];
 }
-function markHostFailure(host, now = Date.now()) {
+function markHostFailure(unhealthyUntil, host, now = Date.now()) {
     unhealthyUntil.set(host, now + ENDPOINT_UNHEALTHY_TTL_MS);
 }
-function markHostSuccess(host) {
+function markHostSuccess(unhealthyUntil, host) {
     unhealthyUntil.delete(host);
 }
 function asRecord(value) {
@@ -771,33 +770,33 @@ export function normalizeCloudCodeQuotaGroups(summaryGroups, accountModels, rawM
     }
     return { groups: out, argonSharedWithGemini };
 }
-async function postWithFallback(path, accessToken, payload, transport, env, platform) {
+async function postWithFallback(path, accessToken, payload, transport, unhealthyUntil, env, platform) {
     const headers = {
         authorization: `Bearer ${accessToken}`,
         'content-type': 'application/json',
         'user-agent': platform !== undefined ? buildHubUserAgent(platform) : OFFICIAL_HUB_USER_AGENT,
     };
     const body = JSON.stringify(payload);
-    const hosts = orderedHosts();
+    const hosts = orderedHosts(unhealthyUntil);
     let lastResponse = { status: 0, body: undefined };
     for (const [index, host] of hosts.entries()) {
         try {
             const res = await transport(`${host}${path}`, headers, body, env);
             if (res.status >= 200 && res.status < 300) {
-                markHostSuccess(host);
+                markHostSuccess(unhealthyUntil, host);
                 return res;
             }
             // 401/403 is an account auth/entitlement result, not a host outage.
             if (res.status === 401 || res.status === 403) {
                 return res;
             }
-            markHostFailure(host);
+            markHostFailure(unhealthyUntil, host);
             lastResponse = res;
             if (index + 1 < hosts.length)
                 continue;
         }
         catch (error) {
-            markHostFailure(host);
+            markHostFailure(unhealthyUntil, host);
             lastResponse = { status: 0, body: error instanceof Error ? error.message : String(error) };
         }
     }
@@ -941,6 +940,7 @@ export async function inspectCloudCodeAccount(options) {
     const cred = await readAccountOAuthCredential(options.layout, options.runCommand, options.platform, options.credentialOptions);
     if (cred === undefined)
         return undefined;
+    const unhealthyHosts = options.unhealthyHosts ?? new Map();
     const transport = options.transport ?? createCloudCodeTransport(options.runCommand);
     let accessToken = cred.accessToken;
     const needsRefresh = accessToken.length === 0
@@ -954,14 +954,14 @@ export async function inspectCloudCodeAccount(options) {
     }
     if (accessToken.length === 0)
         return undefined;
-    let loadRes = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, options.env, options.platform);
+    let loadRes = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, unhealthyHosts, options.env, options.platform);
     // Retry once on 401 if a refresh token is available.
     if (loadRes.status === 401 && cred.refreshToken !== undefined) {
         const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env);
         if (refreshed !== undefined) {
             accessToken = refreshed.accessToken;
             persistRefreshedCredentialFile(options.layout.appDir, refreshed, options.layout);
-            loadRes = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, options.env, options.platform);
+            loadRes = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, unhealthyHosts, options.env, options.platform);
         }
     }
     if (loadRes.status === 401) {
@@ -982,8 +982,8 @@ export async function inspectCloudCodeAccount(options) {
         ? { project: tierInfo.projectId }
         : {};
     const [summaryRes, modelsRes] = await Promise.all([
-        postWithFallback('/v1internal:retrieveUserQuotaSummary', accessToken, projectPayload, transport, options.env, options.platform),
-        postWithFallback('/v1internal:fetchAvailableModels', accessToken, projectPayload, transport, options.env, options.platform),
+        postWithFallback('/v1internal:retrieveUserQuotaSummary', accessToken, projectPayload, transport, unhealthyHosts, options.env, options.platform),
+        postWithFallback('/v1internal:fetchAvailableModels', accessToken, projectPayload, transport, unhealthyHosts, options.env, options.platform),
     ]);
     // Check every 403 for verification or ToS suspension before judging the account fine.
     for (const res of [loadRes, summaryRes, modelsRes]) {

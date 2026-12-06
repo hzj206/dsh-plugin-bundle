@@ -5,8 +5,9 @@
  * @module dsh-llm-antigravity-acp/config
  */
 import z from '@deepseek-ai/schemastery';
+import { DEFAULT_FAST_DECODE_WALL_TPS } from './usage-db.js';
 /** Reasoning effort ids accepted by the Antigravity ACP `thought_level` option. */
-export const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 /**
  * What the route-health fingerprint may do with a Gemini 4 flagship (Argon or
  * Carbon) step it flags:
@@ -58,7 +59,9 @@ export const Config = z.object({
     autoPatch: z.boolean().default(true),
     patchScript: z.string().default(''),
     maxLiveSessions: z.number().step(1).min(1).max(64).default(16),
-    idleSessionTtlMs: z.number().step(1).min(10_000).default(30 * 60_000),
+    idleSessionTtlMs: z.number().step(1).min(10_000).default(480_000),
+    subagentSessionTtlMs: z.number().step(1).min(5_000).default(45_000),
+    idleProcessTtlMs: z.number().step(1).min(10_000).default(180_000),
     parkSettleMs: z.number().step(1).min(0).max(5_000).default(250),
     coldSwitchSettleMs: z.number().step(1).min(0).max(2_000).default(80),
     keepAliveMs: z.number().step(1).min(1_000).default(15_000),
@@ -67,7 +70,14 @@ export const Config = z.object({
     warmup: z.boolean().default(true),
     quotaTtlMs: z.number().step(1).min(5_000).default(300_000),
     degradeAction: maybeVolatile(z.union(DEGRADE_ACTIONS).default('truncation')),
+    fastDecodeWallTps: maybeVolatile(z.object({
+        hydrogen: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.hydrogen),
+        neon: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.neon),
+        carbon: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.carbon),
+        argon: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.argon),
+    }).default({})),
     engineMode: maybeVolatile(z.union(ENGINE_MODES).default('bridge')),
+    promptCloak: maybeVolatile(z.boolean().default(true)),
     realUsageCompaction: maybeVolatile(z.boolean().default(true)),
     cliOnlyQuota: maybeVolatile(z.boolean().default(false)),
     // The published schemastery declarations type `.volatile()` fields as plain values.

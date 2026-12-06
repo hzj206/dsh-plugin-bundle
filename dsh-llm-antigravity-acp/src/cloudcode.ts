@@ -111,9 +111,7 @@ export interface CloudCodeInspection {
   argonSharedWithGemini: boolean
 }
 
-const unhealthyUntil = new Map<string, number>()
-
-function orderedHosts(now = Date.now()): string[] {
+function orderedHosts(unhealthyUntil: Map<string, number>, now = Date.now()): string[] {
   const healthy: string[] = []
   const degraded: string[] = []
   for (const host of CLOUD_CODE_HOSTS) {
@@ -127,11 +125,11 @@ function orderedHosts(now = Date.now()): string[] {
   return [...healthy, ...degraded]
 }
 
-function markHostFailure(host: string, now = Date.now()): void {
+function markHostFailure(unhealthyUntil: Map<string, number>, host: string, now = Date.now()): void {
   unhealthyUntil.set(host, now + ENDPOINT_UNHEALTHY_TTL_MS)
 }
 
-function markHostSuccess(host: string): void {
+function markHostSuccess(unhealthyUntil: Map<string, number>, host: string): void {
   unhealthyUntil.delete(host)
 }
 
@@ -901,6 +899,7 @@ async function postWithFallback(
   accessToken: string,
   payload: Record<string, unknown>,
   transport: CloudCodeTransport,
+  unhealthyUntil: Map<string, number>,
   env?: NodeJS.ProcessEnv,
   platform?: NodeJS.Platform,
 ): Promise<CloudCodeHttpResponse> {
@@ -910,24 +909,24 @@ async function postWithFallback(
     'user-agent': platform !== undefined ? buildHubUserAgent(platform) : OFFICIAL_HUB_USER_AGENT,
   }
   const body = JSON.stringify(payload)
-  const hosts = orderedHosts()
+  const hosts = orderedHosts(unhealthyUntil)
   let lastResponse: CloudCodeHttpResponse = { status: 0, body: undefined }
   for (const [index, host] of hosts.entries()) {
     try {
       const res = await transport(`${host}${path}`, headers, body, env)
       if (res.status >= 200 && res.status < 300) {
-        markHostSuccess(host)
+        markHostSuccess(unhealthyUntil, host)
         return res
       }
       // 401/403 is an account auth/entitlement result, not a host outage.
       if (res.status === 401 || res.status === 403) {
         return res
       }
-      markHostFailure(host)
+      markHostFailure(unhealthyUntil, host)
       lastResponse = res
       if (index + 1 < hosts.length) continue
     } catch (error) {
-      markHostFailure(host)
+      markHostFailure(unhealthyUntil, host)
       lastResponse = { status: 0, body: error instanceof Error ? error.message : String(error) }
     }
   }
@@ -1068,6 +1067,7 @@ export async function inspectCloudCodeAccount(options: {
   transport?: CloudCodeTransport
   platform?: NodeJS.Platform
   credentialOptions?: ReadCredentialOptions
+  unhealthyHosts?: Map<string, number>
 }): Promise<CloudCodeInspection | undefined> {
   const cred = await readAccountOAuthCredential(
     options.layout,
@@ -1077,6 +1077,7 @@ export async function inspectCloudCodeAccount(options: {
   )
   if (cred === undefined) return undefined
 
+  const unhealthyHosts = options.unhealthyHosts ?? new Map<string, number>()
   const transport = options.transport ?? createCloudCodeTransport(options.runCommand)
   let accessToken = cred.accessToken
   const needsRefresh = accessToken.length === 0
@@ -1095,6 +1096,7 @@ export async function inspectCloudCodeAccount(options: {
     accessToken,
     { metadata: { ideType: 'ANTIGRAVITY' } },
     transport,
+    unhealthyHosts,
     options.env,
     options.platform,
   )
@@ -1109,6 +1111,7 @@ export async function inspectCloudCodeAccount(options: {
         accessToken,
         { metadata: { ideType: 'ANTIGRAVITY' } },
         transport,
+        unhealthyHosts,
         options.env,
         options.platform,
       )
@@ -1133,8 +1136,8 @@ export async function inspectCloudCodeAccount(options: {
     : {}
 
   const [summaryRes, modelsRes] = await Promise.all([
-    postWithFallback('/v1internal:retrieveUserQuotaSummary', accessToken, projectPayload, transport, options.env, options.platform),
-    postWithFallback('/v1internal:fetchAvailableModels', accessToken, projectPayload, transport, options.env, options.platform),
+    postWithFallback('/v1internal:retrieveUserQuotaSummary', accessToken, projectPayload, transport, unhealthyHosts, options.env, options.platform),
+    postWithFallback('/v1internal:fetchAvailableModels', accessToken, projectPayload, transport, unhealthyHosts, options.env, options.platform),
   ])
 
   // Check every 403 for verification or ToS suspension before judging the account fine.

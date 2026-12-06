@@ -319,6 +319,11 @@ export function parseConfigureRequest(value) {
             throw new TypeError('Invalid antigravity engineMode');
         out.engineMode = mode;
     }
+    if (record.promptCloak !== undefined) {
+        if (typeof record.promptCloak !== 'boolean')
+            throw new TypeError('Invalid antigravity promptCloak');
+        out.promptCloak = record.promptCloak;
+    }
     if (record.realUsageCompaction !== undefined) {
         if (typeof record.realUsageCompaction !== 'boolean')
             throw new TypeError('Invalid antigravity realUsageCompaction');

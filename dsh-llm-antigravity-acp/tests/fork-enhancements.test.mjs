@@ -11,11 +11,14 @@ import { deriveAccountModels } from '../lib/cloudcode.js'
 import { EFFORTS } from '../lib/config.js'
 import { AntigravityRuntime } from '../lib/runtime.js'
 
-test('EFFORTS and EFFORT_NAMES include xhigh and nearestEffort resolves it cleanly', () => {
-  assert.deepEqual([...EFFORTS], ['low', 'medium', 'high', 'xhigh'])
+test('EFFORTS and EFFORT_NAMES include xhigh and max and nearestEffort resolves them cleanly', () => {
+  assert.deepEqual([...EFFORTS], ['low', 'medium', 'high', 'xhigh', 'max'])
   assert.equal(EFFORT_NAMES.xhigh, 'XHigh')
+  assert.equal(EFFORT_NAMES.max, 'Max')
   assert.equal(nearestEffort('xhigh', ['low', 'medium', 'high', 'xhigh']), 'xhigh')
   assert.equal(nearestEffort('xhigh', ['low', 'medium', 'high']), 'high')
+  assert.equal(nearestEffort('max', ['low', 'medium', 'high', 'max']), 'max')
+  assert.equal(nearestEffort('max', ['low', 'medium', 'high', 'xhigh']), 'xhigh')
 })
 
 test('deriveAccountModels parses xhigh variants and Neon/Hydrogen/Orchestrator display names', () => {

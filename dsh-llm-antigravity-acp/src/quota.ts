@@ -415,6 +415,7 @@ export class QuotaReader {
   private readonly cached = new Map<string, { snapshot: QuotaSnapshot; at: number }>()
   private readonly errorBackoff = new Map<string, { snapshot: QuotaSnapshot; until: number }>()
   private readonly inflight = new Map<string, Promise<QuotaSnapshot>>()
+  private readonly unhealthyHosts = new Map<string, number>()
 
   /**
    * @param binary - returns the agy executable for CLI fallback.
@@ -488,6 +489,7 @@ export class QuotaReader {
   clear(): void {
     this.cached.clear()
     this.errorBackoff.clear()
+    this.unhealthyHosts.clear()
   }
 
   /** Forget the cached snapshot and error backoff of one account. */
@@ -519,6 +521,7 @@ export class QuotaReader {
           layout,
           env,
           runCommand: this.run,
+          unhealthyHosts: this.unhealthyHosts,
           ...(this.transport !== undefined ? { transport: this.transport } : {}),
           ...(credentialOptions !== undefined ? { credentialOptions } : {}),
         })

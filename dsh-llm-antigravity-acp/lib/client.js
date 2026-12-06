@@ -4283,6 +4283,7 @@ window.__ModuleLoader__.load({
       { value: 'medium', label: 'Medium' },
       { value: 'high', label: 'High' },
       { value: 'xhigh', label: 'XHigh' },
+      { value: 'max', label: 'Max' },
     ]
 
     /** Context-window choices, shared by the Settings row, account editor, and composer menu row. */
@@ -4568,6 +4569,22 @@ window.__ModuleLoader__.load({
               onToggle: (next) => setOpenKey(next ? 'engine' : null),
               onChange: (v) => void applyPatch({ engineMode: v }),
             }),
+            (status.engineMode || 'bridge') === 'bridge' ? h(ChoiceRow, {
+              label: t('Prompt cloaking', '提示词混淆'),
+              hint: t(
+                'Bridge mode only: rewrites known DSH prompt sentences and inserts zero-width spaces into prose words to reduce upstream signature matching. Always off in Native mode.',
+                '仅在 DSH 工具桥接模式下生效：改写已知 DSH 特征英文句并在散文词中插入零宽空格，降低上游特征匹配；原生 Agent 模式下自动关闭。',
+              ),
+              options: [
+                { value: true, label: t('Enabled (default)', '开启（默认）') },
+                { value: false, label: t('Disabled (raw prompts)', '关闭（原样发送）') },
+              ],
+              value: status.promptCloak !== false,
+              disabled: busy,
+              open: openKey === 'promptCloak',
+              onToggle: (next) => setOpenKey(next ? 'promptCloak' : null),
+              onChange: (v) => void applyPatch({ promptCloak: v }),
+            }) : null,
             h(ChoiceRow, {
               label: t('Compaction meter', '压缩触发计量'),
               hint: t(

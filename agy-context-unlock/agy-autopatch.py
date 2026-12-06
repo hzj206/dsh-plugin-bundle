@@ -27,9 +27,13 @@ HOME = os.path.expanduser("~")
 CACHE_DIR = os.path.join(HOME, ".cache", "agy-unlock")
 LOCK_PATH = os.path.join(CACHE_DIR, "autopatch.lock")
 LOG_PATH = os.path.join(CACHE_DIR, "autopatch.log")
-PATCHER = os.path.join(HOME, ".gemini", "antigravity", "tools", "agy-patch.py")
+_SIBLING_PATCHER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agy-patch.py")
+PATCHER = (
+    os.environ.get("AGY_PATCHER")
+    or (_SIBLING_PATCHER if os.path.exists(_SIBLING_PATCHER) else os.path.join(HOME, ".gemini", "antigravity", "tools", "agy-patch.py"))
+)
 
-CLI_BIN = os.path.join(HOME, ".local", "bin", "agy")
+CLI_BIN = os.environ.get("AGY_CLI_BIN") or os.path.join(HOME, ".local", "bin", "agy")
 APP_LS = "/Applications/Antigravity.app/Contents/Resources/bin/language_server"
 
 CLI_STAMP = os.path.join(CACHE_DIR, "cli.stamp")
@@ -194,6 +198,10 @@ def check_cli():
             return
         refresh_stamp(CLI_STAMP, CLI_BIN)
         log("cli: patched")
+        running = pgrep_pids("-f", "^" + re.escape(CLI_BIN))
+        if running:
+            log("cli: patched on disk; %d running agy process(es) (%s) will pick up the unlock on next restart"
+                % (len(running), ", ".join(running)))
     elif "all gates already unlocked" in output:
         if stamp_is_stale(CLI_STAMP, CLI_BIN):
             refresh_stamp(CLI_STAMP, CLI_BIN)

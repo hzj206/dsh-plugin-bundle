@@ -7,9 +7,10 @@
 
 import type { Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import { DEFAULT_FAST_DECODE_WALL_TPS, type FastDecodeCeilings } from './usage-db.ts'
 
 /** Reasoning effort ids accepted by the Antigravity ACP `thought_level` option. */
-export const EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 /** One Antigravity reasoning effort. */
 export type Effort = typeof EFFORTS[number]
 
@@ -111,6 +112,10 @@ export interface Config {
   maxLiveSessions: number
   /** Idle time after which an inactive ACP session is closed. */
   idleSessionTtlMs: number
+  /** Idle time after which an inactive subagent ACP session is closed. */
+  subagentSessionTtlMs: number
+  /** Idle time after which an account's ACP process is stopped when it serves no session. */
+  idleProcessTtlMs: number
   /** Window that groups parallel tool calls into one DSH step. */
   parkSettleMs: number
   /** Settle delay in ms after a cold-session `session/set_config_option` switch before sending `session/prompt`. */
@@ -127,8 +132,12 @@ export interface Config {
   quotaTtlMs: number
   /** Intervention level of the Gemini 4 flagship (Argon / Carbon / Neon / Hydrogen) route-health fingerprint; see {@link DEGRADE_ACTIONS}. */
   degradeAction: Volatile<DegradeAction>
+  /** Per-family wall-clock decode ceilings (tok/s) of the `fast_decode` signal; `0` disables it for that family. */
+  fastDecodeWallTps: Volatile<FastDecodeCeilings>
   /** Agent engine mode (`bridge` or `native`); see {@link ENGINE_MODES}. */
   engineMode: Volatile<EngineMode>
+  /** Whether to rewrite known DSH prompt sentences and insert zero-width spaces into prose words in `bridge` mode (ignored in `native` mode). */
+  promptCloak: Volatile<boolean>
   /**
    * Calibrate DSH automatic compaction pressure from Antigravity's real billed
    * token usage when DSH's heuristic character estimate inflates occupancy
@@ -174,7 +183,9 @@ export const Config: z<Config> = z.object({
   autoPatch: z.boolean().default(true),
   patchScript: z.string().default(''),
   maxLiveSessions: z.number().step(1).min(1).max(64).default(16),
-  idleSessionTtlMs: z.number().step(1).min(10_000).default(30 * 60_000),
+  idleSessionTtlMs: z.number().step(1).min(10_000).default(480_000),
+  subagentSessionTtlMs: z.number().step(1).min(5_000).default(45_000),
+  idleProcessTtlMs: z.number().step(1).min(10_000).default(180_000),
   parkSettleMs: z.number().step(1).min(0).max(5_000).default(250),
   coldSwitchSettleMs: z.number().step(1).min(0).max(2_000).default(80),
   keepAliveMs: z.number().step(1).min(1_000).default(15_000),
@@ -183,7 +194,14 @@ export const Config: z<Config> = z.object({
   warmup: z.boolean().default(true),
   quotaTtlMs: z.number().step(1).min(5_000).default(300_000),
   degradeAction: maybeVolatile(z.union(DEGRADE_ACTIONS).default('truncation')),
+  fastDecodeWallTps: maybeVolatile(z.object({
+    hydrogen: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.hydrogen),
+    neon: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.neon),
+    carbon: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.carbon),
+    argon: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.argon),
+  }).default({})),
   engineMode: maybeVolatile(z.union(ENGINE_MODES).default('bridge')),
+  promptCloak: maybeVolatile(z.boolean().default(true)),
   realUsageCompaction: maybeVolatile(z.boolean().default(true)),
   cliOnlyQuota: maybeVolatile(z.boolean().default(false)),
   // The published schemastery declarations type `.volatile()` fields as plain values.

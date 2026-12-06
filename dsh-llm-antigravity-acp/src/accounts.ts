@@ -17,7 +17,7 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { TierDowngradeAlert, TierHistoryEntry } from './account-health.ts'
-import type { AccountProfile } from './config.ts'
+import type { AccountProfile, EngineMode } from './config.ts'
 import { decodeStoredCredential, readStoredCredentialRaw, type ReadCredentialOptions } from './credential.ts'
 import { defaultHome, prepareHome, type CommandRunner } from './preflight.ts'
 import { parseOAuthBlob } from './wincred.ts'
@@ -697,9 +697,10 @@ export async function ensureLayout(
   layout: AccountLayout,
   run: CommandRunner,
   platform: NodeJS.Platform = process.platform,
+  engineMode: EngineMode = 'bridge',
 ): Promise<boolean> {
   mkdirSync(layout.homeDir, { recursive: true })
-  prepareHome(layout.geminiDir, layout.homeDir)
+  prepareHome(layout.geminiDir, layout.homeDir, engineMode)
   if (layout.system || platform !== 'darwin') return false
   return ensureLoginKeychain(layout, run)
 }

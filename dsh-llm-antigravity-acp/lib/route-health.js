@@ -10,6 +10,7 @@ import { evaluateDegradeFingerprint, isGemini4Flagship, } from './usage-db.js';
 /** Route-health state and the evaluations that advance it. */
 export class RouteHealth {
     main;
+    ceilings;
     hasHealthyArgonCache = false;
     consecutiveDegradedTurns = 0;
     consecutiveBlockAlignedCache = 0;
@@ -27,9 +28,12 @@ export class RouteHealth {
     /**
      * @param main - whether this is the DSH session's main conversation, the only
      * one whose live degradation state is published.
+     * @param ceilings - reads the current per-family `fast_decode` ceilings on
+     * every evaluation; an empty table uses the defaults.
      */
-    constructor(main) {
+    constructor(main, ceilings = () => ({})) {
         this.main = main;
+        this.ceilings = ceilings;
     }
     /**
      * Clear the per-turn marks at the start of one ACP turn; session-wide rolling
@@ -41,13 +45,13 @@ export class RouteHealth {
         this.turnSawExactPrefixCache = false;
     }
     /**
-     * A fresh object with the same `main` flag.
+     * A fresh object with the same `main` flag and ceiling source.
      * @param options - fields carried over instead of cleared; callers that keep
      * a process's history of refused answers pass them here.
      * @returns the replacement state.
      */
     reset(options = {}) {
-        const next = new RouteHealth(this.main);
+        const next = new RouteHealth(this.main, this.ceilings);
         if (options.keep?.includes('interceptedSteps') === true)
             next.interceptedSteps = this.interceptedSteps;
         if (options.keep?.includes('lastInterceptedState') === true)
@@ -69,6 +73,7 @@ export class RouteHealth {
             ...(this.prevCacheRead !== undefined ? { prevCacheRead: this.prevCacheRead } : {}),
             ...(this.prevTotalInput !== undefined ? { prevTotalInput: this.prevTotalInput } : {}),
             priorBlockAlignedCount: this.consecutiveBlockAlignedCache,
+            fastDecodeWallTps: this.ceilings(),
         });
         if (!verdict.evaluated)
             return verdict;

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, chmodSync, utimesSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -12,7 +13,8 @@ import { acpClientVersion, AntigravityRuntime, compactBridgeTool, DEFAULT_RELAY_
 import { AntigravityAdapter } from '../lib/adapter.js'
 import { Config } from '../lib/config.js'
 import { classifyAgentNotice, toTokenUsage } from '../lib/conversation.js'
-import { EMPTY_INPUT_CONTINUATION, LOCKED_REPLAY_BUDGET_BYTES } from '../lib/history.js'
+import { EMPTY_INPUT_CONTINUATION, LOCKED_REPLAY_BUDGET_BYTES, replayPrompt } from '../lib/history.js'
+import { McpBridge } from '../lib/mcp-bridge.js'
 import { assertSupportedAgyVersion, checkUnlock, prepareHome, resolveAgyBinary, resolvePythonArgv, syncOAuthToken } from '../lib/preflight.js'
 import { AntigravityRemote, INVOCATIONS } from '../lib/remote.js'
 import { answerPermission, recordReportedToolCall } from '../lib/tool-bridge.js'
@@ -99,16 +101,16 @@ test('single turn streams reasoning, text, exact usage, and the selected model a
   assert.doesNotMatch(prompts()[0].system, /DeepSeek Harness/)
 })
 
-test('resolveModel declares the context window, four efforts, and in-history system updates', async () => {
+test('resolveModel declares the context window, per-family efforts, and in-history system updates', async () => {
   const { adapter } = makeRuntime({ config: { contextWindow: 1_048_576, defaultEffort: 'medium' } })
   const info = await adapter.resolveModel('antigravity', 'gemini-4-argon')
   assert.equal(info.context.contextWindow, 1_048_576)
   assert.equal(info.defaultMaxTokens, undefined)
-  assert.deepEqual(info.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(info.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high'])
   assert.equal(info.reasoning.defaultEffort, 'medium')
   assert.equal(info.systemPromptUpdate, 'in-history')
   const listed = await adapter.listModels('antigravity')
-  assert.deepEqual(listed.map(m => m.id), ['gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-oss-120b-medium'])
+  assert.deepEqual(listed.map(m => m.id), ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-oss-120b-medium'])
 })
 
 test('a tool call parks, ends the step, and resumes the same ACP turn with the DSH result', async () => {
@@ -533,12 +535,12 @@ test('acpClientVersion keeps the agy semver and falls back to 1.5.5', () => {
 test('every endpoint-advertised family including Sonnet and GPT-OSS appears in the picker and resolves cleanly', async () => {
   const { adapter } = makeRuntime()
   const listed = (await adapter.listModels('antigravity')).map(m => m.id)
-  assert.deepEqual(listed, ['gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-oss-120b-medium'])
+  assert.deepEqual(listed, ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-oss-120b-medium'])
   const claude = await adapter.resolveModel('antigravity', 'claude-opus-5-5')
-  assert.deepEqual(claude.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(claude.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'max'])
   assert.equal(claude.context.contextWindow, 256_000)
   const sonnet = await adapter.resolveModel('antigravity', 'claude-sonnet-5-5')
-  assert.deepEqual(sonnet.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(sonnet.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'max'])
   const gpt = await adapter.resolveModel('antigravity', 'gpt-oss-120b-medium')
   assert.equal(gpt.reasoning, undefined)
   assert.equal(gpt.context.contextWindow, 131_072)
@@ -1234,28 +1236,28 @@ function writeRichModelStep(dbPath, idx, stats, genIdx, cwmEstTokens) {
   }
 }
 
-test('prepareHome pre-seeds Gemini 4 Argon (High) in settings.json without overwriting an explicit choice', () => {
+test('prepareHome pre-seeds Gemini 4 Hydrogen (High) in settings.json without overwriting an explicit choice', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-preflight-'))
   prepareHome(dir)
   const settingsPath = join(dir, 'agy', 'settings.json')
   const seeded = JSON.parse(readFileSync(settingsPath, 'utf8'))
-  assert.equal(seeded.model, 'Gemini 4 Argon (High)')
+  assert.equal(seeded.model, 'Gemini 4 Hydrogen (High)')
   assert.equal(seeded.contextWindow, '512K')
   assert.equal(seeded.toolPermission, 'request-review')
 
   const cliSettingsPath = join(dir, 'antigravity-cli', 'settings.json')
   const cliSeeded = JSON.parse(readFileSync(cliSettingsPath, 'utf8'))
-  assert.equal(cliSeeded.model, 'Gemini 4 Argon (High)')
+  assert.equal(cliSeeded.model, 'Gemini 4 Hydrogen (High)')
   assert.equal(cliSeeded.contextWindow, '512K')
 
   const { writeFileSync } = requireSqlite('node:fs')
-  // Legacy Medium default is upgraded to High.
+  // Legacy Argon Medium/High defaults are upgraded to Hydrogen High.
   const mediumDir = mkdtempSync(join(tmpdir(), 'agy-preflight-medium-'))
   mkdirSync(join(mediumDir, 'agy'), { recursive: true })
   const mediumSettings = join(mediumDir, 'agy', 'settings.json')
   writeFileSync(mediumSettings, JSON.stringify({ model: 'Gemini 4 Argon (Medium)' }))
   prepareHome(mediumDir)
-  assert.equal(JSON.parse(readFileSync(mediumSettings, 'utf8')).model, 'Gemini 4 Argon (High)')
+  assert.equal(JSON.parse(readFileSync(mediumSettings, 'utf8')).model, 'Gemini 4 Hydrogen (High)')
 
   // Explicit model and useG1Credits already present on disk are preserved.
   const customDir = mkdtempSync(join(tmpdir(), 'agy-preflight-custom-'))
@@ -1318,13 +1320,13 @@ test('evaluateDegradeFingerprint decodes real-time gen_metadata billing and catc
   assert.equal(genDecoded.cachedReadTokens, 20480)
   assert.ok(Math.abs(genDecoded.streamSeconds - 0.42) < 0.01, 'sub-1s Duration with omitted seconds=0 decodes nanos accurately')
 
-  // 1. Single borderline signals stay < 3 (no false positive).
+  // 1. Single borderline signals stay below threshold (no false positive).
   const singleFastTtft = evaluateDegradeFingerprint({
     model: 'gemini-4-argon',
     effort: 'high',
     step: { inputTokens: 4000, cachedReadTokens: 25159, outputTokens: 500, thoughtTokens: 500, textOutTokens: 300, ttftSeconds: 3.9, streamSeconds: 3.5, wallSeconds: 7.4 },
   })
-  assert.equal(singleFastTtft.score, 1)
+  assert.equal(singleFastTtft.score, 0)
   assert.equal(singleFastTtft.degraded, false)
 
   const singleAlignedBlock = evaluateDegradeFingerprint({
@@ -1365,8 +1367,20 @@ test('evaluateDegradeFingerprint decodes real-time gen_metadata billing and catc
     prevTotalInput: 114_532,
     step: { inputTokens: 93_797, cachedReadTokens: 0, outputTokens: 150, thoughtTokens: 40, textOutTokens: 110, ttftSeconds: 4.6, streamSeconds: 0.6, wallSeconds: 5.2 },
   })
-  assert.equal(cliff.degraded, true)
+  assert.equal(cliff.degraded, false, 'cache_cliff alone stays recorded without degrading until a second signal corroborates')
   assert.equal(cliff.signals[0].kind, 'cache_cliff')
+
+  const corroboratedCliff = evaluateDegradeFingerprint({
+    model: 'gemini-4-argon',
+    effort: 'high',
+    cwmEstTokens: 126_000,
+    prevCacheRead: 112_126,
+    prevTotalInput: 114_532,
+    step: { inputTokens: 93_797, cachedReadTokens: 0, outputTokens: 150, thoughtTokens: 0, textOutTokens: 150, ttftSeconds: 4.6, streamSeconds: 0.6, wallSeconds: 5.2 },
+  })
+  assert.equal(corroboratedCliff.degraded, true)
+  assert.ok(corroboratedCliff.signals.some(s => s.kind === 'cache_cliff'))
+  assert.ok(corroboratedCliff.signals.some(s => s.kind === 'shallow_thought'))
 
   // 4. Non-Argon models are never flagged.
   const flash = evaluateDegradeFingerprint({
@@ -1700,4 +1714,81 @@ test('multi-turn tool calls mint distinct session-wide ToolCallIds so PTC subCal
   }
   assert.equal(seenCallIds.size, 3)
   assert.equal(seenPtcSubCallIds.size, 3)
+})
+
+function sendRawHttpRequest(port, target) {
+  return new Promise((resolve, reject) => {
+    const socket = connect({ host: '127.0.0.1', port })
+    const chunks = []
+    socket.once('error', reject)
+    socket.on('data', (chunk) => chunks.push(chunk))
+    socket.once('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    socket.once('connect', () => {
+      socket.end(`GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`)
+    })
+  })
+}
+
+test('McpBridge answers 400 to malformed request targets without crashing and keeps serving', async () => {
+  const bridge = new McpBridge(
+    {
+      listTools: () => [],
+      callTool: async () => ({ content: [] }),
+      authorize: () => false,
+    },
+    { keepAliveMs: 1_000 },
+  )
+  await bridge.start()
+  const port = Number(new URL(bridge.url).port)
+  try {
+    for (const target of ['//[', '//', 'http://[::1']) {
+      const raw = await sendRawHttpRequest(port, target)
+      assert.match(raw, /^HTTP\/1\.1 400 Bad Request/, `expected 400 for ${target}, got:\n${raw}`)
+      assert.match(raw, /bad request target/)
+    }
+    const notFound = await sendRawHttpRequest(port, '/other')
+    assert.match(notFound, /^HTTP\/1\.1 404 Not Found/)
+    const unauth = await sendRawHttpRequest(port, '/mcp')
+    assert.match(unauth, /^HTTP\/1\.1 401 Unauthorized/)
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('replayPrompt re-attaches non-offloaded user images from kept history turns and deduplicates against live input', async () => {
+  const imgBlock = (id, offloaded = false) => ({
+    type: 'image',
+    attachment: { attachmentId: id, mediaType: 'image/png' },
+    ...(offloaded ? { offloaded: true } : {}),
+  })
+  const history = [
+    { id: 'u1', role: 'user', content: [{ type: 'text', text: 'first shot' }, imgBlock('att-old'), imgBlock('att-offloaded', true)] },
+    { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'noted' }] },
+    { id: 'u2', role: 'user', content: [{ type: 'text', text: 'dup shot' }, imgBlock('att-live')] },
+  ]
+  const input = [
+    { id: 'u3', role: 'user', content: [{ type: 'text', text: 'latest' }, imgBlock('att-live')] },
+  ]
+  const blocks = await replayPrompt(history, input, async (block) => ({
+    data: Buffer.from(`img:${block.attachment.attachmentId}`).toString('base64'),
+    mimeType: 'image/png',
+  }))
+  const images = blocks.filter(b => b.type === 'image')
+  assert.equal(images.length, 2, 'att-old from history + att-live once from live input (offloaded skipped, dup deduplicated)')
+  assert.equal(Buffer.from(images[0].data, 'base64').toString('utf8'), 'img:att-old')
+  assert.equal(Buffer.from(images[1].data, 'base64').toString('utf8'), 'img:att-live')
+})
+
+test('sweep evicts idle subagent sessions on subagentSessionTtlMs while keeping main sessions alive', async () => {
+  const { runtime, adapter } = makeRuntime({
+    config: { idleSessionTtlMs: 600_000, subagentSessionTtlMs: 5_000, idleProcessTtlMs: 600_000 },
+    host: { isSubagentSession: (sid) => sid.startsWith('sub-') },
+  })
+  await collect(adapter.stream({ provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'main-1', messages: [sys, user('u1', 'hi')] }))
+  await collect(adapter.stream({ provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'sub-1', messages: [sys, user('u2', 'hi')] }))
+  assert.equal(runtime.status().liveSessions, 2)
+  // Backdate both conversations by 10 seconds: past subagentSessionTtlMs (5s) but well under idleSessionTtlMs (600s).
+  for (const conv of runtime.conversations.values()) conv.lastUsed = Date.now() - 10_000
+  runtime.sweep()
+  assert.equal(runtime.status().liveSessions, 1, 'subagent session evicted while main session stays warm')
 })

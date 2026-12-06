@@ -9,7 +9,7 @@
 
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { freemem, homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk, ToolSchema } from '@deepseek-ai/dsh-llm'
@@ -48,11 +48,11 @@ import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
 import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool, type BridgeToolResult } from './mcp-bridge.ts'
 import {
   assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW,
-  readVersion, resolveAgyBinary, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, type CommandRunner, type PreflightResult,
+  readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, type CommandRunner, type PreflightResult,
 } from './preflight.ts'
 import { groupForModel, isWeeklyBucket, QuotaReader, resolveModelQuota, type QuotaSnapshot } from './quota.ts'
 import { RouteHealth, type RouteHealthSnapshot } from './route-health.ts'
-import { binaryDigest, pluginBuildDigest } from './run-fingerprint.ts'
+import { RunFingerprintCache } from './run-fingerprint.ts'
 import { SessionStore } from './session-store.ts'
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel, type AccountSlot } from './slots.ts'
 import {
@@ -62,7 +62,7 @@ import {
 import {
   hasGenMetadata, isGemini4Flagship, isHighReasoningEffort, peekMaxGenMetadataIdx, peekMaxModelStepIdx,
   readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath,
-  type DegradeFingerprintResult,
+  type DegradeFingerprintResult, type FastDecodeCeilings, type StepUsageSample,
 } from './usage-db.ts'
 import {
   UsageLedgerStore,
@@ -81,6 +81,11 @@ export {
 
 /** Parked calls answer with a still-running notice before Gemini cache TTL expiry and agy's 180-second MCP deadline. */
 export const DEFAULT_RELAY_AFTER_MS = 85_000
+const DEFAULT_SUBAGENT_SESSION_TTL_MS = 45_000
+const DEFAULT_IDLE_PROCESS_TTL_MS = 180_000
+const SWEEP_INTERVAL_MS = 15_000
+const LOW_MEMORY_BYTES = 1.5 * 1024 * 1024 * 1024
+const LOW_MEMORY_IDLE_TTL_MS = 60_000
 /** Automatic re-answers granted for one identical request before a degraded answer is delivered as it is. Matches the harness request-retry budget so the plugin never gives up while DSH would still retry. */
 const MAX_REANSWERS_PER_REQUEST = 4
 /**
@@ -96,8 +101,10 @@ const MAX_REANSWERS_PER_USER_TURN = 4
  * warm session's prefix, so a reroll that already failed once rarely escapes in place.
  */
 const SAME_SESSION_REANSWERS = 2
-/** ACP `clientInfo.name`, matching the official Antigravity client identity. */
+/** ACP `clientInfo.name` in `bridge` mode, matching the official Antigravity client identity. */
 const ACP_CLIENT_NAME = 'antigravity'
+/** ACP `clientInfo.name` in `native` mode, identifying DeepSeek Harness directly. */
+export const NATIVE_ACP_CLIENT_NAME = 'deepseek-harness'
 /** ACP `clientInfo.version` when `agy --version` reports no semver. */
 const FALLBACK_ACP_CLIENT_VERSION = '1.5.5'
 /** Failure text of a provider whose account list is empty, which only the settings page can fix. */
@@ -117,6 +124,8 @@ export interface RuntimeHost {
   onModelsChanged(): void
   /** Delay before a parked call answers with a still-running notice; overrides config.relayAfterMs (85 seconds). */
   relayAfterMs?: number
+  /** Return whether the given DSH session id belongs to a subagent session (uses shorter idle TTL). */
+  isSubagentSession?: ((sessionId: string) => boolean) | undefined
   /** Optional host platform override for tests; defaults to `process.platform`. */
   platform?: NodeJS.Platform
   /** Optional Cloud Code HTTP transport override for tests. */
@@ -134,6 +143,8 @@ export interface LiveOverrides {
   degradeAction?: DegradeAction
   /** ACP agent engine mode (`bridge` or `native`); see {@link EngineMode}. */
   engineMode?: EngineMode
+  /** Whether to rewrite known DSH prompt sentences and insert zero-width spaces into prose. */
+  promptCloak?: boolean
   /** Calibrate DSH compaction pressure from real provider usage instead of heuristic over-estimates. */
   realUsageCompaction?: boolean
   /** Query quota and models strictly through the official `agy` CLI process (zero OAuth token extraction). */
@@ -176,6 +187,8 @@ export interface RuntimeStatus {
   degradeAction: DegradeAction
   /** Live ACP agent engine mode (`bridge` or `native`). */
   engineMode: EngineMode
+  /** Whether prompt sentence rewriting and zero-width spacing are enabled. */
+  promptCloak: boolean
   /** Whether DSH automatic compaction pressure is calibrated from real billed provider usage. */
   realUsageCompaction: boolean
   /** Whether quota/model discovery runs strictly via official `agy` CLI processes (zero OAuth extraction). */
@@ -281,10 +294,12 @@ export class AntigravityRuntime implements AccountAdmin {
   private readonly gateMutex = new KeyedMutex()
   /** Re-answer budget of each conversation's current user turn; survives ACP session replacement. */
   private readonly turnBudgets = new WeakMap<Conversation, { turnKey: string; granted: number }>()
+  private readonly fingerprints = new RunFingerprintCache()
   private sweeper: ReturnType<typeof setInterval> | undefined
   private lastTurn: RuntimeStatus['lastTurn']
   private overrides: LiveOverrides = {}
   private disposed = false
+  private disposing: Promise<void> | undefined
 
   /** @param host - host services. */
   constructor(private readonly host: RuntimeHost) {
@@ -326,7 +341,7 @@ export class AntigravityRuntime implements AccountAdmin {
       }
     }, host.runCommand, host.config.quotaTtlMs, host.cloudCodeTransport)
     void this.refreshAccountEmails()
-    this.sweeper = setInterval(() => this.sweep(), 60_000)
+    this.sweeper = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS)
     this.sweeper.unref?.()
   }
 
@@ -385,7 +400,8 @@ export class AntigravityRuntime implements AccountAdmin {
     this.sessions.save(conv.dshSessionId, {
       acpSessionId: conv.sessionId,
       accountId: conv.accountId,
-      engineMode: conv.engineMode ?? 'bridge',
+      engineMode: conv.engineMode ?? this.engineMode(),
+      promptCloak: conv.promptCloak ?? (conv.engineMode === 'native' ? false : true),
       ...(conv.sessionCwd !== undefined ? { sessionCwd: conv.sessionCwd } : {}),
       systemHash: conv.systemHash,
       knownIds: [...conv.knownIds],
@@ -503,6 +519,34 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   /**
+   * Configured `bridge`-mode prompt-cloaking preference: the settings-card
+   * override, then the volatile config field, then `true`.
+   * @returns true when `bridge` mode should cloak outgoing prompts and tool descriptions.
+   */
+  promptCloak(): boolean {
+    const raw = this.overrides.promptCloak ?? current((this.host.config as { promptCloak?: unknown }).promptCloak)
+    return typeof raw === 'boolean' ? raw : true
+  }
+
+  /**
+   * Effective prompt-cloaking state for `mode`: active only in `bridge` mode
+   * when {@link promptCloak} is enabled; always `false` in `native` mode.
+   */
+  private effectivePromptCloak(mode: EngineMode = this.engineMode()): boolean {
+    return mode === 'bridge' && this.promptCloak()
+  }
+
+  /**
+   * Per-family `fast_decode` ceilings from the volatile config field, read on
+   * every verdict so a profile edit applies to the next step.
+   * @returns the configured ceilings; families left out use the defaults.
+   */
+  fastDecodeWallTps(): FastDecodeCeilings {
+    const raw = current((this.host.config as { fastDecodeWallTps?: unknown }).fastDecodeWallTps)
+    return raw !== null && typeof raw === 'object' ? raw as FastDecodeCeilings : {}
+  }
+
+  /**
    * Whether DSH automatic compaction pressure is calibrated from real billed
    * Antigravity provider usage rather than heuristic character estimates.
    * @returns true when real-usage calibration is active.
@@ -565,6 +609,7 @@ export class AntigravityRuntime implements AccountAdmin {
    */
   configure(patch: LiveOverrides): RuntimeStatus {
     const prevEngineMode = this.engineMode()
+    const prevEffectiveCloak = this.effectivePromptCloak(prevEngineMode)
     const prevCliOnlyQuota = this.cliOnlyQuota()
     const next: LiveOverrides = { ...patch }
     if (next.visibleModels !== undefined) next.visibleModels = accountVisibleModels(next.visibleModels)
@@ -581,11 +626,17 @@ export class AntigravityRuntime implements AccountAdmin {
     this.overrides = { ...this.overrides, ...next, ...accounts !== undefined ? { accounts } : {} }
     const nextEngineMode = this.engineMode()
     if (prevEngineMode !== nextEngineMode) this.applyEngineModeChange(nextEngineMode)
+    const nextEffectiveCloak = this.effectivePromptCloak(nextEngineMode)
+    if (prevEffectiveCloak !== nextEffectiveCloak) this.applyPromptCloakChange(nextEffectiveCloak)
     if (prevCliOnlyQuota !== this.cliOnlyQuota()) this.quota.clear()
     if (next.accounts !== undefined) this.applyAccounts()
     if (next.visibleModels !== undefined) this.catalog.applyVisibility(this.providerVisible())
-    this.host.onModelsChanged()
+    this.notifyModelsChanged()
     return this.status()
+  }
+
+  private notifyModelsChanged(): void {
+    if (!this.disposed) this.host.onModelsChanged()
   }
 
   private applyEngineModeChange(nextMode: EngineMode): void {
@@ -598,6 +649,15 @@ export class AntigravityRuntime implements AccountAdmin {
     for (const slot of this.slots.values()) {
       if (slot.process !== undefined || slot.starting !== undefined || (slot.engineMode !== undefined && slot.engineMode !== nextMode)) {
         this.stopSlotProcess(slot, 'Antigravity engine mode changed; restarting ACP front.')
+      }
+    }
+  }
+
+  private applyPromptCloakChange(nextCloak: boolean): void {
+    for (const conv of this.conversations.values()) {
+      if (conv.promptCloak !== undefined && conv.promptCloak !== nextCloak) {
+        this.dropTurn(conv, 'Antigravity prompt cloaking changed; restarting ACP session.')
+        void this.resetSession(conv)
       }
     }
   }
@@ -935,6 +995,7 @@ export class AntigravityRuntime implements AccountAdmin {
       longDecodeContinuations: this.longDecodeContinuations(),
       degradeAction: this.degradeAction(),
       engineMode: this.engineMode(),
+      promptCloak: this.promptCloak(),
       realUsageCompaction: this.realUsageCompaction(),
       cliOnlyQuota: this.cliOnlyQuota(),
       usageStatsSupported: true,
@@ -1442,10 +1503,27 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   /** Stop every session, every account process, the bridge, and pending sign-ins. */
-  async dispose(): Promise<void> {
+  dispose(): Promise<void> {
+    this.disposing ??= this.disposeOnce()
+    return this.disposing
+  }
+
+  private async disposeOnce(): Promise<void> {
     this.disposed = true
     if (this.sweeper !== undefined) clearInterval(this.sweeper)
-    for (const session of this.logins.values()) session.child.terminate()
+    const pendingExits: Promise<unknown>[] = []
+    const awaitBoundedChildExit = (child: { exited: Promise<unknown> }): Promise<void> => new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 6_000)
+      timer.unref?.()
+      void child.exited.finally(() => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
+    for (const session of this.logins.values()) {
+      session.child.terminate()
+      pendingExits.push(awaitBoundedChildExit(session.child))
+    }
     this.logins.clear()
     for (const conv of this.conversations.values()) {
       if (conv.turn === undefined) this.persistConversation(conv)
@@ -1453,13 +1531,23 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     this.conversations.clear()
     this.tenants.clear()
+    const inFlightStarts = [...this.slots.values()]
+      .map(slot => slot.starting)
+      .filter((task): task is Promise<AcpProcess> => task !== undefined)
+    if (inFlightStarts.length > 0) {
+      await Promise.allSettled(inFlightStarts)
+    }
     for (const slot of this.slots.values()) {
-      slot.process?.stop()
+      if (slot.process !== undefined) {
+        pendingExits.push(slot.process.stop())
+      }
       slot.process = undefined
+      slot.starting = undefined
       slot.engineMode = undefined
       slot.frontCwd = undefined
       slot.state = 'idle'
     }
+    await Promise.allSettled(pendingExits)
     await this.bridge.close()
   }
 
@@ -1679,6 +1767,7 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.accountId = slot.layout.id
     }
     const desiredMode = this.engineMode()
+    let promptCloak = this.effectivePromptCloak(desiredMode)
     let systemText: string
     let preparedMessages: readonly RequestMessage[]
     let nativeReq: ReturnType<typeof prepareNativeRequest> | undefined
@@ -1689,7 +1778,7 @@ export class AntigravityRuntime implements AccountAdmin {
       preparedMessages = nativeReq.messages
       preferredNativeCwd = canonicalizeExistingDir(nativeReq.sessionContext.cwd)
     } else {
-      const split = splitSystem(options)
+      const split = splitSystem(options, promptCloak)
       systemText = split.system
       preparedMessages = split.messages
     }
@@ -1699,15 +1788,18 @@ export class AntigravityRuntime implements AccountAdmin {
     if (
       conv.sessionId !== undefined
       && ((conv.engineMode !== undefined && conv.engineMode !== desiredMode)
+        || (conv.promptCloak !== undefined && conv.promptCloak !== promptCloak)
         || (conv.sessionCwd !== undefined && conv.sessionCwd !== preCheckCwd))
     ) {
-      this.dropTurn(conv, 'Session engine mode or working directory changed; rebuilding ACP session.')
+      this.dropTurn(conv, 'Session engine mode, prompt cloaking, or working directory changed; rebuilding ACP session.')
       await this.resetSession(conv)
     }
     const proc = await this.ensureSlotReady(slot, desiredMode === 'native' ? preferredNativeCwd : undefined)
     const engineMode = slot.engineMode ?? desiredMode
-    if (engineMode !== desiredMode) {
-      // Mode flipped while ensureSlotReady awaited; align prepared request to the running slot.
+    const activeCloak = this.effectivePromptCloak(engineMode)
+    if (engineMode !== desiredMode || activeCloak !== promptCloak) {
+      promptCloak = activeCloak
+      // Mode or cloaking flipped while ensureSlotReady awaited; align prepared request to the running state.
       if (engineMode === 'native') {
         nativeReq = prepareNativeRequest(options)
         systemText = nativeReq.rulesText
@@ -1715,7 +1807,7 @@ export class AntigravityRuntime implements AccountAdmin {
         preferredNativeCwd = canonicalizeExistingDir(nativeReq.sessionContext.cwd)
       } else {
         nativeReq = undefined
-        const split = splitSystem(options)
+        const split = splitSystem(options, promptCloak)
         systemText = split.system
         preparedMessages = split.messages
       }
@@ -1732,19 +1824,20 @@ export class AntigravityRuntime implements AccountAdmin {
     if (
       conv.sessionId !== undefined
       && ((conv.engineMode !== undefined && conv.engineMode !== engineMode)
+        || (conv.promptCloak !== undefined && conv.promptCloak !== promptCloak)
         || (conv.sessionCwd !== undefined && conv.sessionCwd !== effectiveCwd))
     ) {
-      this.dropTurn(conv, 'Session engine mode or working directory changed; rebuilding ACP session.')
+      this.dropTurn(conv, 'Session engine mode, prompt cloaking, or working directory changed; rebuilding ACP session.')
       await this.resetSession(conv)
     }
     const filteredTools = filterToolsForEngineMode(options.tools, engineMode)
     const activeSchemas = resolveActiveToolSchemas(filteredTools, preparedMessages)
-    const tools = toBridgeTools(activeSchemas)
+    const tools = toBridgeTools(activeSchemas, promptCloak)
     conv.toolNames = new Set(tools.map(t => t.name))
     conv.sandboxMode = sandboxMode
     conv.writableRoots = writableRoots
     const effort = this.effectiveEffort(options.model, asEffort(options.reasoningEffort) ?? this.defaultEffort())
-    const key = reanswerKey(options, systemText)
+    const key = reanswerKey(options, `${String(promptCloak)}|${systemText}`)
     const turnKey = userTurnKey(options, preparedMessages)
     if (this.turnBudgets.get(conv)?.turnKey !== turnKey) this.turnBudgets.set(conv, { turnKey, granted: 0 })
     if (conv.reanswer.key !== key) {
@@ -1757,7 +1850,7 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.reanswer.freshSession = false
     }
     if (conv.reanswer.awaiting) {
-      yield * this.reanswer(conv, slot, proc, options, effort, systemText, preparedMessages, activeSchemas, tools, engineMode, effectiveCwd, sandboxMode, writableRoots)
+      yield * this.reanswer(conv, slot, proc, options, effort, systemText, preparedMessages, activeSchemas, tools, engineMode, promptCloak, effectiveCwd, sandboxMode, writableRoots)
       return
     }
 
@@ -1765,7 +1858,7 @@ export class AntigravityRuntime implements AccountAdmin {
       if (!historyPrefixIntact(conv, systemText, preparedMessages)) {
         this.dropTurn(conv, 'The conversation history was compacted or rewritten; rebuilding the session from the harness history.')
       } else {
-        const resumed = await this.deliverResults(conv, slot, preparedMessages, proc, tools)
+        const resumed = await this.deliverResults(conv, slot, preparedMessages, proc, tools, promptCloak)
         if (resumed) {
           yield * this.pump(conv, slot, proc, options, effort, { nextKnownIds: messageIds(preparedMessages) })
           return
@@ -1778,7 +1871,7 @@ export class AntigravityRuntime implements AccountAdmin {
 
     let resumedFromDisk = false
     if (conv.sessionId === undefined && !conv.dirty && conv.purpose === MAIN_PURPOSE && conv.dshSessionId !== undefined) {
-      resumedFromDisk = await this.tryResumePersistedSession(conv, slot, engineMode, effectiveCwd, systemText, preparedMessages, activeSchemas, proc)
+      resumedFromDisk = await this.tryResumePersistedSession(conv, slot, engineMode, promptCloak, effectiveCwd, systemText, preparedMessages, activeSchemas, proc)
     }
 
     const plan = planPrompt(conv, systemText, preparedMessages, this.host.config.provider)
@@ -1788,7 +1881,7 @@ export class AntigravityRuntime implements AccountAdmin {
     const freshSession = conv.sessionId === undefined
     if (freshSession) {
       conv.systemHash = digest(systemText)
-      await this.openSession(conv, slot, engineMode, effectiveCwd, systemText, activeSchemas, tools, proc)
+      await this.openSession(conv, slot, engineMode, promptCloak, effectiveCwd, systemText, activeSchemas, tools, proc)
     }
     const switched = await this.select(conv, proc, options.model, effort)
     const settleMs = this.host.config.coldSwitchSettleMs ?? 80
@@ -1800,9 +1893,9 @@ export class AntigravityRuntime implements AccountAdmin {
       : LOCKED_REPLAY_BUDGET_BYTES
     let blocks: AcpPromptBlock[]
     if (plan.rebuild) {
-      blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget)
+      blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak)
     } else {
-      blocks = await inputPrompt(plan.input, this.host.readImage, { omitPureToolUpdates: true })
+      blocks = await inputPrompt(plan.input, this.host.readImage, { omitPureToolUpdates: true, cloak: promptCloak })
       const toolDelta = consumeToolDelta(conv, tools)
       if (toolDelta.length > 0) blocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
     }
@@ -1857,6 +1950,7 @@ export class AntigravityRuntime implements AccountAdmin {
     activeSchemas: readonly ToolSchema[],
     tools: readonly BridgeTool[],
     engineMode: EngineMode,
+    promptCloak: boolean,
     effectiveCwd: string,
     sandboxMode: NativeSandboxMode | undefined,
     writableRoots: readonly string[],
@@ -1887,7 +1981,7 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.systemHash = digest(system)
       // Tag the replayed system text so the fresh session's first 2048-token block hashes
       // differently upstream: the fallback pool's prefix cache no longer matches this request.
-      await this.openSession(conv, slot, engineMode, effectiveCwd, `[reanswer:${conv.tag}:${state.granted}]\n\n${system}`, activeSchemas, tools, proc)
+      await this.openSession(conv, slot, engineMode, promptCloak, effectiveCwd, `[reanswer:${conv.tag}:${state.granted}]\n\n${system}`, activeSchemas, tools, proc)
       const freshDb = sessionDbPath(slot.layout.geminiDir, conv.sessionId as string)
       this.pinUsageCursors(conv, freshDb)
       await this.select(conv, proc, options.model, effort)
@@ -1895,7 +1989,7 @@ export class AntigravityRuntime implements AccountAdmin {
         const replayBudget = slot.preflight?.unlock.status === 'unlocked'
           ? UNLOCKED_REPLAY_BUDGET_BYTES
           : LOCKED_REPLAY_BUDGET_BYTES
-        blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget)
+        blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak)
         // A later replacement of this session must re-send the full replay, not the
         // stale incremental input the replaced session was originally sent.
         conv.reanswer.blocks = blocks
@@ -1921,6 +2015,7 @@ export class AntigravityRuntime implements AccountAdmin {
     conv: Conversation,
     slot: AccountSlot,
     engineMode: EngineMode,
+    promptCloak: boolean,
     effectiveCwd: string,
     system: string,
     messages: readonly RequestMessage[],
@@ -1932,6 +2027,10 @@ export class AntigravityRuntime implements AccountAdmin {
     const persisted = this.sessions.get(dshId)
     if (persisted === undefined || persisted.accountId !== slot.layout.id) return false
     if ((persisted.engineMode ?? 'bridge') !== engineMode) {
+      this.sessions.forget(dshId)
+      return false
+    }
+    if ((persisted.promptCloak ?? ((persisted.engineMode ?? 'bridge') === 'bridge')) !== promptCloak) {
       this.sessions.forget(dshId)
       return false
     }
@@ -1971,17 +2070,10 @@ export class AntigravityRuntime implements AccountAdmin {
     conv.advertisedToolNames = new Set(persisted.advertisedTools.map(t => t.name))
     conv.knownTools = new Map(persisted.knownTools)
     conv.engineMode = engineMode
+    conv.promptCloak = promptCloak
     conv.sessionCwd = effectiveCwd
-    const mount = mountBridge(conv, {
-      bridgeUrl: this.bridge.url,
-      engineMode,
-      system,
-      toolContracts: renderFullToolContracts(activeSchemas, MAX_EAGER_BRIDGE_TOOL_BYTES),
-      registerTenant: (tenantKey, tenant) => this.tenants.set(tenantKey, tenant),
-      observeConfigOptions: options => this.observeSlotCatalog(slot, options, undefined),
-      permission: request => this.answerPermission(conv, request),
-      warn: message => this.host.log.warn(message),
-    })
+    const mount = this.mountConversationBridge(conv, slot, engineMode, promptCloak, system, activeSchemas)
+    this.pool.touch(slot.layout.id)
     try {
       const result = await proc.loadSession({
         sessionId: persisted.acpSessionId,
@@ -1992,6 +2084,7 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.sessionId = result.sessionId || persisted.acpSessionId
       conv.process = proc
       conv.engineMode = engineMode
+      conv.promptCloak = promptCloak
       conv.sessionCwd = effectiveCwd
       conv.configOptions = result.configOptions ?? []
       conv.systemHash = persisted.systemHash
@@ -2004,6 +2097,7 @@ export class AntigravityRuntime implements AccountAdmin {
       return true
     } catch (error) {
       conv.engineMode = undefined
+      conv.promptCloak = undefined
       conv.sessionCwd = undefined
       detachBridge(conv, tenant => this.releaseTenant(tenant))
       this.sessions.forget(dshId)
@@ -2094,6 +2188,7 @@ export class AntigravityRuntime implements AccountAdmin {
     const conv: Conversation = {
       key,
       dshSessionId: cleanDshId,
+      isSubagent: cleanDshId !== undefined && this.host.isSubagentSession?.(cleanDshId) === true,
       purpose,
       tag: randomBytes(3).toString('hex'),
       accountId: initialAccount,
@@ -2102,6 +2197,7 @@ export class AntigravityRuntime implements AccountAdmin {
       sessionId: undefined,
       process: undefined,
       engineMode: undefined,
+      promptCloak: undefined,
       sessionCwd: undefined,
       sandboxMode: undefined,
       writableRoots: [],
@@ -2117,7 +2213,7 @@ export class AntigravityRuntime implements AccountAdmin {
       genMetaCursor: -1,
       usageCursor: -1,
       backfilledSteps: 0,
-      health: new RouteHealth(purpose === MAIN_PURPOSE),
+      health: new RouteHealth(purpose === MAIN_PURPOSE, () => this.fastDecodeWallTps()),
       reanswer: freshReanswer(),
       promptGen: 0,
       promptSettled: Promise.resolve(),
@@ -2134,13 +2230,18 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   private async startSlot(slot: AccountSlot, preferredCwd?: string): Promise<AcpProcess> {
+    if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
     slot.state = 'starting'
     slot.error = undefined
     const engineMode = this.engineMode()
     slot.engineMode = engineMode
+    let proc: AcpProcess | undefined
     try {
-      const preflight = await this.runPreflightSlot(slot)
+      const preflight = await this.runPreflightSlot(slot, engineMode)
+      if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
+      syncBridgeAgent(preflight.home, engineMode)
       await this.bridge.start()
+      if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
       const defaultWorkspace = engineMode === 'native'
         ? (canonicalizeExistingDir(preflight.workspace) ?? preflight.workspace)
         : preflight.workspace
@@ -2155,34 +2256,46 @@ export class AntigravityRuntime implements AccountAdmin {
         ...(engineMode === 'bridge' ? ['--agent', BRIDGE_AGENT] : []),
         '--process-per-session',
         '--disable-telemetry',
-        '--override_user_agent_name', 'antigravity',
+        ...(engineMode === 'bridge' ? ['--override_user_agent_name', 'antigravity'] : []),
         '--log-file', preflight.logFile,
       ]
-      const proc = new AcpProcess({
+      proc = new AcpProcess({
         argv,
         cwd: frontCwd,
         spawn: this.host.spawnAcp,
         env: slot.env,
-        clientName: ACP_CLIENT_NAME,
-        clientVersion: acpClientVersion(preflight.version),
+        clientName: engineMode === 'native' ? NATIVE_ACP_CLIENT_NAME : ACP_CLIENT_NAME,
+        clientVersion: engineMode === 'native' ? this.fingerprints.pluginVersion() : acpClientVersion(preflight.version),
         log: message => this.host.log.warn(message),
       })
-      proc.onExit(error => this.onProcessExit(proc, error))
+      proc.onExit(error => this.onProcessExit(proc as AcpProcess, error))
       await proc.start(120_000)
-      void binaryDigest(preflight.binary).then(agyDigest => this.host.log.info(
-        `antigravity-acp: [${slot.layout.id}] run plugin=${pluginBuildDigest()} agy=${preflight.version} sha256:${agyDigest ?? 'unknown'} engineMode=${engineMode} degradeAction=${this.degradeAction()} argv=${JSON.stringify(argv.slice(1))}`,
-      ))
+      if (this.disposed) {
+        await proc.stop()
+        throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
+      }
+      void this.fingerprints.binaryDigest(preflight.binary).then((agyDigest) => {
+        if (this.disposed) return
+        this.host.log.info(
+          `antigravity-acp: [${slot.layout.id}] run plugin=${this.fingerprints.pluginDigest()} agy=${preflight.version} sha256:${agyDigest ?? 'unknown'} engineMode=${engineMode} degradeAction=${this.degradeAction()} promptCloak=${String(this.effectivePromptCloak(engineMode))} cliOnlyQuota=${String(this.cliOnlyQuota())} argv=${JSON.stringify(argv.slice(1))}`,
+        )
+      })
       slot.process = proc
       slot.state = 'ready'
       slot.readyAt = Date.now()
       this.lastError = undefined
       return proc
     } catch (error) {
+      if (proc !== undefined && proc.alive) void proc.stop()
       slot.engineMode = undefined
       slot.frontCwd = undefined
-      slot.state = 'error'
-      slot.error = error instanceof Error ? error.message : String(error)
-      this.lastError = slot.error
+      if (!this.disposed) {
+        slot.state = 'error'
+        slot.error = error instanceof Error ? error.message : String(error)
+        this.lastError = slot.error
+      } else {
+        slot.state = 'idle'
+      }
       throw mapError(error)
     }
   }
@@ -2196,7 +2309,7 @@ export class AntigravityRuntime implements AccountAdmin {
     }
   }
 
-  private runPreflightSlot(slot: AccountSlot): Promise<PreflightResult> {
+  private runPreflightSlot(slot: AccountSlot, engineMode: EngineMode = this.engineMode()): Promise<PreflightResult> {
     if (slot.preflight !== undefined) return Promise.resolve(slot.preflight)
     slot.preflightPromise ??= (async () => {
       const config = this.host.config
@@ -2207,7 +2320,7 @@ export class AntigravityRuntime implements AccountAdmin {
       const script = config.patchScript.length > 0 ? config.patchScript : defaultPatchScript()
       const unlock = await checkUnlock(binary, script, config.autoPatch, this.host.runCommand)
       this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`)
-      await ensureLayout(slot.layout, this.host.runCommand)
+      await ensureLayout(slot.layout, this.host.runCommand, this.platform, engineMode)
       const identity = await readAccountIdentity(slot.layout, this.host.runCommand, this.platform, this.credentialOptionsFor(slot)).catch(() => ({
         email: undefined,
         hasRefreshToken: false,
@@ -2225,7 +2338,7 @@ export class AntigravityRuntime implements AccountAdmin {
       }
       slot.preflight = result
       slot.preflightBinarySig = this.binaryStatSignature(binary)
-      this.host.onModelsChanged()
+      this.notifyModelsChanged()
       return result
     })().finally(() => { slot.preflightPromise = undefined })
     return slot.preflightPromise
@@ -2279,6 +2392,7 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.sessionId = undefined
       conv.process = undefined
       conv.engineMode = undefined
+      conv.promptCloak = undefined
       conv.sessionCwd = undefined
       conv.sandboxMode = undefined
       conv.writableRoots = []
@@ -2297,10 +2411,34 @@ export class AntigravityRuntime implements AccountAdmin {
     }
   }
 
+  private mountConversationBridge(
+    conv: Conversation,
+    slot: AccountSlot,
+    engineMode: EngineMode,
+    promptCloak: boolean,
+    system: string,
+    activeSchemas: readonly ToolSchema[],
+  ) {
+    const realHome = homedir()
+    return mountBridge(conv, {
+      bridgeUrl: this.bridge.url,
+      engineMode,
+      promptCloak,
+      system,
+      toolContracts: renderFullToolContracts(activeSchemas, MAX_EAGER_BRIDGE_TOOL_BYTES),
+      ...(slot.layout.system === true || slot.layout.homeDir === realHome ? {} : { userHome: realHome }),
+      registerTenant: (tenantKey, tenant) => this.tenants.set(tenantKey, tenant),
+      observeConfigOptions: options => this.observeSlotCatalog(slot, options, undefined),
+      permission: request => this.answerPermission(conv, request),
+      warn: message => this.host.log.warn(message),
+    })
+  }
+
   private async openSession(
     conv: Conversation,
     slot: AccountSlot,
     engineMode: EngineMode,
+    promptCloak: boolean,
     effectiveCwd: string,
     system: string,
     activeSchemas: readonly ToolSchema[],
@@ -2308,22 +2446,15 @@ export class AntigravityRuntime implements AccountAdmin {
     proc: AcpProcess,
   ): Promise<void> {
     syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir)
+    this.pool.touch(slot.layout.id)
     conv.reportedToolCalls.clear()
     conv.advertisedTools = [...tools]
     conv.advertisedToolNames = new Set(tools.map(t => t.name))
     conv.knownTools = new Map(tools.map(t => [t.name, digest(t)]))
     conv.engineMode = engineMode
+    conv.promptCloak = promptCloak
     conv.sessionCwd = effectiveCwd
-    const mount = mountBridge(conv, {
-      bridgeUrl: this.bridge.url,
-      engineMode,
-      system,
-      toolContracts: renderFullToolContracts(activeSchemas, MAX_EAGER_BRIDGE_TOOL_BYTES),
-      registerTenant: (tenantKey, tenant) => this.tenants.set(tenantKey, tenant),
-      observeConfigOptions: options => this.observeSlotCatalog(slot, options, undefined),
-      permission: request => this.answerPermission(conv, request),
-      warn: message => this.host.log.warn(message),
-    })
+    const mount = this.mountConversationBridge(conv, slot, engineMode, promptCloak, system, activeSchemas)
     try {
       const result = await proc.newSession({
         cwd: effectiveCwd,
@@ -2333,6 +2464,7 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.sessionId = result.sessionId
       conv.process = proc
       conv.engineMode = engineMode
+      conv.promptCloak = promptCloak
       conv.sessionCwd = effectiveCwd
       conv.configOptions = result.configOptions ?? []
       conv.model = undefined
@@ -2343,6 +2475,7 @@ export class AntigravityRuntime implements AccountAdmin {
       this.observeSlotCatalog(slot, result.configOptions, result.models?.availableModels)
     } catch (error) {
       conv.engineMode = undefined
+      conv.promptCloak = undefined
       conv.sessionCwd = undefined
       detachBridge(conv, tenant => this.releaseTenant(tenant))
       throw mapError(error)
@@ -2374,6 +2507,7 @@ export class AntigravityRuntime implements AccountAdmin {
       hasHandshake: tenantKey => this.bridge.hasHandshake(tenantKey),
       warn: message => this.host.log.warn(message),
       onNativeBuiltinRejected: denial => conv.turn?.noteNativeDenial(denial),
+      onMcpRejected: denial => conv.turn?.noteMcpDenial(denial),
     })
   }
 
@@ -2398,6 +2532,7 @@ export class AntigravityRuntime implements AccountAdmin {
     conv.tenantSecret = undefined
     conv.process = undefined
     conv.engineMode = undefined
+    conv.promptCloak = undefined
     conv.sessionCwd = undefined
     conv.sandboxMode = undefined
     conv.writableRoots = []
@@ -2634,21 +2769,7 @@ export class AntigravityRuntime implements AccountAdmin {
           const staged = turn.takeStepUsage()
           if (staged === undefined) return undefined
           turn.recordStepBatch(staged)
-          const lastStep = staged.steps[staged.steps.length - 1]
-          if (staged.steps.length > 1 && lastStep !== undefined) {
-            const sumOut = staged.usage.outputTokens ?? 0
-            const sumThought = staged.usage.thoughtTokens ?? 0
-            const latestUsage: NonNullable<AcpPromptResult['usage']> = {
-              inputTokens: lastStep.inputTokens,
-              outputTokens: sumOut,
-              cachedReadTokens: lastStep.cachedReadTokens,
-              cachedWriteTokens: lastStep.cachedWriteTokens,
-              thoughtTokens: sumThought,
-              totalTokens: lastStep.inputTokens + lastStep.cachedReadTokens + lastStep.cachedWriteTokens + sumOut,
-            }
-            return { usage: latestUsage, calls: 1 }
-          }
-          return { usage: staged.usage, calls: staged.calls }
+          return summarizeStepBatchUsage(staged)
         },
       }, options.signal)) {
         if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') conv.issuedIds.add(chunk.block.id)
@@ -2663,13 +2784,13 @@ export class AntigravityRuntime implements AccountAdmin {
         // identical request and the plugin can re-answer in place.
         conv.promptGen++
         conv.reportedToolCalls.clear()
-        conv.turn = undefined
+        if (conv.turn === turn) conv.turn = undefined
         if (failureCode(error) === 'DEGRADED_ROUTE') conv.knownIds = ctx.nextKnownIds
         await Promise.race([conv.promptSettled, delay(3_000)])
         throw error
       }
       conv.reportedToolCalls.clear()
-      conv.turn = undefined
+      if (conv.turn === turn) conv.turn = undefined
       conv.dirty = true
       this.sessions.forget(conv.dshSessionId)
       this.observeRuntimeFailure(slot, error)
@@ -2691,10 +2812,10 @@ export class AntigravityRuntime implements AccountAdmin {
       this.persistConversation(conv)
     }
     conv.reportedToolCalls.clear()
-    conv.turn = undefined
+    if (conv.turn === turn) conv.turn = undefined
   }
 
-  private async deliverResults(conv: Conversation, slot: AccountSlot, messages: readonly RequestMessage[], proc: AcpProcess, tools: readonly BridgeTool[]): Promise<boolean> {
+  private async deliverResults(conv: Conversation, slot: AccountSlot, messages: readonly RequestMessage[], proc: AcpProcess, tools: readonly BridgeTool[], promptCloak: boolean): Promise<boolean> {
     const turn = conv.turn as AcpTurn
     const results = new Map<string, Extract<RequestMessage, { role: 'tool' }>>()
     let last = -1
@@ -2710,13 +2831,13 @@ export class AntigravityRuntime implements AccountAdmin {
     const nonPureExtras = extras.filter(
       m => !(m.role === 'developer' && m.content.length > 0 && m.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')),
     )
-    const extraText = nonPureExtras.length > 0 ? renderTranscript(nonPureExtras) : ''
+    const extraText = nonPureExtras.length > 0 ? renderTranscript(nonPureExtras, promptCloak) : ''
     const toolDelta = consumeToolDelta(conv, tools)
     const suffix = [toolDelta, extraText].filter(Boolean).join('\n\n')
     const pending = [...turn.pendingCalls.values()]
     turn.pendingCalls.clear()
     if (turn.finished || !this.isTurnLive(turn)) {
-      const transcript = renderTranscript(pending.map(call => results.get(call.id) as RequestMessage))
+      const transcript = renderTranscript(pending.map(call => results.get(call.id) as RequestMessage), promptCloak)
       conv.reportedToolCalls.clear()
       conv.turn = new AcpTurn(this.nextTurnTag(messages), conv.engineMode === 'native')
       if (conv.sessionId !== undefined) this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId))
@@ -2767,11 +2888,15 @@ export class AntigravityRuntime implements AccountAdmin {
     return { content: boundBridgeContent(toolName, items, reservedBytes, isError), ...isError ? { isError: true } : {} }
   }
 
+  /** Abandon the live turn and end any in-flight step with a retryable `TRANSPORT` failure. */
   private dropTurn(conv: Conversation, reason: string): void {
     const turn = conv.turn
     if (turn === undefined) return
     if (!turn.finished && conv.sessionId !== undefined) conv.process?.cancel(conv.sessionId)
     turn.abandon(reason)
+    if (!turn.finished) {
+      turn.events.push({ kind: 'error', error: new LlmError(labeled('TRANSPORT', reason), 'TRANSPORT') })
+    }
     conv.turn = undefined
     conv.dirty = true
     conv.reportedToolCalls.clear()
@@ -2784,6 +2909,7 @@ export class AntigravityRuntime implements AccountAdmin {
 
   private async afterStep(conv: Conversation): Promise<void> {
     conv.lastUsed = Date.now()
+    if (conv.accountId !== undefined) this.pool.touch(conv.accountId)
     const idle = this.isIdle(conv)
     if (idle && (conv.purpose !== MAIN_PURPOSE || conv.key.startsWith('anon-'))) {
       await this.resetSession(conv)
@@ -2959,11 +3085,16 @@ export class AntigravityRuntime implements AccountAdmin {
 
   private async awaitCall(turn: AcpTurn, call: ParkedCall, signal: AbortSignal): Promise<BridgeToolResult> {
     let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
     const relayAfterMs = this.host.relayAfterMs ?? this.host.config.relayAfterMs ?? DEFAULT_RELAY_AFTER_MS
     const relay = new Promise<'relay'>(resolve => { timer = setTimeout(() => resolve('relay'), relayAfterMs) })
     const aborted = new Promise<'aborted'>(resolve => {
-      if (signal.aborted) resolve('aborted')
-      else signal.addEventListener('abort', () => resolve('aborted'), { once: true })
+      if (signal.aborted) {
+        resolve('aborted')
+      } else {
+        onAbort = () => resolve('aborted')
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
     })
     try {
       const outcome = await Promise.race([call.result.promise, relay, aborted])
@@ -2975,13 +3106,20 @@ export class AntigravityRuntime implements AccountAdmin {
       return outcome
     } finally {
       if (timer !== undefined) clearTimeout(timer)
+      if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
     }
   }
 
   private sweep(): void {
-    const ttl = this.host.config.idleSessionTtlMs
+    const mainTtl = this.host.config.idleSessionTtlMs
+    const lowMem = freemem() < LOW_MEMORY_BYTES
+    const effectiveMainTtl = lowMem ? Math.min(mainTtl, LOW_MEMORY_IDLE_TTL_MS) : mainTtl
+    const subTtl = this.host.config.subagentSessionTtlMs ?? DEFAULT_SUBAGENT_SESSION_TTL_MS
+    const procTtl = this.host.config.idleProcessTtlMs ?? DEFAULT_IDLE_PROCESS_TTL_MS
+    const effectiveProcTtl = lowMem ? Math.min(procTtl, LOW_MEMORY_IDLE_TTL_MS) : procTtl
     const now = Date.now()
     for (const conv of [...this.conversations.values()]) {
+      const ttl = conv.isSubagent === true ? Math.min(effectiveMainTtl, subTtl) : effectiveMainTtl
       if (this.isIdle(conv) && now - conv.lastUsed > ttl) {
         this.persistConversation(conv)
         void this.resetSession(conv, true)
@@ -2990,16 +3128,20 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     const busy = new Set<string>()
     for (const conv of this.conversations.values()) {
-      if (conv.sessionId !== undefined && conv.accountId !== undefined) busy.add(conv.accountId)
+      if (conv.accountId !== undefined && (conv.sessionId !== undefined || conv.opening || conv.turn !== undefined)) {
+        busy.add(conv.accountId)
+      }
     }
     for (const slot of this.slots.values()) {
-      if (slot.process === undefined || busy.has(slot.layout.id)) continue
-      if (now - Math.max(this.pool.lastUsed(slot.layout.id), slot.readyAt) < ttl) continue
-      slot.process.stop()
+      if (slot.process === undefined || slot.starting !== undefined || busy.has(slot.layout.id)) continue
+      if (now - Math.max(this.pool.lastUsed(slot.layout.id), slot.readyAt) < effectiveProcTtl) continue
+      const proc = slot.process
       slot.process = undefined
       slot.engineMode = undefined
       slot.frontCwd = undefined
       slot.state = 'idle'
+      slot.error = undefined
+      void proc.stop()
     }
   }
 
@@ -3499,10 +3641,12 @@ export class AntigravityRuntime implements AccountAdmin {
    * @returns the authorization URL and a terminal command fallback.
    */
   async beginLogin(accountId: string): Promise<LoginTicket> {
+    if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
     const slot = this.slotFor(accountId)
     const binary = this.binary ?? resolveAgyBinary(this.host.config.command)
     this.binary = binary
-    await ensureLayout(slot.layout, this.host.runCommand)
+    await ensureLayout(slot.layout, this.host.runCommand, this.platform, this.engineMode())
+    if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
     // On Windows, only the machine (`system: true`) slot touches Windows
     // Credential Manager; snapshot it beforehand so cancel/failure restores it.
     // Non-system Windows slots run under `WSL_INTEROP` + isolated `USERPROFILE`
@@ -4010,4 +4154,23 @@ export function mapError(error: unknown): Error {
   if (/timeout|timed out|deadline/i.test(message)) return new LlmError(labeled('TIMEOUT', message), 'TIMEOUT', { cause: error })
   if (error instanceof JsonRpcRemoteError) return new LlmError(labeled('SERVER', `Antigravity: ${message}`), 'SERVER', { cause: error })
   return new LlmError(labeled('TRANSPORT', message), 'TRANSPORT', { cause: error })
+}
+
+function summarizeStepBatchUsage(batch: StepUsageSample): { usage: NonNullable<AcpPromptResult['usage']>; calls: number; decodeMs?: number } {
+  const decodeMs = Math.round(batch.steps.reduce((sum, step) => sum + (step.streamSeconds ?? 0), 0) * 1_000)
+  const lastStep = batch.steps[batch.steps.length - 1]
+  if (batch.steps.length > 1 && lastStep !== undefined) {
+    const sumOut = batch.usage.outputTokens ?? 0
+    const sumThought = batch.usage.thoughtTokens ?? 0
+    const latestUsage: NonNullable<AcpPromptResult['usage']> = {
+      inputTokens: lastStep.inputTokens,
+      outputTokens: sumOut,
+      cachedReadTokens: lastStep.cachedReadTokens,
+      cachedWriteTokens: lastStep.cachedWriteTokens,
+      thoughtTokens: sumThought,
+      totalTokens: lastStep.inputTokens + lastStep.cachedReadTokens + lastStep.cachedWriteTokens + sumOut,
+    }
+    return { usage: latestUsage, calls: 1, ...decodeMs > 0 ? { decodeMs } : {} }
+  }
+  return { usage: batch.usage, calls: batch.calls, ...decodeMs > 0 ? { decodeMs } : {} }
 }

@@ -2,7 +2,8 @@
 
 > **Fork 增强维护版**（基于 [lili-luo/dsh-plugin-bundle](https://github.com/lili-luo/dsh-plugin-bundle) 持续维护，遵循原仓库 MIT 协议）
 > - **DSH 安装源**：`github:hzj206/dsh-plugin-bundle#main&path:/dsh-llm-antigravity-acp`
-> - **相比上游 `0.4.0`（`0eee9ba`）已合入的核心增强（截至 `0.6.0`）**：
+> - **相比上游 `0.4.0`（已同步至 `e3314b6` / `89e00f5`）已合入的核心增强（截至 `0.6.3`）**：
+>   - **上游安全与生命周期精粹合入**：合入 `McpBridge` 回环畸形 URL 400 防护、子代理独立 45s 回收与空闲进程 3 分钟回收（含低内存自适应回收）、`RunFingerprintCache` 按二进制 `(mtime, size)` 自动失效、5 档思考强度（含 Claude 5.5 `max`）、历史转录重放保留最近图片（最多 8 张 / 12MB）、`bridge` 模式「提示词混淆」可开关与 `native` 模式纯净启动、双信号互证降智指纹 + `fastDecodeWallTps` 按家族可调阈值、插件矢量图标 `icon.svg`、以及 `agy-patch.py` 适配 `agy 1.5.21` 1-hop `AutoCompactOverride` 检测
 >   - **额度 / 用量控制台重构 + 全时段统计**：会话输入框的额度弹层改为「模型家族标题 + 账号·套餐副行 + 主次额度仪表」的紧凑控制台，额度与用量两块面板共用一套 `额度｜用量` 分段切换（键盘方向键 / Home / End 可达，焦点环可见，触摸目标加大）；用量页新增**「全部」时间范围**（不设日期上限，按实际记账跨度自动按日 / 周 / 月聚合，最多 36 个时间桶），与「全部账号」是两个独立维度；`prefers-reduced-motion` 下自动静止，弹层宽度随内容收敛且不会溢出小屏
 >   - **本地 Token 用量看板（周 / 月 / 分模型 / 等效 API 美元估值）**：只读解析 `agy` 自己的 SQLite 会话库（`conversations/*.db` 的 `steps.metadata` Protobuf 字节），按账号 × 日期 × 模型增量落盘到 `usage-ledger.json`；**零联网、零 OAuth 触碰、不读提示词**。设置页「Token 用量统计」卡片提供 4 宫格 KPI、每日堆叠柱状图（按模型配色 + 悬停明细）、可展开四维拆解（输入 / 缓存读取 / 输出 / 思考）的分模型排行；输入框「额度」浮窗增加 `额度 / 用量` 分段切换，聊天中随手可看本周用量与等效 API 牌价；模型显示别名同样作用于看板标签
 >   - **零 OAuth 提取（纯 `agy` 进程查额度）开关（`cliOnlyQuota`）**：开启后插件不再直接读取 OAuth 令牌或经 Node/`curl` 直连 Google 私有 `v1internal:*` 接口，所有额度与模型探测 100% 由本机官方 `agy` 进程（`agy -p /usage --output-format json` 与 `agy models`）独立发出，展示内容与多账号隔离保持一致
