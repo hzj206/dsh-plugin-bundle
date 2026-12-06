@@ -2779,6 +2779,25 @@ export class AntigravityRuntime implements AccountAdmin {
         await Promise.race([conv.promptSettled, delay(3_000)])
         throw error
       }
+      if (isMissingModelKeyFailure(error)) {
+        // agy refreshed its model catalog while this session stayed pinned to an
+        // enum the new table no longer has, so every prompt is refused before the
+        // model runs. The session cannot recover in place: drop it (and the model
+        // it recorded) so the harness retry opens a fresh session, re-reads the
+        // catalog and re-selects the model.
+        conv.promptGen++
+        conv.reportedToolCalls.clear()
+        if (conv.turn === turn) conv.turn = undefined
+        conv.model = undefined
+        conv.effort = undefined
+        conv.dirty = true
+        this.sessions.forget(conv.dshSessionId)
+        await this.resetSession(conv)
+        throw new LlmError(
+          labeled('TRANSPORT', 'Antigravity refreshed its model list and this session was pinned to a model it no longer offers; the ACP session was rebuilt, retrying with the current catalog.'),
+          'TRANSPORT',
+        )
+      }
       conv.reportedToolCalls.clear()
       if (conv.turn === turn) conv.turn = undefined
       conv.dirty = true
@@ -3963,6 +3982,18 @@ function isQuotaFailure(error: unknown): boolean {
   if (code === 'QUOTA' || code === 'RATE_LIMIT') return true
   const message = error instanceof Error ? error.message : String(error)
   return /quota|resource.?exhausted|limit reached|exceeded your|rate.?limit|429|too many requests/i.test(message)
+}
+
+/**
+ * Whether a failure is agy reporting that the session's pinned model key no
+ * longer exists in its refreshed catalog. Only a rebuilt session recovers, so
+ * the caller treats it as recoverable rather than as a model answer.
+ * @param error - the failure.
+ * @returns true for the missing-model-key notice.
+ */
+function isMissingModelKeyFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /unknown model key/i.test(message) && /model not found/i.test(message)
 }
 
 /**

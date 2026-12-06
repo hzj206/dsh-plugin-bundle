@@ -345,6 +345,67 @@ test('classifyAgentNotice intercepts network-issue and high-traffic warnings wit
   )
 })
 
+test('classifyAgentNotice turns agy\'s missing model-key notice into a retryable failure without swallowing quoted prose', () => {
+  // The exact text agy streams after its model catalog is refreshed under a
+  // conversation that stayed pinned to a withdrawn enum (observed 2026-12-06).
+  assert.deepEqual(
+    classifyAgentNotice('\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n'),
+    {
+      kind: 'error',
+      code: 'TRANSPORT',
+      message: 'failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found',
+    },
+  )
+  assert.deepEqual(
+    classifyAgentNotice('unknown model key MODEL_PLACEHOLDER_M532: model not found', true),
+    { kind: 'error', code: 'TRANSPORT', message: 'unknown model key MODEL_PLACEHOLDER_M532: model not found' },
+  )
+  // Arriving across chunks: held, never leaked to the chat.
+  assert.deepEqual(classifyAgentNotice('\n⚠ failed to construct exec'), { kind: 'hold' })
+  assert.deepEqual(
+    classifyAgentNotice('failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not fo'),
+    { kind: 'hold' },
+  )
+  // A finished partial notice is model-free but incomplete; deliver it rather than dropping real text.
+  assert.deepEqual(classifyAgentNotice('\n⚠ failed to construct exec', true), { kind: 'emit' })
+  // A model reply that only quotes the sentence keeps its own opening words.
+  assert.deepEqual(
+    classifyAgentNotice('The error said unknown model key MODEL_PLACEHOLDER_M532: model not found, so I fixed it.', true),
+    { kind: 'emit' },
+  )
+  assert.deepEqual(classifyAgentNotice('You are not logged into Antigravity.', true), { kind: 'emit' })
+})
+
+test('a withdrawn model key fails the turn as retryable TRANSPORT, rebuilds the ACP session, and the retry answers', async () => {
+  const notice = '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n'
+  const plan = [
+    { text: 'first answer' },
+    { chunks: ['\n⚠ failed to construct executor: unknown model key ', 'MODEL_PLACEHOLDER_M532: model not found\n'] },
+    { text: 'recovered answer' },
+  ]
+  const { adapter, prompts } = makeRuntime({ env: { FAKE_AGY_PLAN: JSON.stringify(plan) } })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-stale-model-key' }
+
+  const first = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'hello')] }))
+  assert.equal(textOf(first), 'first answer')
+
+  const history = [sys, user('u1', 'hello'), assistantFrom('a1', first), user('u2', 'again')]
+  const leaked = []
+  await assert.rejects(
+    async () => {
+      for await (const chunk of adapter.stream({ ...base, messages: history })) leaked.push(chunk)
+    },
+    error => error?.code === 'TRANSPORT' && /refreshed its model list/.test(error.message),
+  )
+  assert.deepEqual(leaked, [], 'the notice is never delivered as a model answer')
+
+  const recovered = await collect(adapter.stream({ ...base, messages: history }))
+  assert.equal(textOf(recovered), 'recovered answer')
+  const sessions = prompts().map(p => p.session)
+  assert.equal(sessions.length, 3)
+  assert.notEqual(sessions[2], sessions[1], 'the retry runs on a rebuilt ACP session so the model is re-selected from the fresh catalog')
+})
+
 test('agy network-issue text warnings fail as retryable TRANSPORT with zero leaked text and rebuild cleanly on retry', async () => {
   const plan = [
     { chunks: ['\n⚠ ', 'There was a network issue ', 'connecting to the server, please try again', '.\n'] },

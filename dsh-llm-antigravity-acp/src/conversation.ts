@@ -43,6 +43,17 @@ const HIGH_TRAFFIC_MESSAGE = 'Our servers are experiencing high traffic right no
 const HIGH_TRAFFIC_HEAD = 'our servers are experiencing high traffic right now, please try again in a minute'
 /** Terminal 429 overload notice agy 1.5.22+ streams as message text after exhausting its internal retries. */
 const RESOURCE_EXHAUSTED_PREFIX = 'RESOURCE_EXHAUSTED'
+/**
+ * agy streams this when the conversation is pinned to a model key that its
+ * current `fetchAvailableModels` table no longer contains: a background catalog
+ * refresh renumbered or withdrew the enum while the ACP session kept the old
+ * one. It is never a model answer, and only a rebuilt session can recover.
+ */
+const UNKNOWN_MODEL_KEY_HEAD = 'failed to construct executor: unknown model key'
+/** The same failure without agy's `failed to construct executor:` prefix. */
+const UNKNOWN_MODEL_KEY_ALT_HEAD = 'unknown model key'
+/** Tail every variant of that notice ends with. */
+const UNKNOWN_MODEL_KEY_TAIL = 'model not found'
 
 /** Classification of a buffered `agent_message_chunk` sequence against agy's status notices. */
 export type AgentNoticeVerdict =
@@ -100,6 +111,49 @@ export function classifyOutputLimitNotice(raw: string): 'drop' | 'hold' | 'emit'
 }
 
 /**
+ * Classify agy's "the selected model key is gone" notice.
+ *
+ * The notice names an internal enum (`MODEL_PLACEHOLDER_M532`), so it can only
+ * be recognized from its wording; the model id the caller asked for is not in
+ * the text. `hold` covers a notice still arriving across chunks.
+ * @param raw - buffered message text.
+ * @param final - true when the message stream ended.
+ * @returns how the turn should handle `raw`.
+ */
+function classifyUnknownModelKeyNotice(raw: string, final: boolean): AgentNoticeVerdict | undefined {
+  const text = noticeText(raw)
+  if (text.length === 0) return undefined
+  // Only a message that *is* the notice counts. A model reply that merely quotes
+  // the sentence ("the error said unknown model key … so I fixed it") keeps its
+  // own opening words and must stay a normal answer.
+  const isNotice = text.startsWith(UNKNOWN_MODEL_KEY_HEAD) || text.startsWith(UNKNOWN_MODEL_KEY_ALT_HEAD)
+  if (!isNotice) {
+    // A notice still arriving chunk by chunk: hold while it is a prefix of one.
+    const pending = (!final && (UNKNOWN_MODEL_KEY_HEAD.startsWith(text) || UNKNOWN_MODEL_KEY_ALT_HEAD.startsWith(text)))
+    return pending ? { kind: 'hold' } : undefined
+  }
+  if (!text.includes(UNKNOWN_MODEL_KEY_TAIL)) {
+    // agy names the tail last; hold the partial notice instead of showing it.
+    return final ? { kind: 'emit' } : { kind: 'hold' }
+  }
+  // agy's own wording, stripped of the warning mark and collapsed to one line,
+  // so the runtime can recognize it and rebuild the session.
+  const message = raw
+    .replace(/⚠/g, ' ')
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\bError:\s*/gi, '')
+    .trim()
+  return {
+    kind: 'error',
+    code: 'TRANSPORT',
+    message: message.length > 0 ? message : 'Antigravity model key not found',
+  }
+}
+
+/**
  * Classify buffered `agent_message_chunk` text against agy's non-model notices.
  * @param raw - buffered message text since the last emitted or dropped chunk.
  * @param final - true when the message stream ended or switched away from text.
@@ -110,6 +164,8 @@ export function classifyAgentNotice(raw: string, final = false): AgentNoticeVerd
   if (outputLimit === 'drop') return { kind: 'drop' }
   if (outputLimit === 'hold') return final ? { kind: 'emit' } : { kind: 'hold' }
   if (AGENT_RETRY_NOTICE.test(raw)) return { kind: 'drop' }
+  const unknownModel = classifyUnknownModelKeyNotice(raw, final)
+  if (unknownModel !== undefined) return unknownModel
   const exhaustedBody = raw.trim().replace(/^⚠\s*(?:Error:\s*)?/i, '')
   if (raw.includes('⚠') && /^RESOURCE_EXHAUSTED\b/i.test(exhaustedBody)) {
     // agy's terminal notice after its own retry loop; hold until the line ends.
