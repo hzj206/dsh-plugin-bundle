@@ -11,6 +11,7 @@
  */
 
 import type { CommandRunner } from './preflight.ts'
+import { redactSecrets } from './util.ts'
 
 /** Windows Credential Manager target used by official `agy.exe`. */
 export const WINCRED_TARGET = 'gemini:antigravity'
@@ -294,7 +295,7 @@ const READ_ENCODED = encodePowerShell(READ_SCRIPT)
 const WRITE_ENCODED = encodePowerShell(WRITE_SCRIPT)
 
 function powershellArgv(encoded: string): string[] {
-  return ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded]
+  return ['powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded]
 }
 
 /**
@@ -380,7 +381,7 @@ export async function writeWindowsCredential(
     },
   )
   if (res.code !== 0 || !res.stdout.includes('AGY_WINCRED_WRITTEN')) {
-    const detail = res.stderr.trim() || res.stdout.trim() || `exit ${String(res.code)}`
+    const detail = redactSecrets(res.stderr.trim() || res.stdout.trim() || `exit ${String(res.code)}`)
     throw new Error(`antigravity-acp: failed to write Windows Credential Manager entry: ${detail}`)
   }
   return parsed

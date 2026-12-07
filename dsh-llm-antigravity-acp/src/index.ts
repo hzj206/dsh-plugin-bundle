@@ -9,20 +9,22 @@
  * @module dsh-llm-antigravity-acp
  */
 
+import { spawn as nodeSpawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { accountVisibleModels, cliEnv, pluginHome } from './accounts.ts'
 import { AntigravityAdapter } from './adapter.ts'
-import type { AcpSpawner } from './acp-process.ts'
+import type { AcpChild, AcpSpawner } from './acp-process.ts'
 import { FALLBACK_MODELS } from './catalog.ts'
 import { installRealUsageCompactionCalibrator, type TokenMeterLike } from './compaction-calibration.ts'
 import { Config, current, type AccountProfile } from './config.ts'
 import type { ImageResolver } from './history.ts'
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual, type MigrationResult } from './migrate.ts'
-import { reapOrphanAntigravityProcesses, type CommandRunner } from './preflight.ts'
+import { pruneOldAcpLogs, reapOrphanAntigravityProcesses, type CommandOutput, type CommandRunner } from './preflight.ts'
 import { AntigravityRemote, registerRemote } from './remote.ts'
 import { AntigravityRuntime } from './runtime.ts'
+import { isInteractiveAuthPrompt, nonInteractiveCliEnv, redactSecrets } from './util.ts'
 
 export { Config } from './config.ts'
 export const name = 'llm-antigravity-acp'
@@ -128,6 +130,167 @@ export function liveAccounts(
   }
 }
 
+const ACP_STDERR_TAIL_MAX_BYTES = 64 * 1024
+const CMD_STDOUT_MAX_BYTES = 8 * 1024 * 1024
+const CMD_STDERR_MAX_BYTES = 256 * 1024
+
+/** Append a chunk into a bounded UTF-8 buffer, keeping the newest bytes when `tail` is true. */
+function appendBounded(chunks: Buffer[], total: number, chunk: Buffer, maxBytes: number, tail: boolean): number {
+  if (chunk.length === 0 || maxBytes <= 0) return total
+  if (tail) {
+    chunks.push(chunk)
+    let next = total + chunk.length
+    while (next > maxBytes && chunks.length > 1) {
+      const dropped = chunks.shift()!
+      next -= dropped.length
+    }
+    if (next > maxBytes && chunks.length === 1) {
+      chunks[0] = chunks[0]!.subarray(chunks[0]!.length - maxBytes)
+      next = chunks[0]!.length
+    }
+    return next
+  }
+  const remaining = maxBytes - total
+  if (remaining <= 0) return total
+  const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining)
+  chunks.push(slice)
+  return total + slice.length
+}
+
+/**
+ * Spawn an ACP process on Windows with `windowsHide: true` (Win32 `CREATE_NO_WINDOW`)
+ * so console-subsystem binaries (`agy.exe`) never flash a terminal window on the desktop.
+ * Also applies non-interactive browser/auto-updater guards.
+ */
+export function spawnWindowsHiddenAcp(
+  argv: readonly string[],
+  cwd: string,
+  env?: Readonly<NodeJS.ProcessEnv>,
+): AcpChild {
+  const [command, ...args] = argv
+  if (command === undefined || command.length === 0) {
+    throw new Error('antigravity-acp: empty ACP argv')
+  }
+  const child = nodeSpawn(command, args, {
+    cwd,
+    env: nonInteractiveCliEnv(cliEnv(env as NodeJS.ProcessEnv | undefined)),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    detached: false,
+  })
+  if (child.stdin === null || child.stdout === null) {
+    try { child.kill() } catch { /* ignore */ }
+    throw new Error('antigravity-acp: ACP process has no stdio pipes')
+  }
+  const stderrChunks: Buffer[] = []
+  let stderrBytes = 0
+  child.stderr?.on('data', (chunk: Buffer) => {
+    stderrBytes = appendBounded(stderrChunks, stderrBytes, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk), ACP_STDERR_TAIL_MAX_BYTES, true)
+  })
+  let finished = false
+  const exited = new Promise<{ code: number | null; signal: string | null }>((resolve) => {
+    const done = (result: { code: number | null; signal: string | null }): void => {
+      if (finished) return
+      finished = true
+      resolve(result)
+    }
+    child.once('exit', (code, signal) => done({ code, signal: signal ?? null }))
+    child.once('error', (error) => done({ code: null, signal: redactSecrets(error.message) }))
+  })
+  return {
+    stdin: child.stdin,
+    stdout: child.stdout,
+    exited,
+    terminate: () => {
+      if (finished) return
+      try { child.stdin?.end() } catch { /* ignore */ }
+      try { child.kill() } catch { /* ignore */ }
+    },
+    stderrTail: () => redactSecrets(Buffer.concat(stderrChunks).toString('utf8')),
+  }
+}
+
+/**
+ * Run a one-shot helper command on Windows with `windowsHide: true` (Win32
+ * `CREATE_NO_WINDOW`) so `powershell.exe`, `csc.exe`, `agy.exe -p /usage`, and
+ * `agy.exe models` never flash console windows on the user's desktop.
+ *
+ * Also aborts immediately when a non-login command prints an interactive Google
+ * OAuth prompt instead of hanging until `timeoutMs`.
+ */
+export function runWindowsHiddenCommand(
+  argv: readonly string[],
+  timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
+): Promise<CommandOutput> {
+  const [command, ...args] = argv
+  if (command === undefined || command.length === 0) {
+    return Promise.resolve({ code: null, stdout: '', stderr: 'empty argv' })
+  }
+  const isLoginCommand = args.includes('--login')
+  return new Promise<CommandOutput>((resolve) => {
+    const child = nodeSpawn(command, args, {
+      cwd: homedir(),
+      env: { ...nonInteractiveCliEnv(cliEnv(env)), PYTHONUTF8: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      detached: false,
+    })
+    const stdoutChunks: Buffer[] = []
+    const stderrChunks: Buffer[] = []
+    let stdoutBytes = 0
+    let stderrBytes = 0
+    let settled = false
+    let authAborted = false
+
+    const finish = (code: number | null, extraErr?: string): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8')
+      let stderr = Buffer.concat(stderrChunks).toString('utf8')
+      if (extraErr !== undefined && extraErr.length > 0 && !stderr.includes(extraErr)) {
+        stderr = stderr.length > 0 ? `${stderr}\n${extraErr}` : extraErr
+      }
+      resolve({ code, stdout, stderr })
+    }
+
+    const abortForInteractiveAuth = (): void => {
+      if (authAborted || settled) return
+      authAborted = true
+      try { child.kill() } catch { /* ignore */ }
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      stdoutBytes = appendBounded(stdoutChunks, stdoutBytes, buf, CMD_STDOUT_MAX_BYTES, false)
+      if (!isLoginCommand && !authAborted && stdoutBytes <= 16_384 && isInteractiveAuthPrompt(Buffer.concat(stdoutChunks).toString('utf8'))) {
+        abortForInteractiveAuth()
+      }
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      stderrBytes = appendBounded(stderrChunks, stderrBytes, buf, CMD_STDERR_MAX_BYTES, false)
+      if (!isLoginCommand && !authAborted && isInteractiveAuthPrompt(Buffer.concat(stderrChunks).toString('utf8'))) {
+        abortForInteractiveAuth()
+      }
+    })
+
+    const timer = setTimeout(() => {
+      try { child.kill() } catch { /* ignore */ }
+      finish(null, `command timed out after ${timeoutMs}ms`)
+    }, Math.max(1_000, timeoutMs))
+    timer.unref?.()
+
+    child.once('exit', (code) => {
+      finish(authAborted ? 1 : code)
+    })
+    child.once('error', (error) => {
+      finish(null, redactSecrets(error.message))
+    })
+  })
+}
+
 /**
  * Plugin entry.
  * @param ctx - plugin context.
@@ -162,16 +325,20 @@ export function apply(ctx: Context, config: Config): void {
     displayName: config.displayName,
     modelDisplayNames: config.modelDisplayNames,
   }
+  const isWindows = process.platform === 'win32'
   // Every account runs the CLI under its own `$HOME`, which is what keeps its
   // credential store separate; callers pass that overlay, and an omitted
   // overlay keeps the legacy behaviour of running under the real home.
+  // On Windows, `node:child_process.spawn(..., { windowsHide: true })` sets
+  // Win32 `CREATE_NO_WINDOW`, eliminating flashing console windows on the desktop.
   const spawnAcp: AcpSpawner = (argv, cwd, env) => {
+    if (isWindows) return spawnWindowsHiddenAcp(argv, cwd, env)
     const handle = subprocess.spawn({
       argv,
       cwd,
-      stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 64 * 1024 } },
+      stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: ACP_STDERR_TAIL_MAX_BYTES } },
       graceMs: 5_000,
-      env: cliEnv(env),
+      env: nonInteractiveCliEnv(cliEnv(env)),
     })
     if (handle.stdin === undefined || handle.stdout === undefined) throw new Error('antigravity-acp: ACP process has no stdio pipes')
     return {
@@ -179,21 +346,22 @@ export function apply(ctx: Context, config: Config): void {
       stdout: handle.stdout,
       exited: handle.done.then(
         outcome => ({ code: outcome.exitCode, signal: outcome.signal }),
-        (error: unknown) => ({ code: null, signal: error instanceof Error ? error.message : String(error) }),
+        (error: unknown) => ({ code: null, signal: error instanceof Error ? redactSecrets(error.message) : redactSecrets(String(error)) }),
       ),
       terminate: () => handle.terminate(),
-      stderrTail: () => handle.collected.stderr?.readFrom(0).text ?? '',
+      stderrTail: () => redactSecrets(handle.collected.stderr?.readFrom(0).text ?? ''),
     }
   }
 
   const runCommand: CommandRunner = async (argv, timeoutMs, env) => {
+    if (isWindows) return runWindowsHiddenCommand(argv, timeoutMs, env)
     const handle = subprocess.spawn({
       argv,
       cwd: homedir(),
-      stdio: { stdin: 'ignore', stdout: { maxBytes: 8 * 1024 * 1024 }, stderr: { maxBytes: 256 * 1024 } },
+      stdio: { stdin: 'ignore', stdout: { maxBytes: CMD_STDOUT_MAX_BYTES }, stderr: { maxBytes: CMD_STDERR_MAX_BYTES } },
       graceMs: 3_000,
       signal: AbortSignal.timeout(timeoutMs),
-      env: { ...cliEnv(env), PYTHONUTF8: '1' },
+      env: { ...nonInteractiveCliEnv(cliEnv(env)), PYTHONUTF8: '1' },
     })
     const outcome = await handle.done
     return {
@@ -217,6 +385,8 @@ export function apply(ctx: Context, config: Config): void {
   ]
   const reaped = reapOrphanAntigravityProcesses(reapRoots)
   if (reaped > 0) ctx.logger.info(`antigravity-acp: reaped ${reaped} orphan Antigravity ACP process(es)`)
+  const prunedLogs = pruneOldAcpLogs(reapRoots)
+  if (prunedLogs > 0) ctx.logger.info(`antigravity-acp: pruned ${prunedLogs} stale rotated acp.log file(s)`)
 
   const runtime = new AntigravityRuntime({
     config: runtimeConfig,

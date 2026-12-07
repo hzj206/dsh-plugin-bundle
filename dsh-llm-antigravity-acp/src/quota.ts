@@ -12,6 +12,9 @@
  * @module dsh-llm-antigravity-acp/quota
  */
 
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import type { TierDowngradeAlert } from './account-health.ts'
 import { SYSTEM_ACCOUNT_ID, type AccountLayout } from './accounts.ts'
 import type { CatalogModel } from './catalog.ts'
@@ -27,8 +30,9 @@ import {
   type SubscriptionTier,
 } from './cloudcode.ts'
 import { EFFORTS, type Effort } from './config.ts'
-import type { ReadCredentialOptions } from './credential.ts'
+import { syncSlotCredentialMirror, type ReadCredentialOptions } from './credential.ts'
 import { GPT_OSS_CONTEXT_WINDOW, UNLOCKED_CONTEXT_WINDOW, type CommandRunner } from './preflight.ts'
+import { isInteractiveAuthPrompt, nonInteractiveCliEnv, redactSecrets, Semaphore } from './util.ts'
 
 /** One quota window. */
 export interface QuotaBucket {
@@ -403,8 +407,30 @@ export function resolveModelQuota(snapshot: QuotaSnapshot, model: string): Model
 
 /** Cooldown applied to non-force retries after a transient Cloud Code error. */
 const TRANSIENT_ERROR_BACKOFF_MS = 60_000
+/** Maximum exponential backoff cap for repeated transient errors. */
+const MAX_TRANSIENT_BACKOFF_MS = 5 * 60_000
 /** Longer cooldown applied to non-force retries after an auth / 403 account block. */
 const AUTH_ERROR_BACKOFF_MS = 5 * 60_000
+/** Interval before re-running `agy models` on routine CLI quota refreshes. */
+const DEFAULT_MODELS_TTL_MS = 30 * 60_000
+/** Maximum age of persisted disk quota snapshots kept for instant cold-boot display. */
+const MAX_PERSISTED_CACHE_AGE_MS = 24 * 60 * 60_000
+/** Window within which an in-flight live fetch is coalesced even for `force: true` callers. */
+const INFLIGHT_COALESCE_WINDOW_MS = 3_000
+/** Default maximum concurrent CLI quota probes across all accounts. */
+const DEFAULT_MAX_CLI_CONCURRENCY = 2
+
+interface PersistedQuotaEntry {
+  snapshot: QuotaSnapshot
+  at: number
+  modelsFetchedAt?: number
+}
+
+interface QuotaReaderOptions {
+  cacheFile?: string
+  maxCliConcurrency?: number
+  modelsTtlMs?: number
+}
 
 /**
  * Cached quota reader. Every account keeps its own cache entry, error-backoff
@@ -413,9 +439,13 @@ const AUTH_ERROR_BACKOFF_MS = 5 * 60_000
  */
 export class QuotaReader {
   private readonly cached = new Map<string, { snapshot: QuotaSnapshot; at: number }>()
-  private readonly errorBackoff = new Map<string, { snapshot: QuotaSnapshot; until: number }>()
-  private readonly inflight = new Map<string, Promise<QuotaSnapshot>>()
+  private readonly modelsFetchedAt = new Map<string, number>()
+  private readonly errorBackoff = new Map<string, { snapshot: QuotaSnapshot; until: number; strikes: number }>()
+  private readonly inflight = new Map<string, { promise: Promise<QuotaSnapshot>; startedAt: number }>()
   private readonly unhealthyHosts = new Map<string, number>()
+  private readonly cliSemaphore: Semaphore
+  private readonly cacheFile: string | undefined
+  private readonly modelsTtlMs: number
 
   /**
    * @param binary - returns the agy executable for CLI fallback.
@@ -424,6 +454,7 @@ export class QuotaReader {
    * @param transport - optional Cloud Code HTTP transport override for tests.
    * @param errorBackoffMs - transient error backoff for non-force reads (default 60s).
    * @param authErrorBackoffMs - auth/403 error backoff for non-force reads (default 5m).
+   * @param options - optional persistent disk cache path and CLI concurrency limits.
    */
   constructor(
     private readonly binary: () => string | undefined,
@@ -432,7 +463,62 @@ export class QuotaReader {
     private readonly transport?: CloudCodeTransport,
     private readonly errorBackoffMs = TRANSIENT_ERROR_BACKOFF_MS,
     private readonly authErrorBackoffMs = AUTH_ERROR_BACKOFF_MS,
-  ) {}
+    options: QuotaReaderOptions = {},
+  ) {
+    this.cacheFile = options.cacheFile
+    this.modelsTtlMs = Math.max(0, options.modelsTtlMs ?? DEFAULT_MODELS_TTL_MS)
+    this.cliSemaphore = new Semaphore(Math.max(1, options.maxCliConcurrency ?? DEFAULT_MAX_CLI_CONCURRENCY))
+    this.loadDiskCache()
+  }
+
+  private loadDiskCache(): void {
+    if (this.cacheFile === undefined || !existsSync(this.cacheFile)) return
+    try {
+      const raw = readFileSync(this.cacheFile, 'utf8')
+      const parsed: unknown = JSON.parse(raw)
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      const now = Date.now()
+      for (const [accountId, value] of Object.entries(parsed as Record<string, unknown>)) {
+        if (value === null || typeof value !== 'object' || Array.isArray(value)) continue
+        const entry = value as Partial<PersistedQuotaEntry>
+        if (typeof entry.at !== 'number' || !Number.isFinite(entry.at)) continue
+        if (now - entry.at > MAX_PERSISTED_CACHE_AGE_MS) continue
+        const snap = entry.snapshot
+        if (snap === undefined || snap === null || typeof snap !== 'object' || snap.status !== 'ok') continue
+        if (!Array.isArray(snap.groups)) continue
+        this.cached.set(accountId, { snapshot: snap, at: entry.at })
+        if (typeof entry.modelsFetchedAt === 'number' && Number.isFinite(entry.modelsFetchedAt)) {
+          this.modelsFetchedAt.set(accountId, entry.modelsFetchedAt)
+        }
+      }
+    } catch {
+      // Corrupt or unreadable cache file: ignore and rebuild cleanly.
+    }
+  }
+
+  private saveDiskCache(): void {
+    if (this.cacheFile === undefined) return
+    const payload: Record<string, PersistedQuotaEntry> = {}
+    const now = Date.now()
+    for (const [accountId, entry] of this.cached.entries()) {
+      if (entry.snapshot.status !== 'ok') continue
+      if (now - entry.at > MAX_PERSISTED_CACHE_AGE_MS) continue
+      const modelsAt = this.modelsFetchedAt.get(accountId)
+      payload[accountId] = {
+        snapshot: entry.snapshot,
+        at: entry.at,
+        ...(modelsAt !== undefined ? { modelsFetchedAt: modelsAt } : {}),
+      }
+    }
+    const tmp = `${this.cacheFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+    try {
+      mkdirSync(dirname(this.cacheFile), { recursive: true })
+      writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+      renameSync(tmp, this.cacheFile)
+    } catch {
+      try { unlinkSync(tmp) } catch { /* best-effort cleanup */ }
+    }
+  }
 
   /**
    * Return the cached snapshot of one account without triggering I/O.
@@ -444,12 +530,23 @@ export class QuotaReader {
   }
 
   /**
+   * Whether the cached snapshot of one account is still within its fresh TTL.
+   * @param accountId - account key.
+   * @returns true when a fresh cached snapshot exists.
+   */
+  isFresh(accountId: string): boolean {
+    const hit = this.cached.get(accountId)
+    return hit !== undefined && Date.now() - hit.at < this.ttlMs
+  }
+
+  /**
    * Read the quota and entitlement snapshot of one account.
    * @param accountId - account the snapshot belongs to.
    * @param env - environment that selects that account's credential store.
    * @param force - bypass the cache and error backoff.
    * @param layout - optional account layout enabling direct Cloud Code inspection.
    * @param credentialOptions - optional Windows credential routing options.
+   * @param refreshModels - when true, also refresh the CLI `agy models` list even if recently cached.
    * @returns the snapshot; failures resolve as `status: 'error'`.
    */
   async readFor(
@@ -458,6 +555,7 @@ export class QuotaReader {
     force = false,
     layout?: AccountLayout,
     credentialOptions?: ReadCredentialOptions,
+    refreshModels = false,
   ): Promise<QuotaSnapshot> {
     const now = Date.now()
     const hit = this.cached.get(accountId)
@@ -468,11 +566,14 @@ export class QuotaReader {
       this.errorBackoff.delete(accountId)
     }
     const running = this.inflight.get(accountId)
-    if (!force && running !== undefined) return running
-    const pending = this.fetch(accountId, env, layout, credentialOptions, force).finally(() => {
-      if (this.inflight.get(accountId) === pending) this.inflight.delete(accountId)
+    if (running !== undefined && (!force || now - running.startedAt < INFLIGHT_COALESCE_WINDOW_MS)) {
+      return running.promise
+    }
+    const startedAt = now
+    const pending = this.fetch(accountId, env, layout, credentialOptions, force, refreshModels).finally(() => {
+      if (this.inflight.get(accountId)?.promise === pending) this.inflight.delete(accountId)
     })
-    this.inflight.set(accountId, pending)
+    this.inflight.set(accountId, { promise: pending, startedAt })
     return pending
   }
 
@@ -488,20 +589,29 @@ export class QuotaReader {
   /** Forget every cached snapshot and error backoff, for example after the account list changed. */
   clear(): void {
     this.cached.clear()
+    this.modelsFetchedAt.clear()
     this.errorBackoff.clear()
     this.unhealthyHosts.clear()
+    this.saveDiskCache()
   }
 
   /** Forget the cached snapshot and error backoff of one account. */
   clearAccount(accountId: string): void {
     this.cached.delete(accountId)
+    this.modelsFetchedAt.delete(accountId)
     this.errorBackoff.delete(accountId)
+    this.saveDiskCache()
   }
 
   private recordError(accountId: string, snapshot: QuotaSnapshot, isAuthFailure: boolean): QuotaSnapshot {
-    const duration = isAuthFailure ? this.authErrorBackoffMs : this.errorBackoffMs
+    const prevStrikes = this.errorBackoff.get(accountId)?.strikes ?? 0
+    const strikes = Math.min(prevStrikes + 1, 4)
+    const base = isAuthFailure ? this.authErrorBackoffMs : this.errorBackoffMs
+    const duration = isAuthFailure
+      ? base
+      : Math.min(MAX_TRANSIENT_BACKOFF_MS, base * (2 ** Math.max(0, strikes - 1)))
     if (duration > 0) {
-      this.errorBackoff.set(accountId, { snapshot, until: Date.now() + duration })
+      this.errorBackoff.set(accountId, { snapshot, until: Date.now() + duration, strikes })
     }
     return snapshot
   }
@@ -511,7 +621,8 @@ export class QuotaReader {
     env: NodeJS.ProcessEnv,
     layout?: AccountLayout,
     credentialOptions?: ReadCredentialOptions,
-    force = false,
+    _force = false,
+    refreshModels = false,
   ): Promise<QuotaSnapshot> {
     const cliOnly = credentialOptions?.cliOnlyQuota === true
     const allowCliFallback = credentialOptions?.allowCliFallback !== false
@@ -539,7 +650,10 @@ export class QuotaReader {
             argonSharedWithGemini: inspected.argonSharedWithGemini,
           }
           this.errorBackoff.delete(accountId)
-          this.cached.set(accountId, { snapshot, at: Date.now() })
+          const now = Date.now()
+          this.cached.set(accountId, { snapshot, at: now })
+          if (inspected.models.length > 0) this.modelsFetchedAt.set(accountId, now)
+          this.saveDiskCache()
           return snapshot
         }
         if (!allowCliFallback) {
@@ -576,7 +690,7 @@ export class QuotaReader {
         // `agy -p /usage` on top of an upstream 401/403/429/network error — doing
         // so doubles upstream traffic, leaks Windows WinCred into backup slots,
         // and leaves behind extra `acp.log.<pid>` files.
-        const message = cloudError instanceof Error ? cloudError.message : String(cloudError)
+        const message = redactSecrets(cloudError instanceof Error ? cloudError.message : String(cloudError))
         const isAuth = /HTTP 401|HTTP 403|expired|revoked|forbidden/i.test(message)
         return this.recordError(accountId, {
           status: 'error',
@@ -589,13 +703,22 @@ export class QuotaReader {
 
     const binary = this.binary()
     if (binary === undefined) return { status: 'error', updatedAt: new Date().toISOString(), groups: [], error: 'agy binary not resolved yet' }
+    if (layout !== undefined) syncSlotCredentialMirror(layout)
     const previous = this.cached.get(accountId)?.snapshot
-    const shouldFetchModels = cliOnly && (force || previous?.availableModels === undefined || previous.availableModels.length === 0)
+    const lastModelsAt = this.modelsFetchedAt.get(accountId) ?? 0
+    const hasCachedModels = previous?.availableModels !== undefined && previous.availableModels.length > 0
+    const shouldFetchModels = cliOnly && (
+      refreshModels
+      || !hasCachedModels
+      || (Date.now() - lastModelsAt >= this.modelsTtlMs)
+    )
+    const probeEnv = nonInteractiveCliEnv(env)
+    const release = await this.cliSemaphore.acquire()
     try {
       // Run `/usage` first and `models` sequentially afterwards so two `agy`
       // processes never race to refresh/write the same OAuth credential file,
       // and error paths (ToS/auth/offline) skip the extra `models` spawn.
-      const result = await this.run([binary, '-p', '/usage', '--output-format', 'json'], 45_000, env)
+      const result = await this.run([binary, '-p', '/usage', '--output-format', 'json'], 45_000, probeEnv)
       const combinedErrorText = (): string => {
         const parts: string[] = []
         if (result.stderr.trim().length > 0) parts.push(result.stderr.trim())
@@ -604,7 +727,16 @@ export class QuotaReader {
       }
       if (result.code !== 0) {
         const rawErr = combinedErrorText() || `agy /usage exited with code ${String(result.code)}`
-        const tos = parseTosSuspended(rawErr)
+        if (isInteractiveAuthPrompt(rawErr)) {
+          return this.recordError(accountId, {
+            status: 'error',
+            updatedAt: new Date().toISOString(),
+            groups: previous?.groups ?? [],
+            error: 'Authentication required: 该账号登录凭据已失效或尚未登录，请在设置中重新登录或导入凭据。',
+          }, true)
+        }
+        const safeErr = redactSecrets(rawErr)
+        const tos = parseTosSuspended(safeErr)
         if (tos !== undefined) {
           return this.recordError(accountId, {
             status: 'error',
@@ -615,7 +747,7 @@ export class QuotaReader {
             tosAppealUrl: tos.appealUrl,
           }, true)
         }
-        const verify = parseVerificationRequired(rawErr)
+        const verify = parseVerificationRequired(safeErr)
         if (verify !== undefined) {
           return this.recordError(accountId, {
             status: 'error',
@@ -626,17 +758,17 @@ export class QuotaReader {
             ...(verify.verificationUrl !== undefined ? { verificationUrl: verify.verificationUrl } : {}),
           }, true)
         }
-        const isAuth = /HTTP 401|\b401\b|expired|revoked|unauthorized|invalid_grant|authentication required|not logged in|please sign in/i.test(rawErr)
+        const isAuth = /HTTP 401|\b401\b|expired|revoked|unauthorized|invalid_grant|authentication required|not logged in|please sign in/i.test(safeErr)
         return this.recordError(accountId, {
           status: 'error',
           updatedAt: new Date().toISOString(),
           groups: previous?.groups ?? [],
-          error: rawErr.slice(0, 400),
+          error: safeErr.slice(0, 400),
         }, isAuth)
       }
       const rawGroups = parseUsage(result.stdout)
       const modelsResult = shouldFetchModels
-        ? await this.run([binary, 'models'], 30_000, env).catch(() => undefined)
+        ? await this.run([binary, 'models'], 30_000, probeEnv).catch(() => undefined)
         : undefined
       const parsedModels = modelsResult !== undefined && modelsResult.code === 0
         ? parseCliModels(modelsResult.stdout)
@@ -666,11 +798,14 @@ export class QuotaReader {
             }),
         ...(argonShared !== undefined ? { argonSharedWithGemini: argonShared } : {}),
       }
+      const now = Date.now()
       this.errorBackoff.delete(accountId)
-      this.cached.set(accountId, { snapshot, at: Date.now() })
+      this.cached.set(accountId, { snapshot, at: now })
+      if (hasCliModels) this.modelsFetchedAt.set(accountId, now)
+      this.saveDiskCache()
       return snapshot
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
+      const message = redactSecrets(error instanceof Error ? error.message : String(error))
       const tos = parseTosSuspended(message)
       if (tos !== undefined) {
         return this.recordError(accountId, {
@@ -700,6 +835,8 @@ export class QuotaReader {
         groups: previous?.groups ?? [],
         error: message,
       }, isAuth)
+    } finally {
+      release()
     }
   }
 }

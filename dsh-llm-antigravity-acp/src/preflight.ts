@@ -11,7 +11,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import type { EngineMode } from './config.ts'
@@ -499,6 +499,74 @@ export function reapOrphanAntigravityProcesses(
     }
   }
   return reaped
+}
+
+/**
+ * Prune stale rotated `acp.log.<pid>` files left behind by exited `agy` workers
+ * across the plugin's isolated home directories. Never removes the live
+ * `acp.log` file or files newer than `maxAgeMs`, and always keeps the newest
+ * `keepNewest` rotated logs per directory for post-mortem debugging.
+ * @param roots - plugin/account directories that may contain `acp.log.<pid>` files.
+ * @param options - retention thresholds.
+ * @returns count of deleted rotated log files.
+ */
+export function pruneOldAcpLogs(
+  roots: readonly string[],
+  options: { keepNewest?: number; maxAgeMs?: number; now?: number } = {},
+): number {
+  const keepNewest = Math.max(0, options.keepNewest ?? 20)
+  const maxAgeMs = Math.max(0, options.maxAgeMs ?? 24 * 60 * 60_000)
+  const now = options.now ?? Date.now()
+  const seen = new Set<string>()
+  let removed = 0
+  const dirsToScan: string[] = []
+  for (const root of roots) {
+    if (typeof root !== 'string' || root.trim().length === 0) continue
+    const abs = resolve(root)
+    if (!seen.has(abs)) {
+      seen.add(abs)
+      dirsToScan.push(abs)
+    }
+    const accountsDir = join(abs, 'accounts')
+    try {
+      if (existsSync(accountsDir)) {
+        for (const entry of readdirSync(accountsDir)) {
+          const geminiDir = join(accountsDir, entry, 'gemini')
+          if (!seen.has(geminiDir)) {
+            seen.add(geminiDir)
+            dirsToScan.push(geminiDir)
+          }
+        }
+      }
+    } catch { /* ignore unreadable accounts dir */ }
+  }
+  for (const dir of dirsToScan) {
+    let entries: string[]
+    try {
+      entries = readdirSync(dir)
+    } catch {
+      continue
+    }
+    const logs: { path: string; mtimeMs: number }[] = []
+    for (const name of entries) {
+      if (!/^acp\.log\.\d+$/.test(name)) continue
+      const full = join(dir, name)
+      try {
+        const st = statSync(full)
+        if (st.isFile()) logs.push({ path: full, mtimeMs: st.mtimeMs })
+      } catch { /* vanished */ }
+    }
+    if (logs.length <= keepNewest) continue
+    logs.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    for (const item of logs.slice(keepNewest)) {
+      if (now - item.mtimeMs < maxAgeMs) continue
+      try {
+        rmSync(item.path, { force: true })
+        removed += 1
+      } catch { /* file locked by a live worker */ }
+    }
+  }
+  return removed
 }
 
 function writeIfChanged(path: string, content: string): void {

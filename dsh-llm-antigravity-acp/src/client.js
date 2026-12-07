@@ -2575,7 +2575,6 @@ window.__ModuleLoader__.load({
         try {
           const status = await props.client.switchAccount({ accountId: row.id })
           if (typeof props.onStatus === 'function' && status !== null && typeof status === 'object') props.onStatus(status)
-          setQuotas({})
           remember(setRowNotices, row.id, t('Switched — this account is now active', '已切换为当前生效账号（无需重启 DSH）'))
         } catch (error) {
           remember(setRowErrors, row.id, messageOf(error))
@@ -2959,6 +2958,7 @@ window.__ModuleLoader__.load({
       const seqRef = React.useRef(0)
       const lastActivityAtRef = React.useRef(Date.now())
       const lastRefreshAtRef = React.useRef(0)
+      const quotaCacheRef = React.useRef(Object.create(null))
       const runtimeStatusRef = React.useRef(null)
       runtimeStatusRef.current = runtimeStatus
       // Accounts and the one serving this conversation are derived before the
@@ -3005,6 +3005,9 @@ window.__ModuleLoader__.load({
           // stays stale even when it is the newest response to arrive.
           if (q && typeof q === 'object' && typeof q.model === 'string' && q.model !== model) return
           lastRefreshAtRef.current = Date.now()
+          if (q && typeof q === 'object' && q.status === 'ok' && typeof q.accountId === 'string' && q.accountId.length > 0 && model) {
+            quotaCacheRef.current[`${model}|${q.accountId}`] = q
+          }
           setQuota(q && typeof q === 'object' ? q : null)
           setError(q && q.status === 'error' ? q.error || null : null)
           // Re-sync status once the remote service has answered `quota`, so
@@ -3030,7 +3033,14 @@ window.__ModuleLoader__.load({
             ...(props.sessionId ? { sessionId: props.sessionId } : {}),
           })
           if (nextStatus && typeof nextStatus === 'object') setRuntimeStatus(nextStatus)
-          await refresh(true)
+          // Instant optimistic paint from local per-account cache when available,
+          // then use non-forced refresh so host cache / coalesced fetch answers without double-spawning CLI.
+          const cachedForTarget = modelRef.current ? quotaCacheRef.current[`${modelRef.current}|${targetId}`] : null
+          if (cachedForTarget) {
+            setQuota(cachedForTarget)
+            setError(null)
+          }
+          await refresh(false)
         } catch (e) {
           setSwitchError(e instanceof Error ? e.message : String(e))
         } finally {
@@ -3045,7 +3055,7 @@ window.__ModuleLoader__.load({
         try {
           const nextStatus = await props.client.switchAccount({ sessionId: props.sessionId, clear: true })
           if (nextStatus && typeof nextStatus === 'object') setRuntimeStatus(nextStatus)
-          await refresh(true)
+          await refresh(false)
         } catch (e) {
           setSwitchError(e instanceof Error ? e.message : String(e))
         } finally {
@@ -3060,7 +3070,8 @@ window.__ModuleLoader__.load({
         try {
           const result = await props.client.recheckAccount({ accountId: targetId })
           if (result && result.status && typeof result.status === 'object') setRuntimeStatus(result.status)
-          await refresh(true)
+          // `recheckAccount` already performed a live forced refresh and populated host cache.
+          await refresh(false)
         } catch (e) {
           setSwitchError(e instanceof Error ? e.message : String(e))
         } finally {

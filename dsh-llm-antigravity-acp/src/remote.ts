@@ -670,10 +670,12 @@ export class AntigravityRemote extends TypertRemoteService {
 
   /**
    * Every configured account with its live process state, cooldowns, and sign-in.
+   * Refreshes local credential identities only (never triggers a background
+   * upstream quota storm across every account when opening the Settings panel).
    * @returns one row per account in configured order.
    */
   async accounts(): Promise<AccountStatus[]> {
-    await this.options.runtime.refreshAccountEmails(true)
+    await this.options.runtime.refreshAccountEmails(false)
     return this.options.runtime.accounts()
   }
 

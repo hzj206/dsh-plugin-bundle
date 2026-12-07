@@ -81,6 +81,67 @@ export function writeSlotCredentialFile(layout, rawJson, keepBackup = true) {
     }
 }
 /**
+ * Ensure the two isolated token locations (`<appDir>/antigravity-oauth-token`
+ * used by `agy acp` and `<homeDir>/.gemini/antigravity-cli/antigravity-oauth-token`
+ * used by `agy -p /usage` and `agy models`) hold the newer validated credential
+ * blob. Refuses to overwrite a valid credential with a malformed blob, a blob
+ * missing `refresh_token`, or a blob belonging to a different email address.
+ * @param layout - account credential layout.
+ * @returns true when a mirror copy was updated.
+ */
+export function syncSlotCredentialMirror(layout) {
+    if (layout.system)
+        return false;
+    const appDir = layout.appDir;
+    const cliDir = cliHomeCredentialDir(layout.homeDir);
+    const appFile = credentialFilePath(appDir);
+    const cliFile = credentialFilePath(cliDir);
+    if (appFile === cliFile)
+        return false;
+    const statSafe = (file) => {
+        try {
+            const st = statSync(file);
+            return st.size > 0 ? { mtimeMs: st.mtimeMs, size: st.size } : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const appStat = statSafe(appFile);
+    const cliStat = statSafe(cliFile);
+    if (appStat === undefined && cliStat === undefined)
+        return false;
+    if (appStat !== undefined && cliStat !== undefined && Math.abs(appStat.mtimeMs - cliStat.mtimeMs) < 500) {
+        return false;
+    }
+    const srcIsApp = appStat !== undefined && (cliStat === undefined || appStat.mtimeMs > cliStat.mtimeMs);
+    const srcFile = srcIsApp ? appFile : cliFile;
+    const dstDir = srcIsApp ? cliDir : appDir;
+    const dstFile = srcIsApp ? cliFile : appFile;
+    try {
+        const srcRaw = readFileSync(srcFile, 'utf8');
+        const parsedSrc = parseOAuthBlob(srcRaw);
+        if (parsedSrc === undefined || !parsedSrc.hasRefreshToken)
+            return false;
+        if (existsSync(dstFile)) {
+            const dstRaw = readFileSync(dstFile, 'utf8');
+            if (dstRaw === parsedSrc.rawJson || dstRaw === srcRaw)
+                return false;
+            const parsedDst = parseOAuthBlob(dstRaw);
+            if (parsedDst?.email !== undefined
+                && parsedSrc.email !== undefined
+                && parsedDst.email.toLowerCase() !== parsedSrc.email.toLowerCase()) {
+                return false;
+            }
+        }
+        writeStoredCredentialFile(dstDir, parsedSrc.rawJson, false);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/**
  * Read one account's local `antigravity-oauth-token` file directly without touching OS keychains.
  * @param appDir - account app-data directory.
  * @returns raw file text, or undefined when absent or unreadable.

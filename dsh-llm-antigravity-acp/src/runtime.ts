@@ -48,7 +48,7 @@ import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
 import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool, type BridgeToolResult } from './mcp-bridge.ts'
 import {
   assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW,
-  readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, type CommandRunner, type PreflightResult,
+  readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, type CommandOutput, type CommandRunner, type PreflightResult,
 } from './preflight.ts'
 import { groupForModel, isWeeklyBucket, QuotaReader, resolveModelQuota, type QuotaSnapshot } from './quota.ts'
 import { RouteHealth, type RouteHealthSnapshot } from './route-health.ts'
@@ -70,7 +70,7 @@ import {
   type UsageStatsRequest,
   type UsageStatsSnapshot,
 } from './usage-stats.ts'
-import { delay, digest, KeyedMutex } from './util.ts'
+import { delay, digest, KeyedMutex, nonInteractiveCliEnv, redactSecrets } from './util.ts'
 import { parseImportedCredential, parseOAuthBlob, readWindowsCredential, writeWindowsCredential } from './wincred.ts'
 
 // The tool-bridge helpers stay importable from this module for existing consumers.
@@ -86,6 +86,8 @@ const DEFAULT_IDLE_PROCESS_TTL_MS = 180_000
 const SWEEP_INTERVAL_MS = 15_000
 const LOW_MEMORY_BYTES = 1.5 * 1024 * 1024 * 1024
 const LOW_MEMORY_IDLE_TTL_MS = 60_000
+/** Short in-memory cache for Windows Credential Manager PowerShell reads to avoid spawning `powershell.exe` + `csc.exe` on every panel open. */
+const WINCRED_READ_CACHE_TTL_MS = 30_000
 /** Automatic re-answers granted for one identical request before a degraded answer is delivered as it is. Matches the harness request-retry budget so the plugin never gives up while DSH would still retry. */
 const MAX_REANSWERS_PER_REQUEST = 4
 /**
@@ -295,6 +297,8 @@ export class AntigravityRuntime implements AccountAdmin {
   /** Re-answer budget of each conversation's current user turn; survives ACP session replacement. */
   private readonly turnBudgets = new WeakMap<Conversation, { turnKey: string; granted: number }>()
   private readonly fingerprints = new RunFingerprintCache()
+  private readonly winCredReadCache = new Map<string, { output: CommandOutput; at: number }>()
+  private readonly runCmd: CommandRunner
   private sweeper: ReturnType<typeof setInterval> | undefined
   private lastTurn: RuntimeStatus['lastTurn']
   private overrides: LiveOverrides = {}
@@ -331,6 +335,26 @@ export class AntigravityRuntime implements AccountAdmin {
       callTool: request => this.callTool(request),
       authorize: (tenantKey, bearerToken) => this.authorizeTenant(tenantKey, bearerToken),
     }, { keepAliveMs: host.config.keepAliveMs, log: message => host.log.info(message) })
+    this.runCmd = async (argv, timeoutMs, env) => {
+      const target = env?.AGY_WINCRED_TARGET
+      const isWinCredCall = target !== undefined && argv[0]?.toLowerCase() === 'powershell.exe'
+      if (isWinCredCall && env?.AGY_WINCRED_PAYLOAD_B64 !== undefined) {
+        this.winCredReadCache.clear()
+        return this.host.runCommand(argv, timeoutMs, env)
+      }
+      if (isWinCredCall) {
+        const hit = this.winCredReadCache.get(target)
+        if (hit !== undefined && Date.now() - hit.at < WINCRED_READ_CACHE_TTL_MS) {
+          return hit.output
+        }
+        const output = await this.host.runCommand(argv, timeoutMs, env)
+        if (output.code === 0) {
+          this.winCredReadCache.set(target, { output, at: Date.now() })
+        }
+        return output
+      }
+      return this.host.runCommand(argv, timeoutMs, env)
+    }
     this.quota = new QuotaReader(() => {
       if (this.binary !== undefined) return this.binary
       try {
@@ -339,10 +363,22 @@ export class AntigravityRuntime implements AccountAdmin {
       } catch {
         return undefined
       }
-    }, host.runCommand, host.config.quotaTtlMs, host.cloudCodeTransport)
+    }, this.runCmd, host.config.quotaTtlMs, host.cloudCodeTransport, undefined, undefined, {
+      cacheFile: join(this.primaryHome, 'quota-cache.json'),
+    })
+    for (const slot of this.slots.values()) {
+      const persistedSnap = this.quota.peekFor(slot.layout.id)
+      if (persistedSnap !== undefined && persistedSnap.status === 'ok') {
+        this.applyQuotaToSlot(slot, persistedSnap)
+      }
+    }
     void this.refreshAccountEmails()
     this.sweeper = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS)
     this.sweeper.unref?.()
+  }
+
+  private invalidateWinCredCache(): void {
+    this.winCredReadCache.clear()
   }
 
   private resolveInitialActiveAccount(layouts: readonly AccountLayout[]): string | undefined {
@@ -932,11 +968,12 @@ export class AntigravityRuntime implements AccountAdmin {
    */
   async refreshAccountEmails(fetchQuota = false): Promise<void> {
     if (this.disposed) return
+    if (this.logins.size > 0) this.invalidateWinCredCache()
     const epoch = this.identityEpoch
     await Promise.all([...this.slots.values()].map(async (slot) => {
       if (this.disposed) return
       const credOpts = this.credentialOptionsFor(slot)
-      const identity = await readAccountIdentity(slot.layout, this.host.runCommand, this.platform, credOpts).catch(() => ({
+      const identity = await readAccountIdentity(slot.layout, this.runCmd, this.platform, credOpts).catch(() => ({
         email: undefined,
         hasRefreshToken: false,
         raw: undefined,
@@ -1454,7 +1491,7 @@ export class AntigravityRuntime implements AccountAdmin {
     if (this.pool.list().length === 0) return
     if (accountId !== undefined) {
       const target = this.slotFor(accountId)
-      target.email = await readAccountEmail(target.layout, this.host.runCommand, this.platform, this.credentialOptionsFor(target)).catch(() => undefined)
+      target.email = await readAccountEmail(target.layout, this.runCmd, this.platform, this.credentialOptionsFor(target)).catch(() => undefined)
       if (target.email !== undefined && target.email.length > 0) {
         const snap = await this.quotaFor(target.layout.id, true)
         await this.refreshPreflightUnlock(target)
@@ -2325,7 +2362,7 @@ export class AntigravityRuntime implements AccountAdmin {
       const unlock = await checkUnlock(binary, script, config.autoPatch, this.host.runCommand)
       this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`)
       await ensureLayout(slot.layout, this.host.runCommand, this.platform, engineMode)
-      const identity = await readAccountIdentity(slot.layout, this.host.runCommand, this.platform, this.credentialOptionsFor(slot)).catch(() => ({
+      const identity = await readAccountIdentity(slot.layout, this.runCmd, this.platform, this.credentialOptionsFor(slot)).catch(() => ({
         email: undefined,
         hasRefreshToken: false,
         raw: undefined,
@@ -3287,7 +3324,7 @@ export class AntigravityRuntime implements AccountAdmin {
         if (target.email === undefined && !target.hasRefreshToken) {
           const identity = await readAccountIdentity(
             target.layout,
-            this.host.runCommand,
+            this.runCmd,
             this.platform,
             this.credentialOptionsFor(target),
           ).catch(() => ({ email: undefined, hasRefreshToken: false, raw: undefined }))
@@ -3321,8 +3358,10 @@ export class AntigravityRuntime implements AccountAdmin {
         if (persisted !== undefined && persisted.accountId !== target.layout.id) {
           this.sessions.forget(sessionId)
         }
-        if (this.quota.peekFor(target.layout.id) === undefined) {
-          await this.quotaFor(target.layout.id, false).catch(() => undefined)
+        // Kick off a non-blocking background quota warmup only when cold so
+        // switching accounts completes immediately (<10ms) instead of blocking on CLI spawns.
+        if (!this.quota.isFresh(target.layout.id)) {
+          void this.quotaFor(target.layout.id, false).catch(() => undefined)
         }
         if (this.recomputeUnionCatalog()) this.notifyModelsChanged()
         return this.status()
@@ -3342,7 +3381,7 @@ export class AntigravityRuntime implements AccountAdmin {
       if (target.email === undefined && !target.hasRefreshToken) {
         const identity = await readAccountIdentity(
           target.layout,
-          this.host.runCommand,
+          this.runCmd,
           this.platform,
           this.credentialOptionsFor(target),
         ).catch(() => ({ email: undefined, hasRefreshToken: false, raw: undefined }))
@@ -3367,8 +3406,8 @@ export class AntigravityRuntime implements AccountAdmin {
         ...(target.email !== undefined ? { email: target.email } : {}),
         switchedAt: new Date().toISOString(),
       })
-      if (this.quota.peekFor(target.layout.id) === undefined) {
-        await this.quotaFor(target.layout.id, false).catch(() => undefined)
+      if (!this.quota.isFresh(target.layout.id)) {
+        void this.quotaFor(target.layout.id, false).catch(() => undefined)
       }
       if (this.recomputeUnionCatalog()) this.notifyModelsChanged()
       return this.status()
@@ -3388,7 +3427,8 @@ export class AntigravityRuntime implements AccountAdmin {
     if (this.platform !== 'win32') {
       throw new Error('antigravity-acp: snapshotCurrentAccount is intended for Windows Credential Manager.')
     }
-    const raw = await readWindowsCredential(this.host.runCommand)
+    this.invalidateWinCredCache()
+    const raw = await readWindowsCredential(this.runCmd)
     if (raw === undefined) {
       throw new Error('antigravity-acp: Windows 凭据管理器中未找到已登录的 Antigravity 凭据。')
     }
@@ -3583,10 +3623,11 @@ export class AntigravityRuntime implements AccountAdmin {
    */
   async recheckAccount(accountId: string): Promise<{ status: RuntimeStatus; quota: QuotaSnapshot }> {
     const slot = this.slotFor(accountId)
+    this.invalidateWinCredCache()
     this.quota.clearAccount(accountId)
-    if (!slot.layout.system && this.platform === 'darwin') await unlockAccountKeychain(slot.layout, this.host.runCommand)
+    if (!slot.layout.system && this.platform === 'darwin') await unlockAccountKeychain(slot.layout, this.runCmd)
     const credOpts = this.credentialOptionsFor(slot)
-    const rawSnap = await this.quota.readFor(accountId, slot.env, true, slot.layout, credOpts)
+    const rawSnap = await this.quota.readFor(accountId, slot.env, true, slot.layout, credOpts, true)
     if (rawSnap.status === 'ok') this.applyQuotaToSlot(slot, rawSnap)
     else this.noteQuotaHealth(slot, rawSnap)
     const rec = this.health.get(accountId)
@@ -3601,13 +3642,13 @@ export class AntigravityRuntime implements AccountAdmin {
       const binary = this.binary ?? (() => { try { return resolveAgyBinary(this.host.config.command) } catch { return undefined } })()
       if (binary !== undefined) {
         this.binary = binary
-        const probe = await this.host.runCommand(
+        const probe = await this.runCmd(
           [binary, '-p', 'Reply with OK', '--model', 'gemini-3.8-flash'],
           35_000,
-          slot.env,
+          nonInteractiveCliEnv(slot.env),
         ).catch(() => undefined)
         if (probe !== undefined) {
-          const combined = `${probe.stdout}\n${probe.stderr}`
+          const combined = redactSecrets(`${probe.stdout}\n${probe.stderr}`)
           if (isTosSuspensionText(combined)) {
             this.health.recordTosSuspended(accountId, {
               ...(slot.email !== undefined ? { email: slot.email } : {}),
@@ -3663,6 +3704,7 @@ export class AntigravityRuntime implements AccountAdmin {
     let previousWinCred: string | undefined
     const previousActiveAccountId = this.activeAccountId
     if (this.platform === 'win32' && slot.layout.system) {
+      this.invalidateWinCredCache()
       const saved = await this.saveCurrentWinCredToOwningSlot()
       previousWinCred = saved.raw
     }
@@ -3760,6 +3802,7 @@ export class AntigravityRuntime implements AccountAdmin {
         return { ok: false, email: undefined, error: `agy exited with code ${String(outcome.code)} ${failureDetail()}`.trim() }
       }
       // Capture the freshly written WinCred blob into the system slot's backup file.
+      this.invalidateWinCredCache()
       let freshRaw: string | undefined
       for (let attempt = 0; freshRaw === undefined && attempt < 4; attempt++) {
         freshRaw = await readWindowsCredential(this.host.runCommand).catch(() => undefined)

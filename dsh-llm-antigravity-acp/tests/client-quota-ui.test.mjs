@@ -3641,3 +3641,66 @@ test('Console stylesheet defines DSH dark-theme luminous tokens and UsageTabPane
   assert.equal(findOne(panel(), (n) => n.props && n.props.className === 'dsh-agy-u-hover-pill'), null)
   view.unmount()
 })
+
+test('QuotaPill account switching and unpin use non-forced quota refresh (no redundant double-fetch)', async () => {
+  const pinned = {}
+  const quotaCalls = []
+  const currentStatus = () => ({
+    state: 'ready', version: '1.5.18', platform: 'win32', activeAccountId: 'default',
+    contextWindow: 1_048_576, configuredContextWindow: 0, defaultEffort: 'high', longDecodeContinuations: 3,
+    models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+    availableModels: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon', enabled: true }],
+    visibleModels: [],
+    pinnedSessions: { ...pinned },
+    accounts: [
+      { id: 'default', label: '主力Pro', email: 'alice@example.com', system: true, enabled: true, active: true, subscriptionTier: 'PRO', quotaSummary: { gemini: 0.42, primary: 0.42 } },
+      { id: 'acc-bob', label: 'Ultra号', email: 'bob@example.com', system: false, enabled: true, active: false, subscriptionTier: 'ULTRA', quotaSummary: { gemini: 0.91, primary: 0.91 } },
+    ],
+  })
+  const { registered, mount } = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      status: async () => currentStatus(),
+      quota: async (req) => {
+        quotaCalls.push(req)
+        const target = pinned[req.sessionId] || 'default'
+        return {
+          status: 'ok', model: req.model, accountId: target,
+          accountLabel: target === 'acc-bob' ? 'Ultra号' : '主力Pro',
+          subscriptionTier: target === 'acc-bob' ? 'ULTRA' : 'PRO',
+          updatedAt: new Date(FIXED_NOW).toISOString(),
+          groups: [{
+            kind: 'gemini', name: 'Gemini', description: '',
+            buckets: [{ id: 'weekly', name: 'Weekly', window: 'weekly', remainingFraction: target === 'acc-bob' ? 0.91 : 0.42, resetTime: isoAfterHours(24) }],
+          }],
+        }
+      },
+      switchAccount: async (req) => {
+        if (req.clear) delete pinned[req.sessionId]
+        else pinned[req.sessionId] = req.accountId
+        return currentStatus()
+      },
+    },
+  })
+
+  const slot = registered.get('conversation.input.right')
+  const view = mount(slot.Component, slot.meta.inject('sess-fast-switch'))
+  await flush()
+
+  // Open popover and switch to acc-bob
+  findOne(view.tree, (n) => n.tag === 'button').props.onClick()
+  await flush()
+  quotaCalls.length = 0
+  findOne(view.tree, (n) => n.props && n.props['data-agy-pill-switch-account'] === 'acc-bob').props.onClick()
+  await flush()
+  assert.equal(quotaCalls.length, 1)
+  assert.equal(quotaCalls[0].force, false, 'switching account must call quota with force:false to reuse cache / coalesced fetch')
+
+  // Unpin also uses force:false
+  quotaCalls.length = 0
+  findOne(view.tree, (n) => n.props && n.props['data-agy-session-unpin'] === 'true').props.onClick()
+  await flush()
+  assert.equal(quotaCalls.length, 1)
+  assert.equal(quotaCalls[0].force, false, 'unpinning session account must call quota with force:false')
+  view.unmount()
+})

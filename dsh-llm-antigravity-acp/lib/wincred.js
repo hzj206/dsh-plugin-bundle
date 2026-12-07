@@ -9,6 +9,7 @@
  * putting secrets in process argv or leaking them to logs.
  * @module dsh-llm-antigravity-acp/wincred
  */
+import { redactSecrets } from './util.js';
 /** Windows Credential Manager target used by official `agy.exe`. */
 export const WINCRED_TARGET = 'gemini:antigravity';
 /** Windows Credential Manager username used by official `agy.exe`. */
@@ -275,7 +276,7 @@ function encodePowerShell(script) {
 const READ_ENCODED = encodePowerShell(READ_SCRIPT);
 const WRITE_ENCODED = encodePowerShell(WRITE_SCRIPT);
 function powershellArgv(encoded) {
-    return ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded];
+    return ['powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded];
 }
 /**
  * Read the raw UTF-8 credential string from Windows Credential Manager.
@@ -335,7 +336,7 @@ export async function writeWindowsCredential(run, rawJson, options = {}) {
         AGY_WINCRED_PAYLOAD_B64: payloadB64,
     });
     if (res.code !== 0 || !res.stdout.includes('AGY_WINCRED_WRITTEN')) {
-        const detail = res.stderr.trim() || res.stdout.trim() || `exit ${String(res.code)}`;
+        const detail = redactSecrets(res.stderr.trim() || res.stdout.trim() || `exit ${String(res.code)}`);
         throw new Error(`antigravity-acp: failed to write Windows Credential Manager entry: ${detail}`);
     }
     return parsed;
