@@ -16,7 +16,7 @@ import { AcpProcess } from './acp-process.js';
 import { applyModelAndEffort, detachBridge, freshReanswer, historyPrefixIntact, isOwnMessage, MAIN_PURPOSE, mountBridge, pendingInput, permissionState, planPrompt, } from './acp-session.js';
 import { AccountPool, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, loginCommand, pluginHome, proxyUrlFromEnv, readAccountEmail, readAccountIdentity, SYSTEM_ACCOUNT_ID, TRANSIENT_COOLDOWN_MS, } from './accounts.js';
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from './catalog.js';
-import { isTosSuspensionText, isVerificationText } from './cloudcode.js';
+import { isTosSuspensionText, isVerificationText, parseAcpTierMeta } from './cloudcode.js';
 import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS } from './config.js';
 import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice } from './conversation.js';
 import { readStoredCredentialFileRaw, readStoredCredentialRaw, unlockAccountKeychain, writeSlotCredentialFile } from './credential.js';
@@ -729,7 +729,13 @@ export class AntigravityRuntime {
             return false;
         return this.catalog.mergeAccountInventories(inventories, effortsByModel, maxTokensByModel, this.providerVisible());
     }
-    observeSlotCatalog(slot, options, available) {
+    observeSlotCatalog(slot, options, available, meta) {
+        const acpTier = parseAcpTierMeta(meta);
+        if (acpTier !== undefined) {
+            slot.subscriptionTier = acpTier.subscriptionTier;
+            slot.subscriptionName = acpTier.subscriptionName;
+            this.quota.updateSubscription(slot.layout.id, acpTier.subscriptionTier, acpTier.subscriptionName);
+        }
         const modelOption = options?.find(o => o.id === 'model' || o.category === 'model');
         if (modelOption?.options !== undefined && modelOption.options.length > 0) {
             const observed = modelOption.options.map(o => ({ id: o.value, name: o.name ?? o.value }));
@@ -758,6 +764,18 @@ export class AntigravityRuntime {
                 this.notifyModelsChanged();
                 return;
             }
+        }
+        else if (acpTier !== undefined && this.health !== undefined) {
+            const models = slot.availableModels ?? [];
+            this.health.observeSubscription(slot.layout.id, {
+                ...(slot.email !== undefined ? { email: slot.email } : {}),
+                tier: acpTier.subscriptionTier,
+                subscriptionName: acpTier.subscriptionName,
+                modelCount: models.length,
+                ...(models.length > 0 ? { availableModels: models } : {}),
+                ...(slot.disabledModels !== undefined ? { disabledModels: slot.disabledModels } : {}),
+                ...(slot.argonSharedWithGemini !== undefined ? { argonSharedWithGemini: slot.argonSharedWithGemini } : {}),
+            });
         }
         if (this.catalog.observe(options, available, this.providerVisible())) {
             this.notifyModelsChanged();
@@ -1021,17 +1039,32 @@ export class AntigravityRuntime {
         if (slot === undefined)
             return snapshot;
         const merged = { ...snapshot };
+        const healthRec = this.health.get(accountId);
+        const sameIdentity = healthRec !== undefined && (slot.email === undefined
+            || healthRec.email === undefined
+            || slot.email.trim().toLowerCase() === healthRec.email.trim().toLowerCase());
+        const fallbackTier = sameIdentity
+            && (healthRec?.lastTier === 'ULTRA' || healthRec?.lastTier === 'PRO' || healthRec?.lastTier === 'FREE' || healthRec?.lastTier === 'ENTERPRISE')
+            ? healthRec.lastTier
+            : undefined;
+        const fallbackName = sameIdentity ? healthRec?.lastSubscriptionName : undefined;
         if ((merged.availableModels === undefined || merged.availableModels.length === 0)
             && slot.availableModels !== undefined && slot.availableModels.length > 0) {
             merged.availableModels = slot.availableModels;
         }
         if (merged.disabledModels === undefined && slot.disabledModels !== undefined)
             merged.disabledModels = [...slot.disabledModels];
-        if (merged.subscriptionTier === undefined && slot.subscriptionTier !== undefined)
-            merged.subscriptionTier = slot.subscriptionTier;
-        if (merged.subscriptionName === undefined && slot.subscriptionName !== undefined)
-            merged.subscriptionName = slot.subscriptionName;
-        if (merged.argonSharedWithGemini === undefined && (slot.argonSharedWithGemini === true || slot.subscriptionTier === 'ULTRA'))
+        if (merged.subscriptionTier === undefined) {
+            const resolvedTier = slot.subscriptionTier ?? fallbackTier;
+            if (resolvedTier !== undefined)
+                merged.subscriptionTier = resolvedTier;
+        }
+        if (merged.subscriptionName === undefined) {
+            const resolvedName = slot.subscriptionName ?? fallbackName;
+            if (resolvedName !== undefined)
+                merged.subscriptionName = resolvedName;
+        }
+        if (merged.argonSharedWithGemini === undefined && (slot.argonSharedWithGemini === true || merged.subscriptionTier === 'ULTRA'))
             merged.argonSharedWithGemini = true;
         return merged;
     }
@@ -1346,7 +1379,7 @@ export class AntigravityRuntime {
         const slot = signedIn[0] ?? this.defaultSlot();
         await this.warmupSlotViaAcp(slot);
     }
-    async warmupSlotViaAcp(slot) {
+    async warmupSlotViaAcp(slot, silent = false) {
         try {
             const proc = await this.ensureSlotReady(slot);
             this.pool.touch(slot.layout.id);
@@ -1354,12 +1387,14 @@ export class AntigravityRuntime {
                 cwd: slot.preflight?.workspace ?? slot.layout.workspace,
                 mcpServers: [],
             }, { onUpdate: () => undefined }, 120_000);
-            this.observeSlotCatalog(slot, result.configOptions, result.models?.availableModels);
-            this.lastError = undefined;
+            this.observeSlotCatalog(slot, result.configOptions, result.models?.availableModels, result._meta);
+            if (!silent)
+                this.lastError = undefined;
             await proc.closeSession(result.sessionId);
         }
         catch (error) {
-            this.lastError = error instanceof Error ? error.message : String(error);
+            if (!silent)
+                this.lastError = error instanceof Error ? error.message : String(error);
             throw error;
         }
     }
@@ -1916,7 +1951,7 @@ export class AntigravityRuntime {
             conv.model = undefined;
             conv.effort = undefined;
             conv.dirty = false;
-            this.observeSlotCatalog(slot, result.configOptions, result.models?.availableModels);
+            this.observeSlotCatalog(slot, result.configOptions, result.models?.availableModels, result._meta);
             return true;
         }
         catch (error) {
@@ -2288,7 +2323,7 @@ export class AntigravityRuntime {
             this.resetUsageReading(conv);
             conv.dirty = false;
             conv.issuedIds.clear();
-            this.observeSlotCatalog(slot, result.configOptions, result.models?.availableModels);
+            this.observeSlotCatalog(slot, result.configOptions, result.models?.availableModels, result._meta);
         }
         catch (error) {
             conv.engineMode = undefined;
@@ -3402,6 +3437,16 @@ export class AntigravityRuntime {
             this.applyQuotaToSlot(slot, rawSnap);
         else
             this.noteQuotaHealth(slot, rawSnap);
+        // In cliOnlyQuota mode, `/usage` does not include plan tier; when the slot
+        // still has no known tier on an explicit user Recheck, probe official ACP
+        // `session/new` (`_meta.antigravity.tier`) once without touching OAuth tokens.
+        if (this.cliOnlyQuota()
+            && rawSnap.status === 'ok'
+            && rawSnap.verificationRequired !== true
+            && rawSnap.tosSuspended !== true
+            && slot.subscriptionTier === undefined) {
+            await this.warmupSlotViaAcp(slot, true).catch(() => undefined);
+        }
         const rec = this.health.get(accountId);
         if (rec?.tosSuspended === true
             && rawSnap.status === 'ok'

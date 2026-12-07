@@ -3306,11 +3306,18 @@ test('QuotaPill adds a 额度/用量 segmented switcher: quota view is unchanged
   assert.equal(seg('pill-range:month').props['aria-checked'], 'true')
   assert.equal(seg('pill-range:week').props['aria-checked'], 'false')
   assert.equal(findOne(dialog(), (n) => n.props && n.props.className === 'dsh-agy-usage-pill').props['data-agy-usage-range'], 'month')
-  assert.equal(textOf(seg('pill-usage-account:default')), '本机')
-  assert.equal(textOf(seg('pill-usage-account:acc-work')), 'Work')
-  seg('pill-usage-account:all').props.onClick()
+  const pillAccTrigger = () => findOne(dialog(), (n) => n.props && n.props['data-agy-acc-select'] === 'pill-usage-account')
+  const pillAccOpt = (val) => findOne(dialog(), (n) => n.props && n.props['data-agy-acc-option'] === `pill-usage-account:${val}`)
+  assert.ok(pillAccTrigger(), 'usage tab renders AccountSelect trigger instead of overflowing segmented bar')
+  assert.match(textOf(pillAccTrigger()), /本机/)
+  pillAccTrigger().props.onClick()
+  await flush()
+  assert.match(textOf(pillAccOpt('default')), /本机/)
+  assert.match(textOf(pillAccOpt('acc-work')), /Work/)
+  pillAccOpt('all').props.onClick()
   await flush()
   assert.deepEqual(plain(calls[2]), { accountId: 'all', range: 'month', groupBy: 'family', force: false })
+  assert.match(textOf(pillAccTrigger()), /全部账号/)
 
   // The header refresh on the Usage tab forces a rescan instead of touching quota.
   const quotaCallsBefore = calls.length
@@ -3450,8 +3457,11 @@ test('SettingsCard renders the Token usage dashboard behind the host capability 
 
   const seg = (key) => findOne(card(), (n) => n.props && n.props['data-agy-seg'] === key)
   const segPrefix = (prefix) => findAll(card(), (n) => n.props && n.props['data-agy-seg'] && String(n.props['data-agy-seg']).startsWith(prefix))
+  const dashAccTrigger = () => findOne(card(), (n) => n.props && n.props['data-agy-acc-select'] === 'dash-account')
+  const dashAccOpt = (val) => findOne(card(), (n) => n.props && n.props['data-agy-acc-option'] === `dash-account:${val}`)
   assert.deepEqual(segPrefix('dash-range:').map(textOf), ['今日', '本周', '本月', '近30天', '全部'])
-  assert.deepEqual(segPrefix('dash-account:').map(textOf), ['全部账号', '本机', 'Work'])
+  assert.ok(dashAccTrigger(), 'settings dashboard uses AccountSelect dropdown')
+  assert.match(textOf(dashAccTrigger()), /全部账号/)
   assert.deepEqual(segPrefix('dash-group:').map(textOf), ['按模型', '按挡位'])
 
   // Full (non-compact) model rows expand into the four dimensions plus the cost lines.
@@ -3471,12 +3481,23 @@ test('SettingsCard renders the Token usage dashboard behind the host capability 
   await flush()
   assert.equal(calls[1].range, '30d')
   assert.equal(textOf(findOne(card(), (n) => n.props && 'data-agy-usage-range-label' in n.props)), '10/28 – 11/26')
-  seg('dash-account:acc-work').props.onClick()
+  dashAccTrigger().props.onClick()
+  await flush()
+  assert.deepEqual(
+    findAll(card(), (n) => n.props && n.props['data-agy-acc-option']).map((n) => textOf(findOne(n, (c) => c.props && c.props.className === 'agy-acc-select-opt-name'))),
+    ['全部账号', '本机', 'Work'],
+  )
+  dashAccOpt('acc-work').props.onClick()
   await flush()
   assert.equal(calls[2].accountId, 'acc-work')
   assert.equal(card().props['data-agy-usage-account'], 'acc-work')
-  assert.equal(seg('dash-account:acc-work').props['aria-checked'], 'true')
-  assert.equal(seg('dash-account:all').props['aria-checked'], 'false')
+  assert.match(textOf(dashAccTrigger()), /Work/)
+  dashAccTrigger().props.onClick()
+  await flush()
+  assert.equal(dashAccOpt('acc-work').props['aria-selected'], 'true')
+  assert.equal(dashAccOpt('all').props['aria-selected'], 'false')
+  dashAccTrigger().props.onClick()
+  await flush()
   seg('dash-group:variant').props.onClick()
   await flush()
   assert.equal(calls[3].groupBy, 'variant')
@@ -3702,5 +3723,96 @@ test('QuotaPill account switching and unpin use non-forced quota refresh (no red
   await flush()
   assert.equal(quotaCalls.length, 1)
   assert.equal(quotaCalls[0].force, false, 'unpinning session account must call quota with force:false')
+  view.unmount()
+})
+
+test('Usage AccountSelect scales to 8 accounts without segmented overflow, preserves Escape hierarchy, and Claude quota summary never borrows Gemini quota', async () => {
+  const manyAccounts = [
+    { id: 'default', label: 'This Mac', email: 'primary@gmail.com', system: true, enabled: true, active: true, subscriptionTier: 'FREE', quotaSummary: { gemini: 1, primary: 1 } },
+    ...Array.from({ length: 7 }, (_, i) => ({
+      id: `acc-${i + 1}`,
+      label: '',
+      email: `verylongaccountname${i + 1}@example.com`,
+      system: false,
+      enabled: true,
+      active: false,
+      subscriptionTier: i === 6 ? 'PRO' : 'FREE',
+      subscriptionName: i === 6 ? 'Google AI Pro' : 'Antigravity Starter Quota',
+      quotaSummary: i === 6 ? { gemini: 0.84, claude: 1, primary: 0.84 } : { gemini: 1, primary: 1 },
+    })),
+  ]
+  const statusPayload = {
+    state: 'ready', version: '1.5.18', platform: 'win32', activeAccountId: 'acc-7',
+    usageStatsSupported: true,
+    contextWindow: 1_048_576, configuredContextWindow: 0, defaultEffort: 'high', longDecodeContinuations: 3,
+    models: [{ id: 'claude-opus-5-5', name: 'Claude Opus 5.5' }],
+    availableModels: [{ id: 'claude-opus-5-5', name: 'Claude Opus 5.5', enabled: true }],
+    visibleModels: [],
+    pinnedSessions: { 'sess-many': 'acc-7' },
+    accounts: manyAccounts,
+  }
+  const usageCalls = []
+  const { registered, mount, document, store } = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      status: async () => statusPayload,
+      quota: async () => ({
+        status: 'ok', model: 'claude-opus-5-5', accountId: 'acc-7',
+        accountLabel: 'verylongaccountname7@example.com',
+        subscriptionTier: 'PRO', subscriptionName: 'Google AI Pro',
+        updatedAt: new Date(FIXED_NOW).toISOString(),
+        groups: [{
+          kind: 'claude', name: 'Claude 5.5', description: '',
+          buckets: [{ id: '3p-weekly', name: 'Weekly', window: 'weekly', remainingFraction: 1, resetTime: isoAfterHours(24) }],
+        }],
+      }),
+      usageStats: async (req) => { usageCalls.push(req); return usageSnapshot(req) },
+      switchAccount: async () => statusPayload,
+    },
+  })
+  store.setCurrent({ provider: 'antigravity', model: 'claude-opus-5-5' })
+
+  const slot = registered.get('conversation.input.right')
+  const view = mount(slot.Component, slot.meta.inject('sess-many'))
+  await flush()
+
+  // Open popover on Quota tab
+  findOne(view.tree, (n) => n.tag === 'button').props.onClick()
+  await flush()
+  const dialog = () => findOne(view.tree, (n) => n.props && n.props.role === 'dialog')
+  // Free account without qs.claude must NOT show 100% borrowed from Gemini when Claude is selected!
+  const freeRow = findOne(dialog(), (n) => n.props && n.props['data-agy-pill-switch-account'] === 'acc-1')
+  assert.doesNotMatch(textOf(freeRow), /100%/, 'Free account without Claude bucket must not borrow Gemini quota percentage')
+  const proRow = findOne(dialog(), (n) => n.props && n.props['data-agy-pill-switch-account'] === 'acc-7')
+  assert.match(textOf(proRow), /PRO.*100%/)
+
+  // Switch to Usage tab
+  findOne(dialog(), (n) => n.props && n.props['data-agy-seg'] === 'pill-tab:usage').props.onClick()
+  await flush()
+  assert.equal(findOne(dialog(), (n) => n.props && n.props['data-agy-seg-group'] === 'pill-usage-account'), null, 'must not render overflowing Segmented for usage accounts')
+  const trigger = () => findOne(dialog(), (n) => n.props && n.props['data-agy-acc-select'] === 'pill-usage-account')
+  assert.ok(trigger())
+  assert.equal(trigger().props['aria-expanded'], false)
+  // Open AccountSelect dropdown and verify all 9 items (全部账号 + 8 accounts) render inside listbox
+  trigger().props.onClick()
+  await flush()
+  assert.equal(trigger().props['aria-expanded'], true)
+  const opts = findAll(dialog(), (n) => n.props && n.props['data-agy-acc-option'])
+  assert.equal(opts.length, 9)
+  // Pressing Escape closes ONLY the dropdown menu and keeps the outer popover dialog open
+  let stopped = false
+  document.dispatch('keydown', { key: 'Escape', preventDefault: () => {}, stopPropagation: () => { stopped = true } })
+  await flush()
+  assert.equal(stopped, true, 'AccountSelect Escape must stopPropagation so outer popover stays open')
+  assert.ok(dialog(), 'outer popover must remain open after dismissing AccountSelect with Escape')
+  assert.equal(trigger().props['aria-expanded'], false)
+
+  // Reopen and pick All accounts
+  trigger().props.onClick()
+  await flush()
+  findOne(dialog(), (n) => n.props && n.props['data-agy-acc-option'] === 'pill-usage-account:all').props.onClick()
+  await flush()
+  assert.equal(usageCalls[usageCalls.length - 1].accountId, 'all')
+  assert.equal(trigger().props['aria-expanded'], false)
   view.unmount()
 })

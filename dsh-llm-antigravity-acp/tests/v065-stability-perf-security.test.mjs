@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { buildLayouts } from '../lib/accounts.js'
+import { parseAcpTierMeta } from '../lib/cloudcode.js'
 import { cliHomeCredentialDir, credentialFilePath, syncSlotCredentialMirror, writeStoredCredentialFile } from '../lib/credential.js'
 import { runWindowsHiddenCommand } from '../lib/index.js'
 import { pruneOldAcpLogs } from '../lib/preflight.js'
@@ -349,4 +350,49 @@ test('runWindowsHiddenCommand aborts immediately on interactive OAuth prompt ins
   assert.equal(out.code, 1)
   assert.match(out.stderr, /Authentication required/)
   assert.ok(elapsed < 3_000, `expected fail-fast abort on interactive OAuth prompt, took ${elapsed}ms`)
+})
+
+test('parseAcpTierMeta and QuotaReader.updateSubscription surface PRO/ULTRA/FREE tier from ACP _meta in cliOnlyQuota mode and persist to disk', async () => {
+  assert.deepEqual(
+    parseAcpTierMeta({ antigravity: { tier: { id: 'g1-pro-tier', name: 'Google AI Pro', upgradeUri: 'https://antigravity.google/g1-upgrade' } } }),
+    { subscriptionTier: 'PRO', subscriptionName: 'Google AI Pro' },
+  )
+  assert.deepEqual(
+    parseAcpTierMeta({ antigravity: { tier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' } } }),
+    { subscriptionTier: 'ULTRA', subscriptionName: 'Google AI Ultra' },
+  )
+  assert.deepEqual(
+    parseAcpTierMeta({ antigravity: { tier: { id: 'free-tier', name: 'Antigravity Starter Quota' } } }),
+    { subscriptionTier: 'FREE', subscriptionName: 'Antigravity Starter Quota' },
+  )
+  assert.equal(parseAcpTierMeta({}), undefined)
+
+  // End-to-end: QuotaReader caches cliOnlyQuota snapshot (no tier), then updateSubscription merges PRO from ACP _meta and persists across restart
+  const dir = mkdtempSync(join(tmpdir(), 'agy-tier-v066-'))
+  const cacheFile = join(dir, 'quota-cache.json')
+  const reader = new QuotaReader(
+    () => '/fake/agy',
+    async (argv) => {
+      if (argv.includes('/usage')) return { code: 0, stdout: makeUsageJson(0.84, 1), stderr: '' }
+      if (argv[1] === 'models') return { code: 0, stdout: SAMPLE_MODELS_TXT, stderr: '' }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+    300_000,
+    undefined,
+    60_000,
+    300_000,
+    { cacheFile },
+  )
+  const snap = await reader.readFor('acc-pro', {}, true, undefined, { cliOnlyQuota: true })
+  assert.equal(snap.status, 'ok')
+  assert.equal(snap.subscriptionTier, undefined)
+
+  reader.updateSubscription('acc-pro', 'PRO', 'Google AI Pro')
+  assert.equal(reader.peekFor('acc-pro')?.subscriptionTier, 'PRO')
+  assert.equal(reader.peekFor('acc-pro')?.subscriptionName, 'Google AI Pro')
+
+  // Reloading from disk keeps the ACP-discovered tier
+  const reloaded = new QuotaReader(() => '/fake/agy', async () => ({ code: 0, stdout: '', stderr: '' }), 300_000, undefined, 60_000, 300_000, { cacheFile })
+  assert.equal(reloaded.peekFor('acc-pro')?.subscriptionTier, 'PRO')
+  assert.equal(reloaded.peekFor('acc-pro')?.subscriptionName, 'Google AI Pro')
 })

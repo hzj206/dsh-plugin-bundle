@@ -603,6 +603,35 @@ export class QuotaReader {
     this.saveDiskCache()
   }
 
+  /**
+   * Merge authoritative subscription tier metadata (for example observed from
+   * ACP `session/new` / `session/load` `_meta.antigravity.tier`) into an
+   * existing cached snapshot so CLI-only quota snapshots immediately carry the
+   * plan tier across refreshes and cold restarts.
+   * @param accountId - account key.
+   * @param subscriptionTier - normalized subscription tier.
+   * @param subscriptionName - optional human-readable plan name.
+   */
+  updateSubscription(
+    accountId: string,
+    subscriptionTier: SubscriptionTier,
+    subscriptionName?: string,
+  ): void {
+    const entry = this.cached.get(accountId)
+    if (entry === undefined || entry.snapshot.status !== 'ok') return
+    const nextName = subscriptionName ?? entry.snapshot.subscriptionName
+    if (entry.snapshot.subscriptionTier === subscriptionTier && entry.snapshot.subscriptionName === nextName) return
+    this.cached.set(accountId, {
+      ...entry,
+      snapshot: {
+        ...entry.snapshot,
+        subscriptionTier,
+        ...(nextName !== undefined ? { subscriptionName: nextName } : {}),
+      },
+    })
+    this.saveDiskCache()
+  }
+
   private recordError(accountId: string, snapshot: QuotaSnapshot, isAuthFailure: boolean): QuotaSnapshot {
     const prevStrikes = this.errorBackoff.get(accountId)?.strikes ?? 0
     const strikes = Math.min(prevStrikes + 1, 4)

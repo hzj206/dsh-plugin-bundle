@@ -314,6 +314,33 @@ export function parseLoadCodeAssist(body) {
         subscriptionName,
     };
 }
+/**
+ * Extract authoritative subscription tier from an ACP `session/new` or
+ * `session/load` response `_meta` payload (`_meta.antigravity.tier`).
+ * Official `agy acp` advertises `_meta.antigravity.tier: true` and returns
+ * `{ id: "g1-pro-tier", name: "Google AI Pro", upgradeUri: "..." }` without
+ * requiring direct Cloud Code HTTP calls or OAuth token extraction.
+ * @param meta - raw `_meta` field from `AcpNewSessionResult`.
+ * @returns canonical tier and human-readable plan name, or `undefined` when absent.
+ */
+export function parseAcpTierMeta(meta) {
+    const root = asRecord(meta);
+    const agy = asRecord(root?.antigravity);
+    const tier = asRecord(agy?.tier);
+    if (tier === undefined)
+        return undefined;
+    const rawId = typeof tier.id === 'string' && tier.id.trim().length > 0 ? tier.id.trim() : undefined;
+    const rawName = typeof tier.name === 'string' && tier.name.trim().length > 0 ? tier.name.trim() : undefined;
+    if (rawId === undefined && rawName === undefined)
+        return undefined;
+    const subscriptionTier = normalizeSubscriptionTier(rawId ?? rawName);
+    const subscriptionName = rawName
+        ?? (subscriptionTier === 'ULTRA' ? 'Google AI Ultra'
+            : subscriptionTier === 'PRO' ? 'Google AI Pro'
+                : subscriptionTier === 'ENTERPRISE' ? 'Enterprise'
+                    : 'Free / Starter');
+    return { subscriptionTier, subscriptionName };
+}
 function parseQuotaSummaryGroups(body) {
     const data = asRecord(body);
     const rawGroups = Array.isArray(data?.groups) ? data.groups : [];

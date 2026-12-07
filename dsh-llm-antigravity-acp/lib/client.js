@@ -1145,8 +1145,33 @@ window.__ModuleLoader__.load({
       '.agy-icon-btn:focus-visible{outline:none;box-shadow:0 0 0 2px var(--aui-focus)}',
       '.agy-icon-btn[data-busy="true"]>svg{animation:agy-spin .85s linear infinite}',
       '@keyframes agy-spin{to{transform:rotate(360deg)}}',
-      '.agy-seg{position:relative;display:inline-flex;align-items:stretch;box-sizing:border-box;padding:2.5px;border-radius:999px;background:var(--aui-tray);border:.5px solid var(--aui-border);box-shadow:inset 0 1px 2px rgba(0,0,0,.08);max-width:100%;flex:0 0 auto}',
+      '.agy-seg{position:relative;display:inline-flex;align-items:stretch;box-sizing:border-box;padding:2.5px;border-radius:999px;background:var(--aui-tray);border:.5px solid var(--aui-border);box-shadow:inset 0 1px 2px rgba(0,0,0,.08);max-width:100%;flex:0 0 auto;overflow:hidden}',
       '.agy-seg-track{position:relative;display:flex;align-items:stretch;min-width:0}',
+      '.agy-acc-select{position:relative;display:inline-flex;align-items:center;min-width:0;max-width:100%}',
+      '.agy-acc-select-fill{flex:1 1 116px}',
+      '.agy-acc-select-trigger{box-sizing:border-box;display:inline-flex;align-items:center;gap:6px;width:100%;min-width:0;max-width:100%;min-height:29px;padding:0 9px 0 10px;border-radius:999px;background:var(--aui-tray);border:.5px solid var(--aui-border);box-shadow:inset 0 1px 2px rgba(0,0,0,.08);color:var(--aui-ink);font:inherit;font-size:11.5px;font-weight:550;line-height:1;cursor:pointer;transition:background 140ms ease,border-color 140ms ease,color 140ms ease,box-shadow 140ms ease}',
+      '.agy-acc-select-sm .agy-acc-select-trigger{min-height:27px;padding:0 8px 0 9px;font-size:11px}',
+      '@media(hover:hover){.agy-acc-select-trigger:hover:not(:disabled){background:var(--aui-subtle-hover);border-color:var(--aui-border-strong)}}',
+      '.agy-acc-select-trigger[aria-expanded="true"]{background:var(--aui-surface-elevated);border-color:var(--aui-border-strong);box-shadow:var(--aui-pill-shadow)}',
+      '.agy-acc-select-trigger:disabled{opacity:.45;cursor:default}',
+      '.agy-acc-select-trigger:focus-visible{outline:none;box-shadow:0 0 0 2px var(--aui-focus)}',
+      '.agy-acc-select-icon{flex:0 0 auto;color:var(--aui-muted);display:inline-flex;align-items:center}',
+      '.agy-acc-select-label{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}',
+      '.agy-acc-select-count{flex:0 0 auto;padding:1px 5.5px;border-radius:999px;font-size:9.5px;font-weight:650;line-height:13px;font-variant-numeric:tabular-nums;background:var(--aui-subtle-hover);color:var(--aui-muted);border:.5px solid var(--aui-border)}',
+      '.agy-acc-select-chev{flex:0 0 auto;width:11px;height:11px;color:var(--aui-muted);transition:transform 170ms var(--aui-ease),color 140ms ease}',
+      '.agy-acc-select-trigger[aria-expanded="true"] .agy-acc-select-chev{transform:rotate(180deg);color:var(--aui-ink)}',
+      '.agy-acc-select-menu{position:absolute;top:calc(100% + 6px);left:0;z-index:25;box-sizing:border-box;min-width:max(100%,236px);max-width:min(344px,calc(100vw - 40px));max-height:224px;overflow-y:auto;padding:4px;border-radius:12px;background:var(--dsw-alias-surface-overlay,var(--dsw-alias-bg-overlay,var(--aui-surface)));border:.5px solid var(--aui-border-strong);box-shadow:0 14px 36px -8px rgba(0,0,0,.36),var(--aui-rim);display:flex;flex-direction:column;gap:2px;scrollbar-width:thin;scrollbar-color:var(--aui-border-strong) transparent;animation:agy-tab-in 140ms var(--aui-ease) both}',
+      '.agy-acc-select-right .agy-acc-select-menu{left:auto;right:0;width:min(344px,calc(100vw - 40px));min-width:240px}',
+      ':where(body[data-ds-dark-theme],.dark,[data-theme="dark"]) .agy-acc-select-menu{box-shadow:inset 0 1px 0 rgba(255,255,255,.10),0 16px 40px -8px rgba(0,0,0,.68)}',
+      '.agy-acc-select-opt{box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:6.5px 8px;border-radius:8px;border:.5px solid transparent;background:transparent;color:var(--aui-ink);font:inherit;font-size:12px;line-height:1.35;text-align:left;cursor:pointer;transition:background 120ms ease,border-color 120ms ease}',
+      '@media(hover:hover){.agy-acc-select-opt:hover{background:var(--aui-subtle-hover)}}',
+      '.agy-acc-select-opt:focus-visible{outline:none;box-shadow:0 0 0 2px var(--aui-focus)}',
+      '.agy-acc-select-opt[aria-selected="true"]{background:var(--aui-bg-success);border-color:var(--aui-bd-success);font-weight:600}',
+      '.agy-acc-select-opt-left{display:inline-flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto}',
+      '.agy-acc-select-opt-dot{flex:0 0 auto;width:13px;text-align:center;font-size:11px;font-weight:700;color:var(--aui-text-success)}',
+      '.agy-acc-select-opt-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}',
+      '.agy-acc-select-opt-meta{display:inline-flex;align-items:center;gap:5px;flex:0 0 auto}',
+      '.agy-acc-select-sep{height:1px;margin:2px 6px;background:var(--aui-border);flex:0 0 auto}',
       '.agy-seg-pill{position:absolute;top:0;bottom:0;left:0;right:100%;border-radius:999px;background:var(--aui-surface-elevated);box-shadow:var(--aui-pill-shadow);transition:left 310ms var(--aui-ease),right 310ms var(--aui-ease),transform 160ms var(--aui-ease),opacity 140ms ease;pointer-events:none;z-index:0}',
       '.agy-seg-pill[data-dir="right"]{transition-duration:340ms,210ms,160ms,140ms}',
       '.agy-seg-pill[data-dir="left"]{transition-duration:210ms,340ms,160ms,140ms}',
@@ -1205,7 +1230,7 @@ window.__ModuleLoader__.load({
       '.dsh-agy-session-unpin{border:none;background:transparent;padding:2px 6px;border-radius:6px;font:inherit;font-size:11px;font-weight:550;color:var(--aui-text-pro);cursor:pointer;transition:background 130ms ease,opacity 130ms ease}',
       '@media(hover:hover){.dsh-agy-session-unpin:hover{background:var(--aui-bg-pro)}}',
       '.dsh-agy-session-unpin:focus-visible{outline:none;box-shadow:0 0 0 2px var(--aui-focus)}',
-      '.dsh-agy-session-acc-list{display:flex;flex-direction:column;gap:4px;max-height:204px;overflow-y:auto}',
+      '.dsh-agy-session-acc-list{display:flex;flex-direction:column;gap:4px;max-height:204px;overflow-y:auto;padding-right:2px;scrollbar-width:thin;scrollbar-color:var(--aui-border-strong) transparent}',
       '.dsh-agy-session-acc-row{box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:7px 9px;border-radius:10px;border:.5px solid var(--aui-border);background:var(--aui-subtle);color:var(--aui-ink);font:inherit;font-size:12px;line-height:1.35;text-align:left;cursor:pointer;transition:background 150ms ease,border-color 150ms ease,transform 140ms var(--aui-ease),box-shadow 150ms ease}',
       '@media(hover:hover){.dsh-agy-session-acc-row:hover:not(:disabled){background:var(--aui-subtle-hover);border-color:var(--aui-border-strong)}}',
       '.dsh-agy-session-acc-row:active:not(:disabled){transform:scale(.988)}',
@@ -1220,6 +1245,7 @@ window.__ModuleLoader__.load({
       '.dsh-agy-session-tier{padding:1px 6px;border-radius:5px;font-size:10px;font-weight:650;letter-spacing:.03em;background:var(--aui-subtle-hover);color:var(--aui-muted);border:.5px solid var(--aui-border)}',
       '.dsh-agy-session-tier-ultra{color:var(--aui-text-ultra);background:var(--aui-bg-ultra);border-color:var(--aui-bd-ultra)}',
       '.dsh-agy-session-tier-pro{color:var(--aui-text-pro);background:var(--aui-bg-pro);border-color:var(--aui-bd-pro)}',
+      '.dsh-agy-session-tier-enterprise{color:var(--aui-text-success);background:var(--aui-bg-success);border-color:var(--aui-bd-success)}',
       '.dsh-agy-acc-status-warn{color:var(--aui-text-warn);font-weight:600;font-size:11px}',
       '.dsh-agy-acc-status-danger{color:var(--aui-text-danger);font-weight:600;font-size:11px}',
       '.dsh-agy-acc-status-muted{color:var(--aui-placeholder);font-size:11px}',
@@ -1350,7 +1376,7 @@ window.__ModuleLoader__.load({
       '.dsh-agy-usage-legend-item{display:inline-flex;align-items:center;gap:5px;font-size:11px;line-height:15px;color:var(--aui-muted);white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}',
       '.dsh-agy-usage-foot{font-size:11px;line-height:15px;color:var(--aui-placeholder)}',
       '@media(pointer:coarse){.agy-seg-btn{min-height:32px;padding:0 12px}.agy-icon-btn,.dsh-agy-u-step{width:32px;height:32px}.dsh-agy-usage-model-head{min-height:38px}}',
-      '@media(prefers-reduced-motion:reduce){.agy-console-dialog,.agy-console-panel-in,.agy-meter-fill,.agy-meter-fill::after,.agy-meter-track>span,.dsh-agy-usage-stack,.dsh-agy-usage-share-fill,.dsh-agy-u-mix-seg,.dsh-agy-usage-sheen,.dsh-agy-u-live::before,.agy-icon-btn[data-busy="true"]>svg{animation:none!important}.agy-seg-pill,.agy-odo-strip,.agy-meter-fill,.agy-meter-track>span,.dsh-agy-usage-stack,.dsh-agy-usage-seg,.dsh-agy-u-mix-seg,.dsh-agy-usage-share-fill,.dsh-agy-usage-detail,.dsh-agy-usage-tip,.agy-seg-btn,.agy-icon-btn,.dsh-agy-u-step,.dsh-agy-usage-model,.dsh-agy-session-acc-row,.dsh-agy-pill-trigger{transition:none!important}}',
+      '@media(prefers-reduced-motion:reduce){.agy-console-dialog,.agy-console-panel-in,.agy-acc-select-menu,.agy-meter-fill,.agy-meter-fill::after,.agy-meter-track>span,.dsh-agy-usage-stack,.dsh-agy-usage-share-fill,.dsh-agy-u-mix-seg,.dsh-agy-usage-sheen,.dsh-agy-u-live::before,.agy-icon-btn[data-busy="true"]>svg{animation:none!important}.agy-seg-pill,.agy-odo-strip,.agy-acc-select-trigger,.agy-acc-select-chev,.agy-acc-select-opt,.agy-meter-fill,.agy-meter-track>span,.dsh-agy-usage-stack,.dsh-agy-usage-seg,.dsh-agy-u-mix-seg,.dsh-agy-usage-share-fill,.dsh-agy-usage-detail,.dsh-agy-usage-tip,.agy-seg-btn,.agy-icon-btn,.dsh-agy-u-step,.dsh-agy-usage-model,.dsh-agy-session-acc-row,.dsh-agy-pill-trigger{transition:none!important}}',
     ].join('\n') + '\n' + MS.CSS
     const STYLE_ID = 'antigravity-acp-rows-style'
     function ensureStyles() {
@@ -1931,6 +1957,180 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** Semantic pill class for a compact tier badge (`ULTRA` / `PRO` / `ENTERPRISE` / `FREE`). */
+    const compactTierClass = (tier) => {
+      const upper = tier ? String(tier).toUpperCase() : ''
+      if (upper === 'ULTRA') return 'dsh-agy-session-tier dsh-agy-session-tier-ultra'
+      if (upper === 'PRO') return 'dsh-agy-session-tier dsh-agy-session-tier-pro'
+      if (upper === 'ENTERPRISE') return 'dsh-agy-session-tier dsh-agy-session-tier-enterprise'
+      return 'dsh-agy-session-tier'
+    }
+
+    /** Crisp 12px user / group glyph for AccountSelect (text-free, aria-hidden). */
+    const accountSelectGlyph = (isAll) => h('svg', {
+      viewBox: '0 0 16 16', width: 12, height: 12, fill: 'none', 'aria-hidden': 'true',
+    }, isAll
+      ? h('path', {
+        d: 'M6 7.25a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5zM10.75 7.5a1.75 1.75 0 1 0 0-3.5M1.75 13c0-2.1 1.9-3.5 4.25-3.5S10.25 10.9 10.25 13M11.25 9.8c1.55.35 3 1.4 3 3.2',
+        stroke: 'currentColor', 'stroke-width': 1.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      })
+      : h('path', {
+        d: 'M8 7.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM3 13.25c0-2.25 2.2-3.75 5-3.75s5 1.5 5 3.75',
+        stroke: 'currentColor', 'stroke-width': 1.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      }))
+
+    const selectChevronDown = () => h('svg', {
+      className: 'agy-acc-select-chev', viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true',
+    }, h('path', {
+      d: 'M4.25 6.25 8 10l3.75-3.75', stroke: 'currentColor', 'stroke-width': 1.6,
+      'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+    }))
+
+    /**
+     * Compact affectUI account dropdown selector used by UsageTabPanel and
+     * UsageDashboard. Scales cleanly to any number of accounts without ever
+     * overflowing the popover or settings card.
+     */
+    function AccountSelect(props) {
+      const items = Array.isArray(props.items) ? props.items : []
+      const [open, setOpen] = React.useState(false)
+      const rootRef = React.useRef(null)
+      const triggerRef = React.useRef(null)
+      const menuRef = React.useRef(null)
+      const activeIndex = Math.max(0, items.findIndex((item) => item.value === props.value))
+      const current = items[activeIndex] || items[0] || { value: 'all', label: t('All accounts', '全部账号') }
+
+      React.useEffect(() => {
+        if (typeof props.onOpenChange === 'function') props.onOpenChange(open)
+        return () => {
+          if (open && typeof props.onOpenChange === 'function') props.onOpenChange(false)
+        }
+      }, [open, props.onOpenChange])
+
+      React.useEffect(() => {
+        if (!open) return undefined
+        const onPointerDown = (e) => {
+          const root = rootRef.current
+          if (!root) return
+          const inside = typeof root.contains === 'function' ? root.contains(e.target) : root === e.target
+          if (!inside) setOpen(false)
+        }
+        const onKeyDown = (e) => {
+          if (e.key !== 'Escape') return
+          e.preventDefault?.()
+          e.stopImmediatePropagation?.()
+          e.stopPropagation?.()
+          setOpen(false)
+          triggerRef.current?.focus?.()
+        }
+        document.addEventListener('pointerdown', onPointerDown)
+        document.addEventListener('keydown', onKeyDown, true)
+        return () => {
+          document.removeEventListener('pointerdown', onPointerDown)
+          document.removeEventListener('keydown', onKeyDown, true)
+        }
+      }, [open])
+
+      const pick = (value) => {
+        setOpen(false)
+        if (props.disabled !== true && value !== props.value) props.onChange(value)
+      }
+
+      const focusOptionAt = (idx) => {
+        const menu = menuRef.current
+        if (!menu || typeof menu.querySelectorAll !== 'function') return
+        const opts = menu.querySelectorAll('[role="option"]')
+        opts?.[idx]?.focus?.()
+      }
+
+      const currentTier = current && current.tier ? String(current.tier).toUpperCase() : ''
+      const isAllSelected = current && current.value === 'all'
+      const rootClass = [
+        'agy-acc-select',
+        props.size === 'sm' ? 'agy-acc-select-sm' : '',
+        props.align === 'right' ? 'agy-acc-select-right' : '',
+        props.fill === true ? 'agy-acc-select-fill' : '',
+      ].filter(Boolean).join(' ')
+
+      return h('div', {
+        ref: rootRef,
+        className: rootClass,
+        'data-agy-acc-select-group': props.name || undefined,
+      },
+        h('button', {
+          ref: triggerRef,
+          type: 'button',
+          className: 'agy-acc-select-trigger',
+          'aria-haspopup': 'listbox',
+          'aria-expanded': open,
+          'aria-label': props['aria-label'],
+          'data-agy-acc-select': props.name || 'account',
+          title: [current.label, current.tier ? String(current.tier).toUpperCase() : ''].filter(Boolean).join(' · '),
+          disabled: props.disabled === true,
+          onClick: () => { if (props.disabled !== true) setOpen((v) => !v) },
+          onKeyDown: (e) => {
+            if (props.disabled === true) return
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault?.()
+              setOpen(true)
+            }
+          },
+        },
+          h('span', { className: 'agy-acc-select-icon' }, accountSelectGlyph(isAllSelected)),
+          h('span', { className: 'agy-acc-select-label' }, current.label),
+          isAllSelected && Number(current.count) > 0
+            ? h('span', { className: 'agy-acc-select-count', 'aria-hidden': 'true' }, String(current.count))
+            : (currentTier ? h('span', { className: compactTierClass(currentTier), 'aria-hidden': 'true' }, currentTier) : null),
+          selectChevronDown()),
+        open ? h('div', {
+          ref: menuRef,
+          role: 'listbox',
+          className: 'agy-acc-select-menu',
+          'aria-label': props['aria-label'],
+          'data-agy-acc-menu': props.name || 'account',
+        },
+          ...items.reduce((acc, item, i) => {
+            const isSelected = i === activeIndex
+            const itemTier = item.tier ? String(item.tier).toUpperCase() : ''
+            if (i === 1 && items[0] && items[0].value === 'all') {
+              acc.push(h('div', { key: '__sep__', className: 'agy-acc-select-sep', role: 'separator' }))
+            }
+            acc.push(h('button', {
+              key: String(item.value),
+              type: 'button',
+              role: 'option',
+              'aria-selected': isSelected ? 'true' : 'false',
+              className: 'agy-acc-select-opt',
+              'data-agy-acc-option': `${props.name || 'account'}:${String(item.value)}`,
+              title: [item.label, item.subtitle, itemTier].filter(Boolean).join(' · '),
+              onClick: () => pick(item.value),
+              onKeyDown: (e) => {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault?.()
+                  focusOptionAt((i + 1) % items.length)
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault?.()
+                  focusOptionAt((i - 1 + items.length) % items.length)
+                } else if (e.key === 'Home') {
+                  e.preventDefault?.()
+                  focusOptionAt(0)
+                } else if (e.key === 'End') {
+                  e.preventDefault?.()
+                  focusOptionAt(items.length - 1)
+                }
+              },
+            },
+              h('span', { className: 'agy-acc-select-opt-left' },
+                h('span', { className: 'agy-acc-select-opt-dot', 'aria-hidden': 'true' }, isSelected ? '✓' : ''),
+                h('span', { className: 'agy-acc-select-opt-name' }, item.label)),
+              h('span', { className: 'agy-acc-select-opt-meta' },
+                item.value === 'all' && Number(item.count) > 0
+                  ? h('span', { className: 'agy-acc-select-count', 'aria-hidden': 'true' }, String(item.count))
+                  : (itemTier ? h('span', { className: compactTierClass(itemTier), 'aria-hidden': 'true' }, itemTier) : null))))
+            return acc
+          }, [])) : null)
+    }
+
     const hasCount = (n) => Number.isFinite(n) && n >= 0
     /** Label of one timeline period: a grouped `all` bucket shows both of its ends. */
     const usagePeriod = (d) => d.endDay && d.endDay !== d.day ? `${d.day} – ${d.endDay}` : d.day
@@ -2153,9 +2353,11 @@ window.__ModuleLoader__.load({
             size: 'sm', name: 'pill-range', 'aria-label': t('Usage range', '用量时间范围'),
             items: rangeItems, value: props.range, onChange: props.onRange,
           }),
-          accountItems.length > 2 ? h(Segmented, {
-            size: 'sm', name: 'pill-usage-account', 'aria-label': t('Usage account', '用量账号'),
+          accountItems.length > 2 ? h(AccountSelect, {
+            size: 'sm', align: 'right', fill: true,
+            name: 'pill-usage-account', 'aria-label': t('Usage account', '用量账号'),
             items: accountItems, value: props.accountId, onChange: props.onAccount,
+            onOpenChange: props.onAccountMenuOpenChange,
           }) : null),
         failed ? h('div', { role: 'alert', className: 'dsh-agy-quota-error' }, props.error) : null,
         h('div', { className: 'dsh-agy-u-hero', 'data-agy-usage-hero': 'true', ...(loading ? { 'data-busy': 'true', 'aria-busy': 'true', 'data-stale': s === null ? 'true' : undefined } : {}) },
@@ -2231,16 +2433,24 @@ window.__ModuleLoader__.load({
       const kpiInput = useCountUp(snapshot && snapshot.totals ? snapshot.totals.inputTokens : 0)
       const kpiCache = useCountUp(snapshot && snapshot.totals ? snapshot.totals.cacheReadTokens : 0)
       const kpiOutput = useCountUp(snapshot && snapshot.totals ? snapshot.totals.outputTokens : 0)
+      const effectiveAccountId = accountId !== 'all' && accountRows.length > 0 && !accountRows.some((a) => a.id === accountId)
+        ? 'all'
+        : accountId
       const accountItems = [
-        { value: 'all', label: t('All accounts', '全部账号') },
-        ...accountRows.map((a) => ({ value: a.id, label: usageAccountLabel(a, isWin) })),
+        { value: 'all', label: t('All accounts', '全部账号'), count: accountRows.length },
+        ...accountRows.map((a) => ({
+          value: a.id,
+          label: usageAccountLabel(a, isWin),
+          tier: a.subscriptionTier || '',
+          subtitle: a.email && a.email !== usageAccountLabel(a, isWin) ? a.email : '',
+        })),
       ]
       const refresh = React.useCallback(async (force) => {
         if (!supported) return
         const seq = ++seqRef.current
         setBusy(true)
         try {
-          const s = await client.usageStats({ accountId, range, groupBy, includeStandaloneCli: includeCli, force: force === true })
+          const s = await client.usageStats({ accountId: effectiveAccountId, range, groupBy, includeStandaloneCli: includeCli, force: force === true })
           if (seq !== seqRef.current) return
           setSnapshot(s && typeof s === 'object' ? s : null)
           setError(s && s.status === 'error' ? (s.error || t('Usage is unavailable', '用量不可用')) : null)
@@ -2250,7 +2460,7 @@ window.__ModuleLoader__.load({
         } finally {
           if (seq === seqRef.current) setBusy(false)
         }
-      }, [client, supported, accountId, range, groupBy, includeCli])
+      }, [client, supported, effectiveAccountId, range, groupBy, includeCli])
       // Read on mount and whenever the view changes; nothing polls in the background.
       React.useEffect(() => { void refresh(false) }, [refresh, props.reloadKey])
       if (!supported) return null
@@ -2258,7 +2468,7 @@ window.__ModuleLoader__.load({
       const totals = (s && s.totals) || EMPTY_USAGE_TOTALS
       const models = s && Array.isArray(s.models) ? s.models : []
       const showData = s !== null && s.status !== 'error'
-      return h('section', { className: 'dsh-agy-usage-card', 'data-agy-usage-card': 'true', 'data-agy-usage-range': range, 'data-agy-usage-account': s ? s.accountId : accountId },
+      return h('section', { className: 'dsh-agy-usage-card', 'data-agy-usage-card': 'true', 'data-agy-usage-range': range, 'data-agy-usage-account': s ? s.accountId : effectiveAccountId },
         h('div', { className: 'dsh-agy-usage-head' },
           h('div', { style: { display: 'flex', flexDirection: 'column', minWidth: 0 } },
             h('span', { className: 'dsh-agy-usage-title' }, t('Token usage', 'Token 用量统计')),
@@ -2278,7 +2488,10 @@ window.__ModuleLoader__.load({
             { value: '30d', label: t('30 days', '近30天') },
             { value: 'all', label: t('All time', '全部') },
           ], value: range, onChange: setRange }),
-          accountRows.length > 0 ? h(Segmented, { name: 'dash-account', 'aria-label': t('Usage account', '用量账号'), items: accountItems, value: s ? s.accountId : accountId, onChange: setAccountId }) : null,
+          accountRows.length > 0 ? h(AccountSelect, {
+            align: 'left', name: 'dash-account', 'aria-label': t('Usage account', '用量账号'),
+            items: accountItems, value: s ? s.accountId : effectiveAccountId, onChange: setAccountId,
+          }) : null,
           h(Segmented, { name: 'dash-group', 'aria-label': t('Group models', '模型分组'), items: [
             { value: 'family', label: t('By model', '按模型') },
             { value: 'variant', label: t('By tier', '按挡位') },
@@ -3563,6 +3776,10 @@ window.__ModuleLoader__.load({
       const lastActivityAtRef = React.useRef(Date.now())
       const lastRefreshAtRef = React.useRef(0)
       const quotaCacheRef = React.useRef(Object.create(null))
+      const subMenuOpenRef = React.useRef(false)
+      const onAccountMenuOpenChange = React.useCallback((isOpen) => {
+        subMenuOpenRef.current = isOpen === true
+      }, [])
       const runtimeStatusRef = React.useRef(null)
       runtimeStatusRef.current = runtimeStatus
       // Accounts and the one serving this conversation are derived before the
@@ -3696,7 +3913,11 @@ window.__ModuleLoader__.load({
       // mounts the tab switcher at all, so the quota popover stays as it was.
       const usageSupported = props.client !== null && typeof props.client === 'object' && typeof props.client.usageStats === 'function'
         && !!runtimeStatus && runtimeStatus.usageStatsSupported === true
-      const usageAccountId = usageAccountOverride === null ? (currentAccountId || 'all') : usageAccountOverride
+      const validOverride = usageAccountOverride !== null
+        && (usageAccountOverride === 'all' || statusAccounts.length === 0 || statusAccounts.some((acc) => acc.id === usageAccountOverride))
+        ? usageAccountOverride
+        : null
+      const usageAccountId = validOverride === null ? (currentAccountId || 'all') : validOverride
       const refreshUsage = React.useCallback(async (force) => {
         if (!usageSupported) return
         const seq = ++usageSeqRef.current
@@ -3722,8 +3943,16 @@ window.__ModuleLoader__.load({
       // A snapshot that answered another view is never painted over the new one.
       const usageView = usage && usage.range === usageRange && usage.accountId === usageAccountId ? usage : null
       const usageAccountItems = [
-        { value: 'all', label: t('All accounts', '全部账号') },
-        ...statusAccounts.map((acc) => ({ value: acc.id, label: usageAccountLabel(acc, isWinRuntime) })),
+        { value: 'all', label: t('All accounts', '全部账号'), count: statusAccounts.length },
+        ...statusAccounts.map((acc) => {
+          const label = usageAccountLabel(acc, isWinRuntime)
+          return {
+            value: acc.id,
+            label,
+            tier: acc.subscriptionTier || '',
+            subtitle: acc.email && acc.email !== label ? acc.email : '',
+          }
+        }),
       ]
       const showUsageTab = usageSupported && tab === 'usage'
 
@@ -3791,7 +4020,7 @@ window.__ModuleLoader__.load({
           if (!inside) setOpen(false)
         }
         const onKeyDown = (e) => {
-          if (e.key !== 'Escape') return
+          if (e.key !== 'Escape' || e.defaultPrevented === true || subMenuOpenRef.current) return
           setOpen(false)
           triggerRef.current?.focus?.()
         }
@@ -3867,7 +4096,7 @@ window.__ModuleLoader__.load({
         }
         const qs = acc.quotaSummary && typeof acc.quotaSummary === 'object' ? acc.quotaSummary : null
         if (!qs) return null
-        if (modelFamily === 'claude') return typeof qs.claude === 'number' ? qs.claude : (typeof qs.primary === 'number' ? qs.primary : null)
+        if (modelFamily === 'claude') return typeof qs.claude === 'number' ? qs.claude : null
         if (modelFamily === 'argon') {
           if (typeof qs.argon === 'number') return qs.argon
           if ((acc.subscriptionTier === 'ULTRA' || acc.argonSharedWithGemini === true) && typeof qs.gemini === 'number') return qs.gemini
@@ -3979,8 +4208,8 @@ window.__ModuleLoader__.load({
             right: 0,
             zIndex: 50,
             boxSizing: 'border-box',
-            width: 'max-content',
-            // One width for both views: switching tabs must not jump the edge.
+            // One stable width for both Quota and Usage views: switching tabs never jumps the edge.
+            width: 'min(372px, calc(100vw - 24px))',
             minWidth: 300,
             maxWidth: 'min(396px, calc(100vw - 24px))',
             padding: '13px 14px 14px',
@@ -4046,6 +4275,7 @@ window.__ModuleLoader__.load({
                 accountId: usageAccountId,
                 accountItems: usageAccountItems,
                 onAccount: setUsageAccountOverride,
+                onAccountMenuOpenChange,
               }))
             : h('div', { key: 'tab-quota', className: 'agy-console-body agy-console-panel-in' },
           isTosSuspended ? h('div', {
@@ -4189,11 +4419,7 @@ window.__ModuleLoader__.load({
                 const blocked = acc.tosSuspended === true || acc.verificationRequired === true || hasAuthError
                 const canSelect = hasCred && !blocked
                 const rowTier = acc.subscriptionTier ? String(acc.subscriptionTier).toUpperCase() : ''
-                const rowTierCls = rowTier === 'ULTRA'
-                  ? 'dsh-agy-session-tier dsh-agy-session-tier-ultra'
-                  : rowTier === 'PRO'
-                    ? 'dsh-agy-session-tier dsh-agy-session-tier-pro'
-                    : 'dsh-agy-session-tier'
+                const rowTierCls = compactTierClass(rowTier)
                 const frac = summaryPctFor(acc)
                 const isSwitchingThis = switchingId === acc.id
                 const displayName = accountTitle(acc)
@@ -4612,8 +4838,8 @@ window.__ModuleLoader__.load({
             h(ChoiceRow, {
               label: t('Quota query', '额度查询方式'),
               hint: t(
-                'How quota and account models are queried.\nPure agy CLI (zero OAuth extract): runs only the official `agy` binary (`agy -p /usage` & `agy models`) so the plugin never extracts OAuth tokens or calls Google private APIs directly.\nCloud Code direct: queries `daily-cloudcode-pa` directly for live Pro/Ultra/Free tier detection and downgrade alerts.',
-                '如何查询账号额度与可用模型。\n纯 agy 进程（零 OAuth 提取）：仅通过本机官方 `agy` 进程（`agy -p /usage` 与 `agy models`）查询，插件不提取 OAuth 令牌、不直连 Google 私有接口，降低风控特征并保持原有展示效果。\nCloud Code 直连（含套餐等级）：直连上游接口，可实时刷新 Pro/Ultra/Free 套餐等级与降级提醒。',
+                'How quota and account models are queried.\nPure agy CLI (zero OAuth extract): runs only the official `agy` binary (`agy -p /usage`, `agy models`, and ACP session metadata for Pro/Ultra/Free tier) so the plugin never extracts OAuth tokens or calls Google private APIs directly.\nCloud Code direct: queries `daily-cloudcode-pa` directly for live Pro/Ultra/Free tier detection and downgrade alerts.',
+                '如何查询账号额度与可用模型。\n纯 agy 进程（零 OAuth 提取）：仅通过本机官方 `agy` 进程（`agy -p /usage`、`agy models` 及 ACP 会话元数据自动识别 Pro/Ultra/Free 等级）查询，插件不提取 OAuth 令牌、不直连 Google 私有接口。\nCloud Code 直连（含套餐等级）：直连上游接口，可实时刷新 Pro/Ultra/Free 套餐等级与降级提醒。',
               ),
               options: quotaQueryOptions(),
               value: status.cliOnlyQuota === true,
