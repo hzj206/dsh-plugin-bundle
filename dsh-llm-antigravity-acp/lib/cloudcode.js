@@ -219,6 +219,8 @@ export function createCloudCodeTransport(run, parentEnv = process.env) {
     };
 }
 async function refreshAccessToken(refreshToken, transport, env) {
+    let sawInvalidGrant = false;
+    let lastNetworkError;
     for (const client of OAUTH_CANDIDATE_CLIENTS) {
         const form = new URLSearchParams({
             client_id: client.id,
@@ -233,17 +235,29 @@ async function refreshAccessToken(refreshToken, transport, env) {
                 const expiresInSeconds = typeof body.expires_in === 'number' && Number.isFinite(body.expires_in) ? body.expires_in : undefined;
                 const nextRefresh = typeof body.refresh_token === 'string' && body.refresh_token.trim().length > 0 ? body.refresh_token.trim() : undefined;
                 return {
-                    accessToken: body.access_token,
-                    ...(expiresInSeconds !== undefined ? { expiresInSeconds } : {}),
-                    ...(nextRefresh !== undefined ? { refreshToken: nextRefresh } : {}),
+                    token: {
+                        accessToken: body.access_token,
+                        ...(expiresInSeconds !== undefined ? { expiresInSeconds } : {}),
+                        ...(nextRefresh !== undefined ? { refreshToken: nextRefresh } : {}),
+                    },
+                    invalidGrant: false,
                 };
             }
+            if (res.status === 400 && typeof body?.error === 'string' && /invalid_grant/i.test(body.error)) {
+                sawInvalidGrant = true;
+            }
+            else if (res.status === 0 || res.status >= 500) {
+                lastNetworkError = `HTTP ${String(res.status)}`;
+            }
         }
-        catch {
-            // Try next candidate OAuth client.
+        catch (error) {
+            lastNetworkError = error instanceof Error ? error.message : String(error);
         }
     }
-    return undefined;
+    return {
+        invalidGrant: sawInvalidGrant,
+        ...(lastNetworkError !== undefined ? { networkError: lastNetworkError } : {}),
+    };
 }
 /**
  * Normalize a raw `loadCodeAssist` tier id or name into a canonical tier.
@@ -970,13 +984,14 @@ export async function inspectCloudCodeAccount(options) {
     const unhealthyHosts = options.unhealthyHosts ?? new Map();
     const transport = options.transport ?? createCloudCodeTransport(options.runCommand);
     let accessToken = cred.accessToken;
+    let lastRefreshOutcome;
     const needsRefresh = accessToken.length === 0
         || (cred.expiryMs !== undefined && cred.expiryMs <= Date.now() + TOKEN_REFRESH_SKEW_MS);
     if (needsRefresh && cred.refreshToken !== undefined) {
-        const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env);
-        if (refreshed !== undefined) {
-            accessToken = refreshed.accessToken;
-            persistRefreshedCredentialFile(options.layout.appDir, refreshed, options.layout);
+        lastRefreshOutcome = await refreshAccessToken(cred.refreshToken, transport, options.env);
+        if (lastRefreshOutcome.token !== undefined) {
+            accessToken = lastRefreshOutcome.token.accessToken;
+            persistRefreshedCredentialFile(options.layout.appDir, lastRefreshOutcome.token, options.layout);
         }
     }
     if (accessToken.length === 0)
@@ -984,14 +999,17 @@ export async function inspectCloudCodeAccount(options) {
     let loadRes = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, unhealthyHosts, options.env, options.platform);
     // Retry once on 401 if a refresh token is available.
     if (loadRes.status === 401 && cred.refreshToken !== undefined) {
-        const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env);
-        if (refreshed !== undefined) {
-            accessToken = refreshed.accessToken;
-            persistRefreshedCredentialFile(options.layout.appDir, refreshed, options.layout);
+        lastRefreshOutcome = await refreshAccessToken(cred.refreshToken, transport, options.env);
+        if (lastRefreshOutcome.token !== undefined) {
+            accessToken = lastRefreshOutcome.token.accessToken;
+            persistRefreshedCredentialFile(options.layout.appDir, lastRefreshOutcome.token, options.layout);
             loadRes = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, unhealthyHosts, options.env, options.platform);
         }
     }
     if (loadRes.status === 401) {
+        if (lastRefreshOutcome?.networkError !== undefined && !lastRefreshOutcome.invalidGrant) {
+            throw new Error(`OAuth token refresh network error (token may still be valid): ${lastRefreshOutcome.networkError}`);
+        }
         throw new Error('Antigravity OAuth token expired or revoked (HTTP 401)');
     }
     if (loadRes.status === 403) {

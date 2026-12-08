@@ -184,6 +184,42 @@ export function isInteractiveAuthPrompt(text) {
     return /Authentication required\.\s*Please visit the URL to log in|Please visit the URL to log in:|Opening browser to authenticate|Open this link in a browser to log in with Google/i.test(text);
 }
 /**
+ * Inspect `agy`'s own `cli.log` tail after `agy -p` falls through to interactive
+ * OAuth login. `agy`'s `keyringAuth` has a hard-coded 10s timeout with zero
+ * retries and falls through to interactive OAuth on ANY network/TLS/EOF error
+ * during 1-hour `access_token` refresh, printing the exact same stderr prompt
+ * as a genuinely revoked `refresh_token`.
+ * @param logText - tail contents of `cli.log`.
+ * @returns `'invalid_grant'` for a confirmed revoked/expired refresh token,
+ * `'transient_network'` for a network/timeout hiccup, or `'unknown'`.
+ */
+export function classifyCliAuthPromptFromLog(logText) {
+    if (logText.length === 0)
+        return 'unknown';
+    if (/invalid_grant|saved token invalid|token has been expired or revoked|refresh token is not set|no refresh token available/i.test(logText)) {
+        return 'invalid_grant';
+    }
+    if (/keyringAuth:\s*timed out after|token refresh failed due to network error|token validation failed due to network error|context deadline exceeded|tls handshake timeout|oauth2\.googleapis\.com\/token":\s*(?:eof|unexpected eof)|connection reset|connection refused|i\/o timeout|no such host|proxyconnect|network is unreachable/i.test(logText)) {
+        return 'transient_network';
+    }
+    return 'unknown';
+}
+/**
+ * Whether an error string represents a genuine, permanent OAuth credential
+ * failure (revoked/missing login) rather than a transient network/proxy timeout
+ * while refreshing a 1-hour access token.
+ * @param text - diagnostic error string.
+ * @returns true only for permanent auth failures.
+ */
+export function isPermanentAuthErrorText(text) {
+    if (text.length === 0)
+        return false;
+    if (/timed out|timeout|deadline exceeded|network error|tls handshake|econnreset|econnrefused|proxyconnect|\beof\b|网络波动|网络超时|凭据未失效|稍后自动重试/i.test(text)) {
+        return false;
+    }
+    return /HTTP 401|\b401\b|invalid_grant|token has been expired or revoked|saved token invalid|revoked|unauthorized|authentication required|not logged in|please sign in|expired|凭据已失效/i.test(text);
+}
+/**
  * Scrub OAuth tokens, authorization codes, and keyring payloads before an error
  * string or stderr tail is surfaced to logs or RPC responses.
  * @param text - raw diagnostic string.

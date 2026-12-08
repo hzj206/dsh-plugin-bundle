@@ -13,8 +13,8 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { TierDowngradeAlert } from './account-health.ts'
 import { SYSTEM_ACCOUNT_ID, type AccountLayout } from './accounts.ts'
 import type { CatalogModel } from './catalog.ts'
@@ -30,9 +30,17 @@ import {
   type SubscriptionTier,
 } from './cloudcode.ts'
 import { EFFORTS, type Effort } from './config.ts'
-import { syncSlotCredentialMirror, type ReadCredentialOptions } from './credential.ts'
+import { cliHomeCredentialDir, slotHasLocalRefreshToken, syncSlotCredentialMirror, type ReadCredentialOptions } from './credential.ts'
 import { GPT_OSS_CONTEXT_WINDOW, UNLOCKED_CONTEXT_WINDOW, type CommandRunner } from './preflight.ts'
-import { isInteractiveAuthPrompt, nonInteractiveCliEnv, redactSecrets, Semaphore } from './util.ts'
+import {
+  classifyCliAuthPromptFromLog,
+  delay,
+  isInteractiveAuthPrompt,
+  isPermanentAuthErrorText,
+  nonInteractiveCliEnv,
+  redactSecrets,
+  Semaphore,
+} from './util.ts'
 
 /** One quota window. */
 export interface QuotaBucket {
@@ -419,6 +427,24 @@ const MAX_PERSISTED_CACHE_AGE_MS = 24 * 60 * 60_000
 const INFLIGHT_COALESCE_WINDOW_MS = 3_000
 /** Default maximum concurrent CLI quota probes across all accounts. */
 const DEFAULT_MAX_CLI_CONCURRENCY = 2
+/** Default backoff before retrying once when `agy -p /usage` hits a transient OAuth refresh timeout/EOF. */
+const DEFAULT_TRANSIENT_AUTH_RETRY_DELAY_MS = 1_500
+/** Minimum elapsed runtime matching `agy`'s hard-coded 10s `keyringAuth` timeout. */
+const KEYRING_TIMEOUT_ELAPSED_MS = 9_000
+
+/** Read the recent tail of `agy`'s `cli.log` written during the current invocation, if present. */
+function readRecentCliLogTail(layout: AccountLayout | undefined, sinceMs: number): string {
+  if (layout === undefined) return ''
+  const logPath = join(cliHomeCredentialDir(layout.homeDir), 'cli.log')
+  try {
+    const st = statSync(logPath)
+    if (!st.isFile() || st.size <= 0 || st.mtimeMs < sinceMs - 2_000) return ''
+    const raw = readFileSync(logPath, 'utf8')
+    return raw.length > 8_192 ? raw.slice(-8_192) : raw
+  } catch {
+    return ''
+  }
+}
 
 interface PersistedQuotaEntry {
   snapshot: QuotaSnapshot
@@ -430,6 +456,7 @@ interface QuotaReaderOptions {
   cacheFile?: string
   maxCliConcurrency?: number
   modelsTtlMs?: number
+  transientAuthRetryDelayMs?: number
 }
 
 /**
@@ -446,6 +473,7 @@ export class QuotaReader {
   private readonly cliSemaphore: Semaphore
   private readonly cacheFile: string | undefined
   private readonly modelsTtlMs: number
+  private readonly transientAuthRetryDelayMs: number
 
   /**
    * @param binary - returns the agy executable for CLI fallback.
@@ -467,6 +495,7 @@ export class QuotaReader {
   ) {
     this.cacheFile = options.cacheFile
     this.modelsTtlMs = Math.max(0, options.modelsTtlMs ?? DEFAULT_MODELS_TTL_MS)
+    this.transientAuthRetryDelayMs = Math.max(0, options.transientAuthRetryDelayMs ?? DEFAULT_TRANSIENT_AUTH_RETRY_DELAY_MS)
     this.cliSemaphore = new Semaphore(Math.max(1, options.maxCliConcurrency ?? DEFAULT_MAX_CLI_CONCURRENCY))
     this.loadDiskCache()
   }
@@ -720,7 +749,7 @@ export class QuotaReader {
         // so doubles upstream traffic, leaks Windows WinCred into backup slots,
         // and leaves behind extra `acp.log.<pid>` files.
         const message = redactSecrets(cloudError instanceof Error ? cloudError.message : String(cloudError))
-        const isAuth = /HTTP 401|HTTP 403|expired|revoked|forbidden/i.test(message)
+        const isAuth = isPermanentAuthErrorText(message) || /HTTP 403|forbidden/i.test(message)
         return this.recordError(accountId, {
           status: 'error',
           updatedAt: new Date().toISOString(),
@@ -733,6 +762,7 @@ export class QuotaReader {
     const binary = this.binary()
     if (binary === undefined) return { status: 'error', updatedAt: new Date().toISOString(), groups: [], error: 'agy binary not resolved yet' }
     if (layout !== undefined) syncSlotCredentialMirror(layout)
+    const hasLocalRefresh = layout !== undefined && slotHasLocalRefreshToken(layout)
     const previous = this.cached.get(accountId)?.snapshot
     const lastModelsAt = this.modelsFetchedAt.get(accountId) ?? 0
     const hasCachedModels = previous?.availableModels !== undefined && previous.availableModels.length > 0
@@ -747,7 +777,28 @@ export class QuotaReader {
       // Run `/usage` first and `models` sequentially afterwards so two `agy`
       // processes never race to refresh/write the same OAuth credential file,
       // and error paths (ToS/auth/offline) skip the extra `models` spawn.
-      const result = await this.run([binary, '-p', '/usage', '--output-format', 'json'], 45_000, probeEnv)
+      // `agy`'s `keyringAuth` has a hard 10s timeout with zero retries and falls
+      // through to an interactive login prompt on transient network EOF/TLS spikes;
+      // detect those via `cli.log` and retry once instead of falsely branding the
+      // account as permanently expired.
+      let result = { code: null as number | null, stdout: '', stderr: '' }
+      let runStartedAt = Date.now()
+      let elapsedMs = 0
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        runStartedAt = Date.now()
+        result = await this.run([binary, '-p', '/usage', '--output-format', 'json'], 45_000, probeEnv)
+        elapsedMs = Date.now() - runStartedAt
+        if (result.code === 0) break
+        const attemptErr = [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join('\n')
+        if (!isInteractiveAuthPrompt(attemptErr)) break
+        const logCause = classifyCliAuthPromptFromLog(readRecentCliLogTail(layout, runStartedAt))
+        if (logCause === 'invalid_grant') break
+        if (attempt === 0 && (logCause === 'transient_network' || hasLocalRefresh)) {
+          if (this.transientAuthRetryDelayMs > 0) await delay(this.transientAuthRetryDelayMs)
+          continue
+        }
+        break
+      }
       const combinedErrorText = (): string => {
         const parts: string[] = []
         if (result.stderr.trim().length > 0) parts.push(result.stderr.trim())
@@ -757,6 +808,17 @@ export class QuotaReader {
       if (result.code !== 0) {
         const rawErr = combinedErrorText() || `agy /usage exited with code ${String(result.code)}`
         if (isInteractiveAuthPrompt(rawErr)) {
+          const logCause = classifyCliAuthPromptFromLog(readRecentCliLogTail(layout, runStartedAt))
+          const isTransientRefresh = logCause === 'transient_network'
+            || (logCause !== 'invalid_grant' && hasLocalRefresh && elapsedMs >= KEYRING_TIMEOUT_ELAPSED_MS)
+          if (isTransientRefresh) {
+            return this.recordError(accountId, {
+              status: 'error',
+              updatedAt: new Date().toISOString(),
+              groups: previous?.groups ?? [],
+              error: 'OAuth 令牌刷新因网络超时或代理波动暂时失败（凭据未失效，稍后自动重试）。',
+            }, false)
+          }
           return this.recordError(accountId, {
             status: 'error',
             updatedAt: new Date().toISOString(),
@@ -787,7 +849,7 @@ export class QuotaReader {
             ...(verify.verificationUrl !== undefined ? { verificationUrl: verify.verificationUrl } : {}),
           }, true)
         }
-        const isAuth = /HTTP 401|\b401\b|expired|revoked|unauthorized|invalid_grant|authentication required|not logged in|please sign in/i.test(safeErr)
+        const isAuth = isPermanentAuthErrorText(safeErr)
         return this.recordError(accountId, {
           status: 'error',
           updatedAt: new Date().toISOString(),
@@ -795,6 +857,8 @@ export class QuotaReader {
           error: safeErr.slice(0, 400),
         }, isAuth)
       }
+      // Mirror freshly refreshed 1h access_token back into `<appDir>` so `agy acp` reuses it directly.
+      if (layout !== undefined) syncSlotCredentialMirror(layout)
       const rawGroups = parseUsage(result.stdout)
       const modelsResult = shouldFetchModels
         ? await this.run([binary, 'models'], 30_000, probeEnv).catch(() => undefined)
@@ -857,7 +921,7 @@ export class QuotaReader {
           ...(verify.verificationUrl !== undefined ? { verificationUrl: verify.verificationUrl } : {}),
         }, true)
       }
-      const isAuth = /HTTP 401|\b401\b|expired|revoked|unauthorized|invalid_grant|authentication required|not logged in|please sign in/i.test(message)
+      const isAuth = isPermanentAuthErrorText(message)
       return this.recordError(accountId, {
         status: 'error',
         updatedAt: new Date().toISOString(),

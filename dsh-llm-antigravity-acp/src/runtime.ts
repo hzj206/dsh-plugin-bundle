@@ -37,7 +37,7 @@ import { ModelCatalog, intersectVisible, isListedModel, nearestEffort, type Avai
 import { isTosSuspensionText, isVerificationText, parseAcpTierMeta, type CloudCodeTransport, type SubscriptionTier } from './cloudcode.ts'
 import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS, type AccountProfile, type Config, type DegradeAction, type Effort, type EngineMode } from './config.ts'
 import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice, type NativePermissionDenial, type ParkedCall } from './conversation.ts'
-import { readStoredCredentialFileRaw, readStoredCredentialRaw, unlockAccountKeychain, writeSlotCredentialFile, type ReadCredentialOptions } from './credential.ts'
+import { latestSlotTokenState, readStoredCredentialFileRaw, readStoredCredentialRaw, unlockAccountKeychain, writeSlotCredentialFile, type ReadCredentialOptions } from './credential.ts'
 import {
   AGENT_TOOL_PREFIX, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest,
   renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES,
@@ -70,7 +70,7 @@ import {
   type UsageStatsRequest,
   type UsageStatsSnapshot,
 } from './usage-stats.ts'
-import { delay, digest, KeyedMutex, nonInteractiveCliEnv, redactSecrets } from './util.ts'
+import { delay, digest, isPermanentAuthErrorText, KeyedMutex, nonInteractiveCliEnv, redactSecrets } from './util.ts'
 import { parseImportedCredential, parseOAuthBlob, readWindowsCredential, writeWindowsCredential } from './wincred.ts'
 
 // The tool-bridge helpers stay importable from this module for existing consumers.
@@ -778,7 +778,7 @@ export class AntigravityRuntime implements AccountAdmin {
     } else if (
       snapshot.tosSuspended !== true
       && typeof snapshot.error === 'string'
-      && /HTTP 401|\b401\b|expired|revoked|unauthorized|invalid_grant|authentication required|not logged in/i.test(snapshot.error)
+      && isPermanentAuthErrorText(snapshot.error)
     ) {
       slot.authError = snapshot.error
       this.health?.recordAuthError(slot.layout.id, {
@@ -999,6 +999,24 @@ export class AntigravityRuntime implements AccountAdmin {
       if (this.disposed || this.identityEpoch !== epoch) return
       slot.email = identity.email
       slot.hasRefreshToken = identity.hasRefreshToken
+      // Auto-heal stale `authError` records when the slot's local token file has
+      // already been refreshed cleanly (either written after `authErrorAt` or
+      // holding a currently valid future `access_token` expiry alongside a refresh_token).
+      const healthRec = this.health.get(slot.layout.id)
+      if (healthRec?.authError !== undefined) {
+        const tokenState = latestSlotTokenState(slot.layout)
+        const errAtMs = healthRec.authErrorAt !== undefined ? Date.parse(healthRec.authErrorAt) : NaN
+        const refreshedAfterErr = tokenState !== undefined
+          && tokenState.hasRefreshToken
+          && (
+            (Number.isFinite(errAtMs) && tokenState.mtimeMs > errAtMs + 1_000)
+            || (tokenState.expiryMs !== undefined && tokenState.expiryMs > Date.now() + 60_000)
+          )
+        if (refreshedAfterErr) {
+          slot.authError = undefined
+          this.health.clearAuthError(slot.layout.id)
+        }
+      }
       // Anti-risk hygiene: never auto-probe disabled or ToS-suspended accounts in the background.
       // Only fetch Cloud Code quota when explicitly requested (`fetchQuota = true`) for active accounts;
       // QuotaReader's TTL + error-backoff cache ensures rapid polls (e.g. during sign-in) incur zero upstream storm.

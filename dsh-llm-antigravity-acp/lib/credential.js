@@ -81,8 +81,52 @@ export function writeSlotCredentialFile(layout, rawJson, keepBackup = true) {
     }
 }
 /**
- * Ensure the two isolated token locations (`<appDir>/antigravity-oauth-token`
- * used by `agy acp` and `<homeDir>/.gemini/antigravity-cli/antigravity-oauth-token`
+ * Inspect local `antigravity-oauth-token` files for one slot without touching
+ * OS keychains or spawning any subprocess.
+ * @param layout - account credential layout.
+ * @returns latest valid token metadata, or `undefined` when no valid local token file exists.
+ */
+export function latestSlotTokenState(layout) {
+    const files = [credentialFilePath(layout.appDir)];
+    const cliFile = credentialFilePath(cliHomeCredentialDir(layout.homeDir));
+    if (cliFile !== files[0])
+        files.push(cliFile);
+    let best;
+    for (const file of files) {
+        try {
+            const st = statSync(file);
+            if (st.size <= 0)
+                continue;
+            const raw = readFileSync(file, 'utf8');
+            const parsed = parseOAuthBlob(raw);
+            if (parsed === undefined)
+                continue;
+            const candidate = {
+                hasRefreshToken: parsed.hasRefreshToken,
+                mtimeMs: st.mtimeMs,
+                ...(parsed.expiryMs !== undefined && Number.isFinite(parsed.expiryMs) ? { expiryMs: parsed.expiryMs } : {}),
+                ...(parsed.email !== undefined ? { email: parsed.email } : {}),
+            };
+            if (best === undefined || candidate.mtimeMs > best.mtimeMs)
+                best = candidate;
+        }
+        catch {
+            // Missing or unreadable candidate file.
+        }
+    }
+    return best;
+}
+/**
+ * Whether one slot holds a validated local OAuth `refresh_token` file on disk.
+ * @param layout - account credential layout.
+ * @returns true when a permanent `refresh_token` is present locally.
+ */
+export function slotHasLocalRefreshToken(layout) {
+    return latestSlotTokenState(layout)?.hasRefreshToken === true;
+}
+/**
+ * Ensure the two token locations (`<appDir>/antigravity-oauth-token` used by
+ * `agy acp` and `<homeDir>/.gemini/antigravity-cli/antigravity-oauth-token`
  * used by `agy -p /usage` and `agy models`) hold the newer validated credential
  * blob. Refuses to overwrite a valid credential with a malformed blob, a blob
  * missing `refresh_token`, or a blob belonging to a different email address.
@@ -90,8 +134,6 @@ export function writeSlotCredentialFile(layout, rawJson, keepBackup = true) {
  * @returns true when a mirror copy was updated.
  */
 export function syncSlotCredentialMirror(layout) {
-    if (layout.system)
-        return false;
     const appDir = layout.appDir;
     const cliDir = cliHomeCredentialDir(layout.homeDir);
     const appFile = credentialFilePath(appDir);

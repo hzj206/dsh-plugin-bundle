@@ -4,15 +4,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
+import { AccountHealthStore } from '../lib/account-health.js'
 import { buildLayouts } from '../lib/accounts.js'
 import { parseAcpTierMeta } from '../lib/cloudcode.js'
-import { cliHomeCredentialDir, credentialFilePath, syncSlotCredentialMirror, writeStoredCredentialFile } from '../lib/credential.js'
+import { cliHomeCredentialDir, credentialFilePath, syncSlotCredentialMirror, writeSlotCredentialFile, writeStoredCredentialFile } from '../lib/credential.js'
 import { runWindowsHiddenCommand } from '../lib/index.js'
 import { pruneOldAcpLogs } from '../lib/preflight.js'
 import { QuotaReader } from '../lib/quota.js'
 import { AntigravityRemote } from '../lib/remote.js'
 import { AntigravityRuntime } from '../lib/runtime.js'
-import { delay, isInteractiveAuthPrompt, nonInteractiveCliEnv, redactSecrets } from '../lib/util.js'
+import { classifyCliAuthPromptFromLog, delay, isInteractiveAuthPrompt, isPermanentAuthErrorText, nonInteractiveCliEnv, redactSecrets } from '../lib/util.js'
 import { readWindowsCredential } from '../lib/wincred.js'
 
 function makeTokenJson(email, accessToken = 'ya29.test-access-token-123456', refreshToken = '1//test-refresh-token-123456') {
@@ -395,4 +396,124 @@ test('parseAcpTierMeta and QuotaReader.updateSubscription surface PRO/ULTRA/FREE
   const reloaded = new QuotaReader(() => '/fake/agy', async () => ({ code: 0, stdout: '', stderr: '' }), 300_000, undefined, 60_000, 300_000, { cacheFile })
   assert.equal(reloaded.peekFor('acc-pro')?.subscriptionTier, 'PRO')
   assert.equal(reloaded.peekFor('acc-pro')?.subscriptionName, 'Google AI Pro')
+})
+
+test('classifyCliAuthPromptFromLog and isPermanentAuthErrorText separate 10s keyringAuth timeout / network EOF from real invalid_grant revocation', () => {
+  assert.equal(
+    classifyCliAuthPromptFromLog('W1208 13:11:25 keyring.go:111] keyringAuth: timed out after 10s, skipping keyring auth\nI1208 Print mode: triggering interactive OAuth'),
+    'transient_network',
+  )
+  assert.equal(
+    classifyCliAuthPromptFromLog('W1207 17:51:57 browser.go:256] token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF\nW1207 keyring.go:74] keyringAuth: token validation failed due to network error (token may still be valid)'),
+    'transient_network',
+  )
+  assert.equal(
+    classifyCliAuthPromptFromLog('W1123 01:57:07 browser.go:258] token refresh failed: oauth2: "invalid_grant" "Token has been expired or revoked."\nI1123 keyring.go:76] keyringAuth: saved token invalid'),
+    'invalid_grant',
+  )
+  assert.equal(classifyCliAuthPromptFromLog(''), 'unknown')
+
+  assert.equal(isPermanentAuthErrorText('OAuth 令牌刷新因网络超时或代理波动暂时失败（凭据未失效，稍后自动重试）。'), false)
+  assert.equal(isPermanentAuthErrorText('OAuth token refresh network error (token may still be valid): EOF'), false)
+  assert.equal(isPermanentAuthErrorText('Post "https://oauth2.googleapis.com/token": context deadline exceeded'), false)
+  assert.equal(isPermanentAuthErrorText('Authentication required: 该账号登录凭据已失效或尚未登录'), true)
+  assert.equal(isPermanentAuthErrorText('oauth2: "invalid_grant" "Token has been expired or revoked."'), true)
+  assert.equal(isPermanentAuthErrorText('Antigravity OAuth token expired or revoked (HTTP 401)'), true)
+})
+
+test('v0.6.7: transient keyringAuth 10s timeout auto-retries seamlessly, persistent network EOF never locks account as authError, real invalid_grant marks authError, and fresh tokens auto-heal stale authError', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-v067-refresh-'))
+  const fakeAgy = join(home, 'agy.exe')
+  writeFileSync(fakeAgy, 'fake')
+  const accounts = [
+    { id: 'acc-flaky', displayName: 'Flaky', home: '', enabled: true, env: {}, contextWindow: 0, visibleModels: [], priority: 1, weight: 1 },
+    { id: 'acc-offline', displayName: 'Offline', home: '', enabled: true, env: {}, contextWindow: 0, visibleModels: [], priority: 2, weight: 1 },
+    { id: 'acc-revoked', displayName: 'Revoked', home: '', enabled: true, env: {}, contextWindow: 0, visibleModels: [], priority: 3, weight: 1 },
+    { id: 'acc-heal', displayName: 'AutoHeal', home: '', enabled: true, env: {}, contextWindow: 0, visibleModels: [], priority: 4, weight: 1 },
+  ]
+  const layouts = buildLayouts({ home, accounts })
+  for (const l of layouts) {
+    mkdirSync(l.appDir, { recursive: true })
+    writeSlotCredentialFile(l, makeTokenJson(`${l.id}@example.com`), false)
+  }
+
+  // Pre-seed a stale false-positive authError on acc-heal (older than its valid future token file)
+  const primaryHome = layouts[0].geminiDir
+  const health = new AccountHealthStore(join(primaryHome, 'account-health.json'))
+  health.recordAuthError('acc-heal', { email: 'acc-heal@example.com', error: 'Authentication required: stale timeout' })
+
+  const attempts = new Map()
+  const writeCliLog = (layout, line) => {
+    const dir = cliHomeCredentialDir(layout.homeDir)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'cli.log'), `${line}\n`, 'utf8')
+  }
+
+  const runtime = new AntigravityRuntime({
+    platform: 'win32',
+    config: {
+      provider: 'antigravity', displayName: 'Antigravity', command: fakeAgy, home,
+      accounts, configVersion: 2, visibleModels: [], contextWindow: 0, defaultEffort: 'high',
+      autoPatch: false, patchScript: '', maxLiveSessions: 4, idleSessionTtlMs: 600_000,
+      parkSettleMs: 50, coldSwitchSettleMs: 0, keepAliveMs: 5_000, relayAfterMs: 85_000,
+      longDecodeContinuations: 3, warmup: false, quotaTtlMs: 300_000, degradeAction: 'truncation',
+      engineMode: 'bridge', cliOnlyQuota: true,
+    },
+    spawnAcp: () => { throw new Error('ACP should not spawn') },
+    runCommand: async (argv, _timeout, env) => {
+      if (argv.includes('/usage')) {
+        const matchLayout = layouts.find(l => l.homeDir === env?.USERPROFILE)
+        const id = matchLayout?.id ?? 'unknown'
+        const n = (attempts.get(id) ?? 0) + 1
+        attempts.set(id, n)
+        if (id === 'acc-flaky' && n === 1) {
+          writeCliLog(matchLayout, 'W1208 keyring.go:111] keyringAuth: timed out after 10s, skipping keyring auth')
+          return { code: 1, stdout: '', stderr: 'Authentication required. Please visit the URL to log in:\n  https://accounts.google.com/o/oauth2/auth' }
+        }
+        if (id === 'acc-offline') {
+          writeCliLog(matchLayout, 'W1208 browser.go:256] token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF')
+          return { code: 1, stdout: '', stderr: 'Authentication required. Please visit the URL to log in:\n  https://accounts.google.com/o/oauth2/auth' }
+        }
+        if (id === 'acc-revoked') {
+          writeCliLog(matchLayout, 'W1208 browser.go:258] token refresh failed: oauth2: "invalid_grant" "Token has been expired or revoked."')
+          return { code: 1, stdout: '', stderr: 'Authentication required. Please visit the URL to log in:\n  https://accounts.google.com/o/oauth2/auth' }
+        }
+        return { code: 0, stdout: makeUsageJson(0.88, 0.92), stderr: '' }
+      }
+      if (argv[1] === 'models') return { code: 0, stdout: SAMPLE_MODELS_TXT, stderr: '' }
+      return { code: 0, stdout: '1.5.18', stderr: '' }
+    },
+    readImage: async () => undefined,
+    canReadImages: () => false,
+    log: { info: () => undefined, warn: () => undefined },
+    onModelsChanged: () => undefined,
+  })
+
+  try {
+    // 1. Stale authError on acc-heal is auto-healed on refreshAccountEmails because its local token has a valid future expiry
+    await runtime.refreshAccountEmails(false)
+    assert.equal(runtime.accounts().find(a => a.id === 'acc-heal')?.authError, undefined, 'valid local token must auto-heal stale authError')
+
+    // 2. acc-flaky hits 10s keyringAuth timeout on attempt 1 -> auto-retries and succeeds with ZERO authError!
+    const flakySnap = await runtime.quotaFor('acc-flaky', true)
+    assert.equal(flakySnap.status, 'ok')
+    assert.equal(attempts.get('acc-flaky'), 2, 'transient 10s timeout must auto-retry once and succeed')
+    assert.equal(runtime.accounts().find(a => a.id === 'acc-flaky')?.authError, undefined)
+
+    // 3. acc-offline hits network EOF on both attempts -> returns transient error and NEVER records permanent authError!
+    const offlineSnap = await runtime.quotaFor('acc-offline', true)
+    assert.equal(offlineSnap.status, 'error')
+    assert.match(offlineSnap.error ?? '', /网络超时|代理波动|凭据未失效/)
+    assert.equal(attempts.get('acc-offline'), 2)
+    assert.equal(runtime.accounts().find(a => a.id === 'acc-offline')?.authError, undefined, 'network EOF must NEVER lock account as authError')
+
+    // 4. acc-revoked logs genuine invalid_grant -> fails fast (1 attempt, no wasted retry) and DOES record authError!
+    const revokedSnap = await runtime.quotaFor('acc-revoked', true)
+    assert.equal(revokedSnap.status, 'error')
+    assert.match(revokedSnap.error ?? '', /Authentication required/)
+    assert.equal(attempts.get('acc-revoked'), 1, 'confirmed invalid_grant must not waste a retry')
+    assert.match(runtime.accounts().find(a => a.id === 'acc-revoked')?.authError ?? '', /Authentication required/)
+  } finally {
+    await runtime.dispose()
+  }
 })
