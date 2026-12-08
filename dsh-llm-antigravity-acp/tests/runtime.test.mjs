@@ -824,6 +824,112 @@ test('permission gate accepts agy 1.5.8 name-only MCP calls while rejecting unof
   }
 })
 
+test('permission gate routes agy generic call_mcp_tool dispatcher via its ServerName/ToolName args instead of rejecting "unknown MCP server (none)"', async () => {
+  const options = [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }]
+  const makeState = (reportedToolCalls, overrides = {}) => ({
+    sessionId: 's1',
+    tenantKey: 't1',
+    turnLive: true,
+    engineMode: 'bridge',
+    reportedToolCalls,
+    advertisedToolNames: new Set(['bash', 'web_fetch']),
+    ...overrides,
+  })
+  const warnings = []
+  const port = { hasHandshake: () => true, warn: m => warnings.push(m) }
+
+  // agy >= 1.5.18 reports `name: "call_mcp_tool"` and carries the target in its
+  // raw arguments (ServerName + ToolName), never in `_meta`. Before the fix the
+  // gate saw serverName = undefined and refused "unknown MCP server (none)".
+  for (const engineMode of ['bridge', 'native']) {
+    const reported = new Map()
+    assert.equal(recordReportedToolCall({ reportedToolCalls: reported }, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cm_1',
+      name: 'call_mcp_tool',
+      kind: 'other',
+      title: 'call_mcp_tool',
+      rawInput: { ServerName: 'dsh', ToolName: 'bash', arguments: { command: 'pwd' } },
+    }), 'created')
+    const outcome = answerPermission(makeState(reported, { engineMode }), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'cm_1', name: 'call_mcp_tool', kind: 'other', rawInput: { ServerName: 'dsh', ToolName: 'bash', arguments: { command: 'pwd' } } },
+      options,
+    }, port)
+    assert.deepEqual(outcome, { outcome: 'selected', optionId: 'allow' }, `call_mcp_tool must route to dsh/bash in ${engineMode} mode`)
+  }
+
+  // Lower-camel / snake variants of the arg keys are accepted, and an `mcp_dsh_`
+  // prefixed ToolName is stripped back to the advertised raw name.
+  {
+    const reported = new Map()
+    recordReportedToolCall({ reportedToolCalls: reported }, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cm_2',
+      name: 'call_mcp_tool',
+      kind: 'other',
+      rawInput: { serverName: 'dsh', toolName: 'mcp_dsh_web_fetch' },
+    })
+    assert.deepEqual(answerPermission(makeState(reported), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'cm_2', name: 'call_mcp_tool', kind: 'other', rawInput: { serverName: 'dsh', toolName: 'mcp_dsh_web_fetch' } },
+      options,
+    }, port), { outcome: 'selected', optionId: 'allow' })
+  }
+
+  // A tool the session does not advertise is still refused.
+  {
+    const reported = new Map()
+    recordReportedToolCall({ reportedToolCalls: reported }, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cm_3',
+      name: 'call_mcp_tool',
+      kind: 'other',
+      rawInput: { ServerName: 'dsh', ToolName: 'not_a_tool' },
+    })
+    assert.deepEqual(answerPermission(makeState(reported), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'cm_3', name: 'call_mcp_tool', kind: 'other', rawInput: { ServerName: 'dsh', ToolName: 'not_a_tool' } },
+      options,
+    }, port), { outcome: 'selected', optionId: 'deny' })
+  }
+
+  // A `call_mcp_tool` targeting a server other than the dsh bridge is refused.
+  {
+    const reported = new Map()
+    recordReportedToolCall({ reportedToolCalls: reported }, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cm_4',
+      name: 'call_mcp_tool',
+      kind: 'other',
+      rawInput: { ServerName: 'dbx', ToolName: 'dbx_query' },
+    })
+    assert.deepEqual(answerPermission(makeState(reported), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'cm_4', name: 'call_mcp_tool', kind: 'other', rawInput: { ServerName: 'dbx', ToolName: 'dbx_query' } },
+      options,
+    }, port), { outcome: 'selected', optionId: 'deny' })
+  }
+
+  // Contradictory identity across sources (explicit _meta vs call_mcp_tool args) is refused.
+  {
+    const reported = new Map()
+    recordReportedToolCall({ reportedToolCalls: reported }, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cm_5',
+      name: 'call_mcp_tool',
+      kind: 'other',
+      mcpServerName: 'dsh',
+      rawInput: { ServerName: 'dbx', ToolName: 'bash' },
+    })
+    assert.deepEqual(answerPermission(makeState(reported), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'cm_5', name: 'call_mcp_tool', kind: 'other' },
+      options,
+    }, port), { outcome: 'selected', optionId: 'deny' })
+  }
+})
+
 test('the permission gate binds the loading probe to a handshake and keeps identities across updates', async () => {
   const { adapter } = makeRuntime()
   const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S31', tools: [bash, read] }

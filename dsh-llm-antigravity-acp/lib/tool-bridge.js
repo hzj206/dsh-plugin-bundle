@@ -15,6 +15,14 @@ import { AWAIT_TOOL_NAME, CALL_TOOL_NAME } from './conversation.js';
 import { AGENT_TOOL_PREFIX, cloakProse, MCP_SERVER_NAME } from './history.js';
 import { digest } from './util.js';
 /**
+ * agy's built-in generic MCP dispatcher tool. Instead of exposing every MCP
+ * tool as `mcp_<server>_<tool>`, `agy` (>= 1.5.18, especially with deferred
+ * tool loading) sometimes routes an MCP invocation through this single tool and
+ * carries the target in its raw arguments (`ServerName` + `ToolName`) rather
+ * than in `_meta`. The permission gate must recognize it as an MCP call.
+ */
+export const CALL_MCP_TOOL_NAME = 'call_mcp_tool';
+/**
  * DSH built-in filesystem, shell, job, and MCP-resource tools that duplicate
  * Antigravity's own native workspace tools and are filtered out in `native` mode.
  */
@@ -59,9 +67,34 @@ function parseAgentMcpName(name) {
     return toolName.length > 0 ? { serverName: MCP_SERVER_NAME, toolName } : undefined;
 }
 /**
- * Extract structured MCP tool identity from explicit metadata fields or the
- * agent's protocol tool `name` (`mcp_dsh_<tool>`), flagging contradictions
- * between the two. `title` and `rawInput` are deliberately never consulted.
+ * Parse agy's generic `call_mcp_tool` raw arguments for the MCP target
+ * identity. `call_mcp_tool` declares `ServerName` and `ToolName` (JSON keys)
+ * at the top level of its arguments; be liberal and accept the common
+ * lower-camel and snake variants too.
+ * @param rawInput - the tool call's raw argument object.
+ * @returns the target server/tool names when present.
+ */
+function extractCallMcpToolIdentity(rawInput) {
+    if (rawInput === null || typeof rawInput !== 'object' || Array.isArray(rawInput))
+        return {};
+    const rec = rawInput;
+    const serverName = nonEmpty(rec.ServerName) ?? nonEmpty(rec.serverName) ?? nonEmpty(rec.mcpServerName) ?? nonEmpty(rec.server);
+    let toolName = nonEmpty(rec.ToolName) ?? nonEmpty(rec.toolName) ?? nonEmpty(rec.mcpToolName) ?? nonEmpty(rec.tool) ?? nonEmpty(rec.name);
+    // A tool name carried with the `mcp_dsh_` prefix still identifies the raw
+    // tool this session advertises, so strip it before the allowlist check.
+    if (toolName !== undefined && toolName.startsWith(AGENT_TOOL_PREFIX))
+        toolName = toolName.slice(AGENT_TOOL_PREFIX.length);
+    return {
+        ...(serverName !== undefined ? { serverName } : {}),
+        ...(toolName !== undefined ? { toolName } : {}),
+    };
+}
+/**
+ * Extract structured MCP tool identity from explicit metadata fields, the
+ * agent's protocol tool `name` (`mcp_dsh_<tool>`), or — for agy's generic
+ * `call_mcp_tool` dispatcher — its raw `ServerName`/`ToolName` arguments.
+ * Contradictions across any of these sources are flagged. `title` is
+ * deliberately never consulted.
  */
 function extractMcpIdentity(carrier) {
     const meta = carrier?._meta;
@@ -70,10 +103,15 @@ function extractMcpIdentity(carrier) {
     const name = nonEmpty(carrier?.name) ?? nonEmpty(meta?.name);
     // agy >= 1.5.8 reports `name: "mcp_dsh_<tool>"` without `mcpServerName`/`mcpToolName` or `_meta`.
     const parsed = parseAgentMcpName(name);
-    const conflict = (parsed !== undefined && explicitServer !== undefined && explicitServer !== parsed.serverName)
-        || (parsed !== undefined && explicitTool !== undefined && explicitTool !== parsed.toolName);
-    const serverName = explicitServer ?? parsed?.serverName;
-    const toolName = explicitTool ?? parsed?.toolName;
+    // agy's generic `call_mcp_tool` dispatcher carries the target in its raw
+    // arguments (`ServerName`/`ToolName`) instead of any metadata field.
+    const callArgs = name === CALL_MCP_TOOL_NAME ? extractCallMcpToolIdentity(carrier?.rawInput) : undefined;
+    const servers = [explicitServer, parsed?.serverName, callArgs?.serverName].filter((v) => v !== undefined);
+    const tools = [explicitTool, parsed?.toolName, callArgs?.toolName].filter((v) => v !== undefined);
+    const conflict = (servers.length > 1 && !servers.every(v => v === servers[0]))
+        || (tools.length > 1 && !tools.every(v => v === tools[0]));
+    const serverName = servers[0];
+    const toolName = tools[0];
     return {
         ...(serverName !== undefined ? { serverName } : {}),
         ...(toolName !== undefined ? { toolName } : {}),
@@ -375,6 +413,7 @@ export function answerPermission(state, request, port) {
         const isMcp = reported?.serverName !== undefined
             || claimed.serverName !== undefined
             || nonEmpty(request.toolCall?.mcpToolName) !== undefined
+            || (request.toolCall?.name ?? reported?.name ?? '') === CALL_MCP_TOOL_NAME
             || (request.toolCall?.name ?? reported?.name ?? '').startsWith('mcp_')
             || (request.toolCall?.title ?? reported?.title ?? '').startsWith('mcp_');
         if (!isProbe && !isMcp) {
