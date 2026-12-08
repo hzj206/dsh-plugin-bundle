@@ -115,11 +115,16 @@ function parseAgentMcpName(name: string | undefined): { serverName: string; tool
 function extractCallMcpToolIdentity(rawInput: unknown): { serverName?: string; toolName?: string } {
   if (rawInput === null || typeof rawInput !== 'object' || Array.isArray(rawInput)) return {}
   const rec = rawInput as Record<string, unknown>
-  const serverName = nonEmpty(rec.ServerName) ?? nonEmpty(rec.serverName) ?? nonEmpty(rec.mcpServerName) ?? nonEmpty(rec.server)
+  let serverName = nonEmpty(rec.ServerName) ?? nonEmpty(rec.serverName) ?? nonEmpty(rec.mcpServerName) ?? nonEmpty(rec.server)
   let toolName = nonEmpty(rec.ToolName) ?? nonEmpty(rec.toolName) ?? nonEmpty(rec.mcpToolName) ?? nonEmpty(rec.tool) ?? nonEmpty(rec.name)
   // A tool name carried with the `mcp_dsh_` prefix still identifies the raw
   // tool this session advertises, so strip it before the allowlist check.
   if (toolName !== undefined && toolName.startsWith(AGENT_TOOL_PREFIX)) toolName = toolName.slice(AGENT_TOOL_PREFIX.length)
+  // `call_mcp_tool`'s schema makes `ServerName` required, so when a run omits it
+  // the dispatch can only be reaching this session's own bridge (the sole MCP
+  // server mounted on `agy` here): resolve it to the bridge name rather than
+  // rejecting a legitimate call. The tool-name allowlist is still enforced.
+  if (serverName === undefined && toolName !== undefined) serverName = MCP_SERVER_NAME
   return {
     ...(serverName !== undefined ? { serverName } : {}),
     ...(toolName !== undefined ? { toolName } : {}),

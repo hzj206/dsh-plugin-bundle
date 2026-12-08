@@ -877,6 +877,25 @@ test('permission gate routes agy generic call_mcp_tool dispatcher via its Server
     }, port), { outcome: 'selected', optionId: 'allow' })
   }
 
+  // A `call_mcp_tool` that omits `ServerName` entirely (agy's schema marks it
+  // required, but tolerate the variance) resolves to the bridge and still
+  // enforces the tool-name allowlist.
+  {
+    const reported = new Map()
+    recordReportedToolCall({ reportedToolCalls: reported }, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cm_noSrv',
+      name: 'call_mcp_tool',
+      kind: 'other',
+      rawInput: { ToolName: 'bash' },
+    })
+    assert.deepEqual(answerPermission(makeState(reported), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'cm_noSrv', name: 'call_mcp_tool', kind: 'other', rawInput: { ToolName: 'bash' } },
+      options,
+    }, port), { outcome: 'selected', optionId: 'allow' })
+  }
+
   // A tool the session does not advertise is still refused.
   {
     const reported = new Map()
