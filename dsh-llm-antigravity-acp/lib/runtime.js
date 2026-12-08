@@ -1946,6 +1946,7 @@ export class AntigravityRuntime {
         conv.engineMode = engineMode;
         conv.promptCloak = promptCloak;
         conv.sessionCwd = effectiveCwd;
+        syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir);
         const mount = this.mountConversationBridge(conv, slot, engineMode, promptCloak, system, activeSchemas);
         this.pool.touch(slot.layout.id);
         try {
@@ -1955,6 +1956,11 @@ export class AntigravityRuntime {
                 mcpServers: mount.mcpServers,
                 _meta: { antigravity: { systemPrompt: { append: mount.systemAppend } } },
             }, mount.listener, 60_000);
+            const modelOption = result.configOptions?.find(o => o.category === 'model' || o.id === 'model');
+            if (modelOption?.options !== undefined && modelOption.options.length === 0 && (result.models?.availableModels?.length ?? 0) === 0) {
+                void proc.closeSession(result.sessionId || persisted.acpSessionId).catch(() => undefined);
+                throw new LlmError(labeled('TRANSPORT', 'Antigravity loaded the ACP session with an empty model catalog (likely a transient upstream timeout).'), 'TRANSPORT');
+            }
             conv.sessionId = result.sessionId || persisted.acpSessionId;
             conv.process = proc;
             conv.engineMode = engineMode;
@@ -2328,6 +2334,11 @@ export class AntigravityRuntime {
                 mcpServers: mount.mcpServers,
                 _meta: { antigravity: { systemPrompt: { append: mount.systemAppend } } },
             }, mount.listener, 120_000);
+            const modelOption = result.configOptions?.find(o => o.category === 'model' || o.id === 'model');
+            if (modelOption?.options !== undefined && modelOption.options.length === 0 && (result.models?.availableModels?.length ?? 0) === 0) {
+                void proc.closeSession(result.sessionId).catch(() => undefined);
+                throw new LlmError(labeled('TRANSPORT', 'Antigravity initialized the ACP session with an empty model catalog (likely a transient upstream timeout); retrying with a fresh session.'), 'TRANSPORT');
+            }
             conv.sessionId = result.sessionId;
             conv.process = proc;
             conv.engineMode = engineMode;
@@ -2382,10 +2393,18 @@ export class AntigravityRuntime {
         if (!this.servesModel(conv.accountId, model)) {
             throw new LlmError(labeled('UNKNOWN_MODEL', `Antigravity account "${conv.accountId ?? 'auto'}" is not allowed to serve model "${model}".`), 'UNKNOWN_MODEL');
         }
-        return applyModelAndEffort(conv, proc, model, effort, {
-            selectableEfforts: id => this.catalog.effortsFor(id),
-            fail: mapError,
-        });
+        try {
+            return await applyModelAndEffort(conv, proc, model, effort, {
+                selectableEfforts: id => this.catalog.effortsFor(id),
+                fail: mapError,
+            });
+        }
+        catch (error) {
+            if (error instanceof LlmError && error.code === 'TRANSPORT' && /empty model catalog/i.test(error.message)) {
+                await this.resetSession(conv);
+            }
+            throw error;
+        }
     }
     async resetSession(conv, keepPersisted = false) {
         if (!keepPersisted)
@@ -2937,7 +2956,18 @@ export class AntigravityRuntime {
         if (request.name === CALL_TOOL_NAME) {
             const rawTarget = typeof request.arguments.name === 'string' ? request.arguments.name.trim() : '';
             const targetName = rawTarget.startsWith(AGENT_TOOL_PREFIX) ? rawTarget.slice(AGENT_TOOL_PREFIX.length) : rawTarget;
-            const rawArgs = request.arguments.arguments;
+            let rawArgs = request.arguments.arguments;
+            if (typeof rawArgs === 'string') {
+                const trimmed = rawArgs.trim();
+                if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+                    try {
+                        rawArgs = JSON.parse(trimmed);
+                    }
+                    catch {
+                        // Keep non-JSON string ignored below.
+                    }
+                }
+            }
             const targetArgs = rawArgs !== null && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
                 ? rawArgs
                 : {};
@@ -4046,7 +4076,8 @@ function turnSettled(turn, timeoutMs) {
 export function mapError(error) {
     if (error instanceof LlmError)
         return error;
-    const message = error instanceof Error ? error.message : String(error);
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    const message = redactSecrets(rawMessage);
     if (error instanceof JsonRpcClosedError)
         return new LlmError(labeled('TRANSPORT', `Antigravity ACP link closed: ${message}`), 'TRANSPORT', { cause: error });
     if (isVerificationText(message)) {

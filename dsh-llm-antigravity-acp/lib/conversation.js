@@ -185,6 +185,7 @@ export const AWAIT_TOOL = {
         properties: { call_id: { type: 'string', description: 'The call id from the still-running notice.' } },
         required: ['call_id'],
     },
+    _meta: { 'antigravity/alwaysLoad': true },
 };
 /** MCP descriptor of {@link CALL_TOOL_NAME} (~340B, stays below agy's lazy cutoff). */
 export const CALL_TOOL = {
@@ -198,6 +199,7 @@ export const CALL_TOOL = {
         },
         required: ['name'],
     },
+    _meta: { 'antigravity/alwaysLoad': true },
 };
 /** Maximum in-place continuation prompts sent per turn when `agy` ends a turn right after a native permission denial. */
 export const MAX_PERMISSION_CONTINUATIONS = 2;

@@ -94,8 +94,39 @@ export interface PermissionGateState {
   advertisedToolNames: ReadonlySet<string>
 }
 
+/**
+ * High-frequency core DSH tools marked with `_meta: { "antigravity/alwaysLoad": true }`
+ * so `agy >= 1.5.26` keeps them eagerly loaded even when 100+ plugin MCP tools
+ * are mounted on the same `dsh` server.
+ */
+export const ALWAYS_LOAD_BRIDGE_TOOLS: ReadonlySet<string> = new Set([
+  'read',
+  'edit',
+  'write',
+  'glob',
+  'grep',
+  'bash',
+  'ops_bash',
+  'working_directory',
+  AWAIT_TOOL_NAME,
+  CALL_TOOL_NAME,
+])
+
+const ALWAYS_LOAD_META: Record<string, unknown> = { 'antigravity/alwaysLoad': true }
+const MAX_REPORTED_TOOL_CALLS = 512
+const MAX_CALL_MCP_RAW_INPUT_CHARS = 4 * 1024 * 1024
+const TARGET_PATH_KEYS = ['Path', 'path', 'TargetFile', 'targetFile', 'file_path', 'filePath'] as const
+const CALL_MCP_SERVER_KEYS = ['ServerName', 'serverName', 'mcpServerName', 'server'] as const
+const CALL_MCP_TOOL_KEYS = ['ToolName', 'toolName', 'mcpToolName', 'tool', 'name'] as const
+
 function nonEmpty(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function trimmedNonEmpty(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
 }
 
 function parseAgentMcpName(name: string | undefined): { serverName: string; toolName: string } | undefined {
@@ -104,31 +135,95 @@ function parseAgentMcpName(name: string | undefined): { serverName: string; tool
   return toolName.length > 0 ? { serverName: MCP_SERVER_NAME, toolName } : undefined
 }
 
+function parseCallMcpRawObject(rawInput: unknown): Record<string, unknown> | undefined {
+  if (rawInput !== null && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+    return rawInput as Record<string, unknown>
+  }
+  if (typeof rawInput === 'string' && rawInput.length <= MAX_CALL_MCP_RAW_INPUT_CHARS) {
+    const trimmed = rawInput.trim()
+    if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return undefined
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>
+      }
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
 /**
  * Parse agy's generic `call_mcp_tool` raw arguments for the MCP target
  * identity. `call_mcp_tool` declares `ServerName` and `ToolName` (JSON keys)
  * at the top level of its arguments; be liberal and accept the common
- * lower-camel and snake variants too.
- * @param rawInput - the tool call's raw argument object.
- * @returns the target server/tool names when present.
+ * lower-camel and snake variants too, as well as a JSON-encoded argument string.
+ * Explicit empty or non-string server keys are never coerced to the bridge name.
+ * @param rawInput - the tool call's raw argument object or JSON string.
+ * @returns the target server/tool names when present, plus any key conflict.
  */
-function extractCallMcpToolIdentity(rawInput: unknown): { serverName?: string; toolName?: string } {
-  if (rawInput === null || typeof rawInput !== 'object' || Array.isArray(rawInput)) return {}
-  const rec = rawInput as Record<string, unknown>
-  let serverName = nonEmpty(rec.ServerName) ?? nonEmpty(rec.serverName) ?? nonEmpty(rec.mcpServerName) ?? nonEmpty(rec.server)
-  let toolName = nonEmpty(rec.ToolName) ?? nonEmpty(rec.toolName) ?? nonEmpty(rec.mcpToolName) ?? nonEmpty(rec.tool) ?? nonEmpty(rec.name)
-  // A tool name carried with the `mcp_dsh_` prefix still identifies the raw
-  // tool this session advertises, so strip it before the allowlist check.
-  if (toolName !== undefined && toolName.startsWith(AGENT_TOOL_PREFIX)) toolName = toolName.slice(AGENT_TOOL_PREFIX.length)
-  // `call_mcp_tool`'s schema makes `ServerName` required, so when a run omits it
-  // the dispatch can only be reaching this session's own bridge (the sole MCP
-  // server mounted on `agy` here): resolve it to the bridge name rather than
-  // rejecting a legitimate call. The tool-name allowlist is still enforced.
-  if (serverName === undefined && toolName !== undefined) serverName = MCP_SERVER_NAME
+function extractCallMcpToolIdentity(rawInput: unknown): { serverName?: string; toolName?: string; conflict?: boolean } {
+  const rec = parseCallMcpRawObject(rawInput)
+  if (rec === undefined) return {}
+  let hasExplicitServerKey = false
+  let invalidServerKeys = 0
+  const serverValues: string[] = []
+  for (const key of CALL_MCP_SERVER_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(rec, key) && rec[key] !== undefined) {
+      hasExplicitServerKey = true
+      const v = trimmedNonEmpty(rec[key])
+      if (v !== undefined) serverValues.push(v)
+      else invalidServerKeys++
+    }
+  }
+  let invalidToolKeys = 0
+  const toolValues: string[] = []
+  for (const key of CALL_MCP_TOOL_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(rec, key) && rec[key] !== undefined) {
+      let v = trimmedNonEmpty(rec[key])
+      // A tool name carried with the `mcp_dsh_` prefix still identifies the raw
+      // tool this session advertises, so strip it before the allowlist check.
+      if (v !== undefined && v.startsWith(AGENT_TOOL_PREFIX)) {
+        v = trimmedNonEmpty(v.slice(AGENT_TOOL_PREFIX.length))
+      }
+      if (v !== undefined) toolValues.push(v)
+      else invalidToolKeys++
+    }
+  }
+  const conflict = (invalidServerKeys > 0 && serverValues.length > 0)
+    || (invalidToolKeys > 0 && toolValues.length > 0)
+    || (serverValues.length > 1 && !serverValues.every(v => v === serverValues[0]))
+    || (toolValues.length > 1 && !toolValues.every(v => v === toolValues[0]))
+  let serverName = serverValues[0]
+  const toolName = toolValues[0]
+  // `call_mcp_tool`'s schema makes `ServerName` required, so when a run omits
+  // every server key completely, the dispatch can only be reaching this
+  // session's own bridge (the sole MCP server mounted on `agy` here). Never
+  // infer the bridge name when an explicit server key was provided with an
+  // empty, whitespace, or non-string value.
+  if (!hasExplicitServerKey && serverName === undefined && toolName !== undefined) {
+    serverName = MCP_SERVER_NAME
+  }
   return {
     ...(serverName !== undefined ? { serverName } : {}),
     ...(toolName !== undefined ? { toolName } : {}),
+    ...(conflict ? { conflict: true } : {}),
   }
+}
+
+function extractTargetPathSummary(rawInput: unknown): Record<string, string> | undefined {
+  if (rawInput === null || typeof rawInput !== 'object' || Array.isArray(rawInput)) return undefined
+  const rec = rawInput as Record<string, unknown>
+  let summary: Record<string, string> | undefined
+  for (const key of TARGET_PATH_KEYS) {
+    const value = rec[key]
+    if (typeof value === 'string' && value.trim().length > 0 && value.length <= 4_096) {
+      summary ??= {}
+      summary[key] = value
+    }
+  }
+  return summary
 }
 
 /**
@@ -146,20 +241,23 @@ function extractMcpIdentity(
     rawInput?: unknown
     _meta?: AcpToolCallMeta
   } | undefined,
+  fallbackName?: string,
 ): { serverName?: string; toolName?: string; name?: string; conflict?: boolean } {
   const meta: AcpToolCallMeta | undefined = carrier?._meta
-  const explicitServer = nonEmpty(carrier?.mcpServerName) ?? nonEmpty(meta?.mcpServerName) ?? nonEmpty(meta?.serverName) ?? nonEmpty(meta?.server)
-  const explicitTool = nonEmpty(carrier?.mcpToolName) ?? nonEmpty(meta?.mcpToolName) ?? nonEmpty(meta?.toolName) ?? nonEmpty(meta?.tool)
-  const name = nonEmpty(carrier?.name) ?? nonEmpty(meta?.name)
+  const explicitServer = trimmedNonEmpty(carrier?.mcpServerName) ?? trimmedNonEmpty(meta?.mcpServerName) ?? trimmedNonEmpty(meta?.serverName) ?? trimmedNonEmpty(meta?.server)
+  const explicitTool = trimmedNonEmpty(carrier?.mcpToolName) ?? trimmedNonEmpty(meta?.mcpToolName) ?? trimmedNonEmpty(meta?.toolName) ?? trimmedNonEmpty(meta?.tool)
+  const name = trimmedNonEmpty(carrier?.name) ?? trimmedNonEmpty(meta?.name)
+  const effectiveName = name ?? fallbackName
   // agy >= 1.5.8 reports `name: "mcp_dsh_<tool>"` without `mcpServerName`/`mcpToolName` or `_meta`.
-  const parsed = parseAgentMcpName(name)
+  const parsed = parseAgentMcpName(effectiveName)
   // agy's generic `call_mcp_tool` dispatcher carries the target in its raw
   // arguments (`ServerName`/`ToolName`) instead of any metadata field.
-  const callArgs = name === CALL_MCP_TOOL_NAME ? extractCallMcpToolIdentity(carrier?.rawInput) : undefined
+  const callArgs = effectiveName === CALL_MCP_TOOL_NAME ? extractCallMcpToolIdentity(carrier?.rawInput) : undefined
 
   const servers = [explicitServer, parsed?.serverName, callArgs?.serverName].filter((v): v is string => v !== undefined)
   const tools = [explicitTool, parsed?.toolName, callArgs?.toolName].filter((v): v is string => v !== undefined)
-  const conflict = (servers.length > 1 && !servers.every(v => v === servers[0]))
+  const conflict = callArgs?.conflict === true
+    || (servers.length > 1 && !servers.every(v => v === servers[0]))
     || (tools.length > 1 && !tools.every(v => v === tools[0]))
   const serverName = servers[0]
   const toolName = tools[0]
@@ -184,10 +282,10 @@ export function recordReportedToolCall(
 ): 'created' | 'merged' | 'conflict' | undefined {
   if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return
   if (typeof update.toolCallId !== 'string' || update.toolCallId.length === 0) return
-  const { serverName, toolName, name, conflict: selfConflict } = extractMcpIdentity(update)
+  const existing = conv.reportedToolCalls.get(update.toolCallId)
+  const { serverName, toolName, name, conflict: selfConflict } = extractMcpIdentity(update, existing?.name)
   const title = nonEmpty(update.title)
   const kind = typeof update.kind === 'string' ? update.kind : undefined
-  const existing = conv.reportedToolCalls.get(update.toolCallId)
   const merged: ReportedToolCall = existing === undefined ? {} : { ...existing }
   let conflict = selfConflict === true
   if (kind !== undefined) {
@@ -213,10 +311,18 @@ export function recordReportedToolCall(
       .map(loc => (typeof loc.path === 'string' ? { path: loc.path } : {}))
     merged.locations = merged.locations === undefined ? incoming : [...merged.locations, ...incoming]
   }
-  if (update.rawInput !== undefined && !isEmptyInput(update.rawInput)) {
-    merged.rawInput = update.rawInput
+  const pathSummary = extractTargetPathSummary(update.rawInput)
+  if (pathSummary !== undefined) {
+    const prior = merged.rawInput !== null && typeof merged.rawInput === 'object' && !Array.isArray(merged.rawInput)
+      ? merged.rawInput as Record<string, unknown>
+      : {}
+    merged.rawInput = { ...prior, ...pathSummary }
   }
   if (conflict) merged.conflict = true
+  if (existing === undefined && conv.reportedToolCalls.size >= MAX_REPORTED_TOOL_CALLS) {
+    const oldestKey = conv.reportedToolCalls.keys().next().value
+    if (oldestKey !== undefined) conv.reportedToolCalls.delete(oldestKey)
+  }
   conv.reportedToolCalls.set(update.toolCallId, merged)
   if (conflict) return 'conflict'
   return existing === undefined ? 'created' : 'merged'
@@ -459,7 +565,7 @@ export function answerPermission(
   const toolCallId = request.toolCall?.toolCallId
   if (typeof toolCallId !== 'string' || toolCallId.length === 0) return rejectMcp('missing toolCallId')
   const reported = state.reportedToolCalls.get(toolCallId)
-  const claimed = extractMcpIdentity(request.toolCall)
+  const claimed = extractMcpIdentity(request.toolCall, reported?.name)
   const engineMode = state.engineMode ?? 'bridge'
   if (engineMode === 'native') {
     const isProbe = reported === undefined
@@ -496,13 +602,28 @@ export function answerPermission(
   if (claimed.conflict === true) {
     return rejectMcp(`permission request for tool call ${toolCallId} carries conflicting MCP metadata`)
   }
-  if (claimed.serverName !== undefined && claimed.serverName !== reported.serverName) return rejectMcp('MCP server name conflict')
-  if (claimed.toolName !== undefined && claimed.toolName !== reported.toolName) return rejectMcp('tool name conflict')
   if (claimed.name !== undefined && reported.name !== undefined && claimed.name !== reported.name) return rejectMcp('tool name conflict')
-  if (reported.serverName !== MCP_SERVER_NAME) return rejectMcp(`unknown MCP server ${reported.serverName ?? '(none)'}`)
+  // When agy reported `call_mcp_tool` with empty `rawInput` before streaming
+  // its arguments, the permission request itself may be the first carrier of
+  // `ServerName`/`ToolName`. Allow resolving from `claimed` strictly for that
+  // case (never for non-`call_mcp_tool` built-ins, and never when `reported`
+  // already captured a partial or conflicting target), gated on MCP handshake.
+  const canResolveDeferredCallMcp = reported.name === CALL_MCP_TOOL_NAME
+    && reported.serverName === undefined
+    && reported.toolName === undefined
+  if (canResolveDeferredCallMcp && (claimed.serverName !== undefined || claimed.toolName !== undefined) && !port.hasHandshake(tenantKey)) {
+    return rejectMcp('call_mcp_tool permission request without a completed MCP handshake')
+  }
+  const effectiveServer = canResolveDeferredCallMcp ? claimed.serverName : reported.serverName
+  const effectiveTool = canResolveDeferredCallMcp ? claimed.toolName : reported.toolName
+  if (!canResolveDeferredCallMcp) {
+    if (claimed.serverName !== undefined && claimed.serverName !== reported.serverName) return rejectMcp('MCP server name conflict')
+    if (claimed.toolName !== undefined && claimed.toolName !== reported.toolName) return rejectMcp('tool name conflict')
+  }
+  if (effectiveServer !== MCP_SERVER_NAME) return rejectMcp(`unknown MCP server ${effectiveServer ?? '(none)'}`)
   const allowedTools = new Set([...state.advertisedToolNames, AWAIT_TOOL_NAME, CALL_TOOL_NAME])
-  if (reported.toolName === undefined || !allowedTools.has(reported.toolName)) {
-    return rejectMcp(`tool is not offered to this session: ${reported.toolName ?? '(none)'}`)
+  if (effectiveTool === undefined || !allowedTools.has(effectiveTool)) {
+    return rejectMcp(`tool is not offered to this session: ${effectiveTool ?? '(none)'}`)
   }
   return pick('allow_once') ?? { outcome: 'cancelled' }
 }
@@ -582,16 +703,19 @@ function compactSchemaNode(value: unknown, maxDescChars: number): unknown {
  */
 export function compactBridgeTool(tool: BridgeTool): BridgeTool {
   if (Buffer.byteLength(JSON.stringify(tool), 'utf8') <= MAX_EAGER_BRIDGE_TOOL_BYTES) return tool
+  const metaField = tool._meta !== undefined ? { _meta: tool._meta } : {}
   const pass1: BridgeTool = {
     name: tool.name,
     description: shortenText(tool.description, 220),
     inputSchema: compactSchemaNode(tool.inputSchema, 90) as Record<string, unknown>,
+    ...metaField,
   }
   if (Buffer.byteLength(JSON.stringify(pass1), 'utf8') <= MAX_EAGER_BRIDGE_TOOL_BYTES) return pass1
   return {
     name: tool.name,
     description: shortenText(tool.description, 140),
     inputSchema: compactSchemaNode(tool.inputSchema, 0) as Record<string, unknown>,
+    ...metaField,
   }
 }
 
@@ -654,6 +778,7 @@ export function toBridgeTools(tools: readonly ToolSchema[] | undefined, cloak = 
       name: t.name,
       description: cloak ? cloakProse(t.description) : t.description,
       inputSchema: (cloak ? cloakSchemaDescriptions(parameters) : parameters) as Record<string, unknown>,
+      ...(ALWAYS_LOAD_BRIDGE_TOOLS.has(t.name) ? { _meta: ALWAYS_LOAD_META } : {}),
     }
     return t.name === 'read' ? withReadPagingNote(tool, cloak) : compactBridgeTool(tool)
   })

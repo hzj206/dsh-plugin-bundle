@@ -18,6 +18,7 @@ export interface BridgeTool {
   name: string
   description: string
   inputSchema: Record<string, unknown>
+  _meta?: Record<string, unknown>
 }
 
 /** One MCP content item returned to the agent. */
@@ -78,6 +79,14 @@ export interface McpBridgeOptions {
 
 const MCP_PROTOCOL_VERSION = '2025-06-18'
 const CONVERSATION_META_KEY = 'antigravity.google/conversation_id'
+/** Maximum HTTP request body accepted by the loopback MCP bridge (16 MiB). */
+export const MAX_MCP_REQUEST_BYTES = 16 * 1024 * 1024
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super(`MCP request body exceeds ${MAX_MCP_REQUEST_BYTES} bytes`)
+  }
+}
 
 /** Loopback MCP endpoint shared by every ACP session of one adapter. */
 export class McpBridge {
@@ -208,7 +217,11 @@ export class McpBridge {
     let body: unknown
     try {
       body = JSON.parse(await readBody(req))
-    } catch (_invalidJson) {
+    } catch (error) {
+      if (error instanceof PayloadTooLargeError) {
+        writeJson(res, 413, { jsonrpc: '2.0', id: null, error: { code: -32000, message: error.message } })
+        return
+      }
       // An unparsable body cannot be answered with a request id.
       writeJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
       return
@@ -292,6 +305,7 @@ export class McpBridge {
         writeEvent(res, { jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress: ticks, message: 'DeepSeek Harness is running the tool' } })
       }
     }, this.options.keepAliveMs)
+    keepAlive.unref?.()
 
     let result: BridgeToolResult
     try {
@@ -324,9 +338,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 async function readBody(req: IncomingMessage): Promise<string> {
+  const declaredLength = Number(req.headers['content-length'])
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_MCP_REQUEST_BYTES) {
+    req.resume()
+    throw new PayloadTooLargeError()
+  }
   const chunks: Buffer[] = []
-  for await (const chunk of req) chunks.push(chunk as Buffer)
-  return Buffer.concat(chunks).toString('utf8')
+  let total = 0
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+    total += buf.length
+    if (total > MAX_MCP_REQUEST_BYTES) {
+      req.resume()
+      throw new PayloadTooLargeError()
+    }
+    chunks.push(buf)
+  }
+  return Buffer.concat(chunks, total).toString('utf8')
 }
 
 function writeJson(res: ServerResponse, status: number, value: unknown): void {

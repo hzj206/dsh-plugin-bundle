@@ -200,6 +200,7 @@ export const AWAIT_TOOL: BridgeTool = {
     properties: { call_id: { type: 'string', description: 'The call id from the still-running notice.' } },
     required: ['call_id'],
   },
+  _meta: { 'antigravity/alwaysLoad': true },
 }
 
 /** MCP descriptor of {@link CALL_TOOL_NAME} (~340B, stays below agy's lazy cutoff). */
@@ -214,6 +215,7 @@ export const CALL_TOOL: BridgeTool = {
     },
     required: ['name'],
   },
+  _meta: { 'antigravity/alwaysLoad': true },
 }
 
 /** One tool call the agent issued and DSH has to run. */

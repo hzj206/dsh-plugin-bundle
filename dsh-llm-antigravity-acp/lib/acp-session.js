@@ -212,6 +212,9 @@ async function confirmConfigOption(conv, proc, sessionId, kind, target, cached, 
 export async function applyModelAndEffort(conv, proc, model, effort, port) {
     const sessionId = conv.sessionId;
     const modelOption = configOption(conv.configOptions, 'model');
+    if (modelOption?.options !== undefined && modelOption.options.length === 0) {
+        throw new LlmError(labeled('TRANSPORT', 'Antigravity returned an empty model catalog for this ACP session (likely a transient upstream timeout); rebuilding session to retry.'), 'TRANSPORT');
+    }
     if (modelOption?.options !== undefined && !modelOption.options.some(o => o.value === model)) {
         throw new LlmError(labeled('UNKNOWN_MODEL', `Antigravity does not offer model "${model}" to this account; available: ${modelOption.options.map(o => o.value).join(', ')}`), 'UNKNOWN_MODEL');
     }
