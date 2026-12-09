@@ -71,6 +71,8 @@ export function filterToolsForEngineMode(
 export interface ReportedToolCall {
   kind?: string
   serverName?: string
+  /** True when the server identity came from an explicit field/key rather than omitted-ServerName inference. */
+  explicitServer?: boolean
   toolName?: string
   name?: string
   title?: string
@@ -92,6 +94,8 @@ export interface PermissionGateState {
   writableRoots?: readonly string[] | undefined
   reportedToolCalls: ReadonlyMap<string, ReportedToolCall>
   advertisedToolNames: ReadonlySet<string>
+  /** Currently active DSH tool names, including tools added dynamically after `session/new`. */
+  activeToolNames?: ReadonlySet<string>
 }
 
 /**
@@ -163,7 +167,7 @@ function parseCallMcpRawObject(rawInput: unknown): Record<string, unknown> | und
  * @param rawInput - the tool call's raw argument object or JSON string.
  * @returns the target server/tool names when present, plus any key conflict.
  */
-function extractCallMcpToolIdentity(rawInput: unknown): { serverName?: string; toolName?: string; conflict?: boolean } {
+function extractCallMcpToolIdentity(rawInput: unknown): { serverName?: string; explicitServer?: boolean; toolName?: string; conflict?: boolean } {
   const rec = parseCallMcpRawObject(rawInput)
   if (rec === undefined) return {}
   let hasExplicitServerKey = false
@@ -196,6 +200,7 @@ function extractCallMcpToolIdentity(rawInput: unknown): { serverName?: string; t
     || (serverValues.length > 1 && !serverValues.every(v => v === serverValues[0]))
     || (toolValues.length > 1 && !toolValues.every(v => v === toolValues[0]))
   let serverName = serverValues[0]
+  const explicitServer = hasExplicitServerKey && serverName !== undefined
   const toolName = toolValues[0]
   // `call_mcp_tool`'s schema makes `ServerName` required, so when a run omits
   // every server key completely, the dispatch can only be reaching this
@@ -207,6 +212,7 @@ function extractCallMcpToolIdentity(rawInput: unknown): { serverName?: string; t
   }
   return {
     ...(serverName !== undefined ? { serverName } : {}),
+    ...(explicitServer ? { explicitServer: true } : {}),
     ...(toolName !== undefined ? { toolName } : {}),
     ...(conflict ? { conflict: true } : {}),
   }
@@ -242,7 +248,7 @@ function extractMcpIdentity(
     _meta?: AcpToolCallMeta
   } | undefined,
   fallbackName?: string,
-): { serverName?: string; toolName?: string; name?: string; conflict?: boolean } {
+): { serverName?: string; explicitServer?: boolean; toolName?: string; name?: string; conflict?: boolean } {
   const meta: AcpToolCallMeta | undefined = carrier?._meta
   const explicitServer = trimmedNonEmpty(carrier?.mcpServerName) ?? trimmedNonEmpty(meta?.mcpServerName) ?? trimmedNonEmpty(meta?.serverName) ?? trimmedNonEmpty(meta?.server)
   const explicitTool = trimmedNonEmpty(carrier?.mcpToolName) ?? trimmedNonEmpty(meta?.mcpToolName) ?? trimmedNonEmpty(meta?.toolName) ?? trimmedNonEmpty(meta?.tool)
@@ -260,9 +266,11 @@ function extractMcpIdentity(
     || (servers.length > 1 && !servers.every(v => v === servers[0]))
     || (tools.length > 1 && !tools.every(v => v === tools[0]))
   const serverName = servers[0]
+  const hasExplicitServer = explicitServer !== undefined || parsed !== undefined || callArgs?.explicitServer === true
   const toolName = tools[0]
   return {
     ...(serverName !== undefined ? { serverName } : {}),
+    ...(hasExplicitServer ? { explicitServer: true } : {}),
     ...(toolName !== undefined ? { toolName } : {}),
     ...(name !== undefined ? { name } : {}),
     ...(conflict ? { conflict: true } : {}),
@@ -283,7 +291,7 @@ export function recordReportedToolCall(
   if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return
   if (typeof update.toolCallId !== 'string' || update.toolCallId.length === 0) return
   const existing = conv.reportedToolCalls.get(update.toolCallId)
-  const { serverName, toolName, name, conflict: selfConflict } = extractMcpIdentity(update, existing?.name)
+  const { serverName, explicitServer, toolName, name, conflict: selfConflict } = extractMcpIdentity(update, existing?.name)
   const title = nonEmpty(update.title)
   const kind = typeof update.kind === 'string' ? update.kind : undefined
   const merged: ReportedToolCall = existing === undefined ? {} : { ...existing }
@@ -294,7 +302,10 @@ export function recordReportedToolCall(
   }
   if (serverName !== undefined) {
     if (merged.serverName !== undefined && merged.serverName !== serverName) conflict = true
-    else merged.serverName = serverName
+    else {
+      merged.serverName = serverName
+      if (explicitServer === true) merged.explicitServer = true
+    }
   }
   if (toolName !== undefined) {
     if (merged.toolName !== undefined && merged.toolName !== toolName) conflict = true
@@ -621,44 +632,161 @@ export function answerPermission(
     if (claimed.toolName !== undefined && claimed.toolName !== reported.toolName) return rejectMcp('tool name conflict')
   }
   if (effectiveServer !== MCP_SERVER_NAME) return rejectMcp(`unknown MCP server ${effectiveServer ?? '(none)'}`)
-  const allowedTools = new Set([...state.advertisedToolNames, AWAIT_TOOL_NAME, CALL_TOOL_NAME])
-  if (effectiveTool === undefined || !allowedTools.has(effectiveTool)) {
-    return rejectMcp(`tool is not offered to this session: ${effectiveTool ?? '(none)'}`)
+  const allowedTools = new Set([
+    ...state.advertisedToolNames,
+    ...(state.activeToolNames ?? []),
+    AWAIT_TOOL_NAME,
+    CALL_TOOL_NAME,
+  ])
+  if (effectiveTool === undefined) {
+    return rejectMcp('tool is not offered to this session: (none)')
+  }
+  if (!allowedTools.has(effectiveTool)) {
+    // When agy's generic `call_mcp_tool` dispatcher explicitly targets our
+    // verified `dsh` bridge after handshake (for example, a model guessed a
+    // stale tool name like `browser_execute` or called a recently removed
+    // tool), passing it through lets our loopback McpBridge (or agy's MCP
+    // registry) return a recoverable `isError: true` tool error instead of
+    // triggering agy's fatal `CancelCascadeInvocation` turn abort.
+    // Built-ins, external servers, omitted ServerName, unhandshaked sessions,
+    // conflicts, and direct `mcp_dsh_*` calls remain strictly refused.
+    const serverExplicitlyDsh = canResolveDeferredCallMcp
+      ? claimed.explicitServer === true
+      : reported.explicitServer === true
+    if (reported.name === CALL_MCP_TOOL_NAME && serverExplicitlyDsh && port.hasHandshake(tenantKey)) {
+      port.warn(`antigravity-acp: forwarding unoffered call_mcp_tool target "${effectiveTool}" to dsh bridge for recoverable tool error`)
+      return pick('allow_once') ?? { outcome: 'cancelled' }
+    }
+    return rejectMcp(`tool is not offered to this session: ${effectiveTool}`)
   }
   return pick('allow_once') ?? { outcome: 'cancelled' }
+}
+
+function formatToolSignature(tool: BridgeTool): string {
+  const schema = tool.inputSchema
+  const props = schema !== null && typeof schema === 'object' && !Array.isArray(schema) && schema.properties !== null && typeof schema.properties === 'object' && !Array.isArray(schema.properties)
+    ? Object.keys(schema.properties as Record<string, unknown>)
+    : []
+  const required = schema !== null && typeof schema === 'object' && !Array.isArray(schema) && Array.isArray(schema.required)
+    ? new Set(schema.required.filter((v): v is string => typeof v === 'string'))
+    : new Set<string>()
+  const params = props.map(p => (required.has(p) ? `${p}*` : p)).join(', ')
+  const desc = shortenText(tool.description, 90)
+  return `- ${tool.name}(${params})${desc.length > 0 ? ` — ${desc}` : ''}`
+}
+
+function formatCompactToolDeltaLine(tool: BridgeTool): string {
+  return `[tool available via ${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME} with {"name":"${tool.name}","arguments":{...}}]: ${JSON.stringify({
+    name: tool.name,
+    description: shortenText(tool.description, 120),
+    parameters: compactSchemaNode(tool.inputSchema, 0),
+  })}`
 }
 
 /**
  * Diff active tools against the session's known tool set and render a compact
  * `<harness_tool_update>` block for newly added, modified, restored, or disabled tools.
+ * When `maxBytes` is provided (for mid-turn MCP tool results), progressively compacts
+ * newly added schemas and defers any overflow instead of marking undelivered tools known,
+ * so the MCP response never exceeds `agy`'s inline cutoff and spills to disk.
  * @param conv - conversation tool state (`advertisedToolNames` and `knownTools`).
  * @param tools - active tools for the current step.
+ * @param maxBytes - optional UTF-8 byte cap for the rendered `<harness_tool_update>` block.
  * @returns `<harness_tool_update>` text block, or `''` when unchanged.
  */
 export function consumeToolDelta(
   conv: { readonly advertisedToolNames: ReadonlySet<string>; readonly knownTools: Map<string, string> },
   tools: readonly BridgeTool[],
+  maxBytes?: number,
 ): string {
-  const lines: string[] = []
+  type DeltaOp =
+    | { kind: 'restored'; name: string; hash: string; full: string }
+    | { kind: 'added'; tool: BridgeTool; hash: string; full: string }
+    | { kind: 'removed'; name: string; full: string }
+
+  const ops: DeltaOp[] = []
   const active = new Set<string>()
   for (const tool of tools) {
     active.add(tool.name)
     const hash = digest(tool)
     if (conv.knownTools.get(tool.name) === hash) continue
-    conv.knownTools.set(tool.name, hash)
     if (conv.advertisedToolNames.has(tool.name)) {
-      lines.push(`[tool restored: ${AGENT_TOOL_PREFIX}${tool.name}]`)
+      ops.push({ kind: 'restored', name: tool.name, hash, full: `[tool restored: ${AGENT_TOOL_PREFIX}${tool.name}]` })
     } else {
-      lines.push(`[tool available via ${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME} with {"name":"${tool.name}","arguments":{...}}]: ${JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.inputSchema })}`)
+      ops.push({
+        kind: 'added',
+        tool,
+        hash,
+        full: `[tool available via ${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME} with {"name":"${tool.name}","arguments":{...}}]: ${JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.inputSchema })}`,
+      })
     }
   }
   for (const name of [...conv.knownTools.keys()]) {
     if (!active.has(name)) {
-      conv.knownTools.delete(name)
-      lines.push(`[tool disabled: ${name}]`)
+      ops.push({ kind: 'removed', name, full: `[tool disabled: ${name}]` })
     }
   }
-  return lines.length > 0 ? `<harness_tool_update>\n${lines.join('\n')}\n</harness_tool_update>` : ''
+  if (ops.length === 0) return ''
+
+  const commit = (applied: readonly DeltaOp[]): void => {
+    for (const op of applied) {
+      if (op.kind === 'removed') conv.knownTools.delete(op.name)
+      else if (op.kind === 'restored') conv.knownTools.set(op.name, op.hash)
+      else conv.knownTools.set(op.tool.name, op.hash)
+    }
+  }
+  const wrap = (lines: readonly string[]): string => `<harness_tool_update>\n${lines.join('\n')}\n</harness_tool_update>`
+
+  const fullBlock = wrap(ops.map(op => op.full))
+  if (maxBytes === undefined || Buffer.byteLength(fullBlock, 'utf8') <= maxBytes) {
+    commit(ops)
+    return fullBlock
+  }
+
+  const compactLines = ops.map(op => (op.kind === 'added' ? formatCompactToolDeltaLine(op.tool) : op.full))
+  const compactBlock = wrap(compactLines)
+  if (Buffer.byteLength(compactBlock, 'utf8') <= maxBytes) {
+    commit(ops)
+    return compactBlock
+  }
+
+  const hasAdded = ops.some(op => op.kind === 'added')
+  const sigHeader = hasAdded
+    ? `[invoke new tools via ${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME} with {"name":"<tool>","arguments":{...}}]`
+    : undefined
+  const sigLines = ops.map(op => (op.kind === 'added' ? formatToolSignature(op.tool) : op.full))
+  const sigBlock = wrap(sigHeader !== undefined ? [sigHeader, ...sigLines] : sigLines)
+  if (Buffer.byteLength(sigBlock, 'utf8') <= maxBytes) {
+    commit(ops)
+    return sigBlock
+  }
+
+  // Greedily pack as many compact entries as fit within `maxBytes`, skipping
+  // oversized entries instead of stopping early and charging `sigHeader` only
+  // when at least one `added` op is actually packed. Unpacked entries stay
+  // uncommitted in `conv.knownTools` so the next step/turn delivers them.
+  const wrapperBytes = Buffer.byteLength('<harness_tool_update>\n\n</harness_tool_update>', 'utf8')
+  if (maxBytes <= wrapperBytes) return ''
+  const sigHeaderBytes = sigHeader !== undefined ? Buffer.byteLength(`${sigHeader}\n`, 'utf8') : 0
+  const keptLines: string[] = []
+  const keptOps: DeltaOp[] = []
+  let usedBytes = wrapperBytes
+  let includedAdded = false
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i] as DeltaOp
+    const line = sigLines[i] as string
+    const headerCost = op.kind === 'added' && !includedAdded ? sigHeaderBytes : 0
+    const addBytes = headerCost + Buffer.byteLength(line, 'utf8') + (keptLines.length > 0 ? 1 : 0)
+    if (usedBytes + addBytes > maxBytes) continue
+    keptLines.push(line)
+    keptOps.push(op)
+    usedBytes += addBytes
+    if (op.kind === 'added') includedAdded = true
+    if (usedBytes >= maxBytes) break
+  }
+  if (keptOps.length === 0) return ''
+  commit(keptOps)
+  return wrap(includedAdded && sigHeader !== undefined ? [sigHeader, ...keptLines] : keptLines)
 }
 
 /** Byte ceiling keeping advertised MCP tool schemas below agy's ~1,500B lazy cutoff. */
@@ -812,13 +940,24 @@ function utf8Bytes(text: string): number {
   return Buffer.byteLength(text, 'utf8')
 }
 
-/** Longest prefix of `text` within `maxBytes` UTF-8 bytes that never splits a code point. */
-function utf8Head(text: string, maxBytes: number): string {
+/**
+ * Split `text` into a UTF-8 prefix within `maxBytes` (never splitting a code point)
+ * and the exact remaining tail.
+ */
+export function splitUtf8Prefix(text: string, maxBytes: number): { head: string; tail: string } {
   const buf = Buffer.from(text, 'utf8')
-  if (buf.length <= maxBytes) return text
+  if (buf.length <= maxBytes) return { head: text, tail: '' }
   let end = Math.max(0, maxBytes)
   while (end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) end--
-  return buf.subarray(0, end).toString('utf8')
+  return {
+    head: buf.subarray(0, end).toString('utf8'),
+    tail: buf.subarray(end).toString('utf8'),
+  }
+}
+
+/** Longest prefix of `text` within `maxBytes` UTF-8 bytes that never splits a code point. */
+function utf8Head(text: string, maxBytes: number): string {
+  return splitUtf8Prefix(text, maxBytes).head
 }
 
 /** Longest suffix of `text` within `maxBytes` UTF-8 bytes that never splits a code point. */

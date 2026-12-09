@@ -9,10 +9,33 @@
  * @module dsh-llm-antigravity-acp/session-store
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { asEngineMode, type EngineMode } from './config.ts'
 import type { BridgeTool } from './mcp-bridge.ts'
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function parseBridgeTool(raw: unknown): BridgeTool | undefined {
+  if (!isPlainRecord(raw)) return undefined
+  if (
+    typeof raw['name'] !== 'string' || raw['name'].length === 0
+    || typeof raw['description'] !== 'string'
+    || !isPlainRecord(raw['inputSchema'])
+  ) {
+    return undefined
+  }
+  const meta = isPlainRecord(raw['_meta']) ? raw['_meta'] : undefined
+  return {
+    name: raw['name'],
+    description: raw['description'],
+    inputSchema: raw['inputSchema'],
+    ...(meta !== undefined ? { _meta: meta } : {}),
+  }
+}
 
 /** Maximum durable DSH -> ACP session bindings retained in `session-index.json`. */
 const MAX_PERSISTED_SESSIONS = 128
@@ -25,6 +48,8 @@ export interface PersistedSessionEntry {
   promptCloak?: boolean
   sessionCwd?: string
   systemHash: string
+  lastSystemText?: string
+  pendingNextPromptText?: string[]
   knownIds: string[]
   advertisedTools: BridgeTool[]
   knownTools: [string, string][]
@@ -86,6 +111,10 @@ export class SessionStore {
         const engineMode = asEngineMode(rec['engineMode'])
         const promptCloak = typeof rec['promptCloak'] === 'boolean' ? rec['promptCloak'] : undefined
         const sessionCwd = typeof rec['sessionCwd'] === 'string' && rec['sessionCwd'].length > 0 ? rec['sessionCwd'] : undefined
+        const lastSystemText = typeof rec['lastSystemText'] === 'string' ? rec['lastSystemText'] : undefined
+        const pendingNextPromptText = Array.isArray(rec['pendingNextPromptText'])
+          ? (rec['pendingNextPromptText'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.length > 0)
+          : undefined
         this.entries.set(dshId, {
           acpSessionId: rec['acpSessionId'],
           accountId: rec['accountId'],
@@ -93,8 +122,15 @@ export class SessionStore {
           ...(promptCloak !== undefined ? { promptCloak } : {}),
           ...(sessionCwd !== undefined ? { sessionCwd } : {}),
           systemHash: rec['systemHash'],
+          ...(lastSystemText !== undefined ? { lastSystemText } : {}),
+          ...(pendingNextPromptText !== undefined && pendingNextPromptText.length > 0 ? { pendingNextPromptText } : {}),
           knownIds: rec['knownIds'].filter((x): x is string => typeof x === 'string'),
-          advertisedTools: Array.isArray(rec['advertisedTools']) ? rec['advertisedTools'] as BridgeTool[] : [],
+          advertisedTools: Array.isArray(rec['advertisedTools'])
+            ? (rec['advertisedTools'] as unknown[]).flatMap((item) => {
+                const tool = parseBridgeTool(item)
+                return tool !== undefined ? [tool] : []
+              })
+            : [],
           knownTools: Array.isArray(rec['knownTools'])
             ? (rec['knownTools'] as unknown[]).filter(
                 (pair): pair is [string, string] => Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string',
@@ -110,6 +146,7 @@ export class SessionStore {
   }
 
   private flush(): void {
+    let tmp: string | undefined
     try {
       if (this.entries.size > MAX_PERSISTED_SESSIONS) {
         const sorted = [...this.entries.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt)
@@ -121,10 +158,13 @@ export class SessionStore {
       mkdirSync(dirname(this.filePath), { recursive: true })
       const out: Record<string, PersistedSessionEntry> = {}
       for (const [k, v] of this.entries.entries()) out[k] = v
-      const tmp = `${this.filePath}.${process.pid}.tmp`
+      tmp = `${this.filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
       writeFileSync(tmp, JSON.stringify(out))
       renameSync(tmp, this.filePath)
     } catch {
+      if (tmp !== undefined) {
+        try { unlinkSync(tmp) } catch { /* best-effort cleanup */ }
+      }
       // Best-effort cache index; failure falls back cleanly to in-memory sessions.
     }
   }

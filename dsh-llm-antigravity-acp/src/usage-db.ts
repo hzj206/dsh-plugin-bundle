@@ -595,24 +595,45 @@ function stepBatchFrom(rows: readonly Record<string, unknown>[], afterIdx: numbe
 }
 
 /**
- * Whether one session DB carries real-time generation billing rows.
- * An old `agy` has no `gen_metadata` table at all, so its steps stay the only usage source.
+ * Whether one session DB declares the `gen_metadata` real-time generation billing table.
+ * Checks SQLite schema (`sqlite_master`) rather than row presence because `agy 1.5.27`
+ * creates `<sessionId>.db` with an empty `gen_metadata` table on `session/new`; an old
+ * `agy` has no `gen_metadata` table at all, so its `steps` table stays the only usage source.
  * @param dbPath - path to `<sessionId>.db`.
- * @returns true only when the table exists and holds at least one row.
+ * @returns true when the `gen_metadata` table exists in the DB schema.
  */
 export function hasGenMetadata(dbPath: string): boolean {
-  if (!existsSync(dbPath)) return false
+  return detectUsageTableSource(dbPath) === 'gen'
+}
+
+/**
+ * Inspect `<sessionId>.db`'s schema to decide whether per-step usage comes from
+ * `gen_metadata` (`'gen'`) or legacy `steps` (`'steps'`), returning `undefined`
+ * when the file is missing, unreadable, or has not yet initialized either table.
+ * @param dbPath - path to `<sessionId>.db`.
+ * @returns `'gen'`, `'steps'`, or `undefined`.
+ */
+export function detectUsageTableSource(dbPath: string): 'gen' | 'steps' | undefined {
+  if (!existsSync(dbPath)) return undefined
   const Database = loadDatabaseSync()
-  if (Database === undefined) return false
+  if (Database === undefined) return undefined
   try {
     const db = new Database(dbPath, { readOnly: true, timeout: 100 })
     try {
-      return db.prepare('SELECT 1 AS present FROM gen_metadata LIMIT 1').get() !== undefined
+      const rows = db.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gen_metadata', 'steps')",
+      ).all() as { name?: unknown }[]
+      let hasSteps = false
+      for (const row of rows) {
+        if (row.name === 'gen_metadata') return 'gen'
+        if (row.name === 'steps') hasSteps = true
+      }
+      return hasSteps ? 'steps' : undefined
     } finally {
       db.close()
     }
   } catch {
-    return false
+    return undefined
   }
 }
 

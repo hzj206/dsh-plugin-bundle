@@ -23,7 +23,11 @@ export interface AccountSlot {
   /** File size + mtime signature of the binary at last preflight so `agy update` triggers re-check. */
   preflightBinarySig: string | undefined
   process: AcpProcess | undefined
+  /** In-flight ACP front constructed during `startSlot`, tracked before `initialize` completes so cancellation stops it immediately. */
+  startingProcess: AcpProcess | undefined
   starting: Promise<AcpProcess> | undefined
+  /** Monotonic lifecycle generation bumped on every stop/removal to invalidate superseded in-flight starts. */
+  generation: number
   /** Engine mode the running ACP front was started with, or undefined while idle. */
   engineMode: EngineMode | undefined
   /** Working directory the running ACP front process was spawned in, or undefined while idle. */
@@ -76,7 +80,9 @@ export function newSlot(layout: AccountLayout, platform: NodeJS.Platform = proce
     preflightPromise: undefined,
     preflightBinarySig: undefined,
     process: undefined,
+    startingProcess: undefined,
     starting: undefined,
+    generation: 0,
     engineMode: undefined,
     frontCwd: undefined,
     state: 'idle',

@@ -613,9 +613,35 @@ window.__ModuleLoader__.load({
   factory: (require) => {
     const React = require('react')
     const h = React.createElement
-    const PROVIDER = 'antigravity'
+    const DEFAULT_PROVIDER = 'antigravity'
     const PACKAGE = 'dsh-llm-antigravity-acp'
     const SERVICE = 'antigravityAcp'
+
+    // Dynamic provider id reported by the host (`config.provider`, defaulting
+    // to `'antigravity'`), shared reactively across QuotaPill and ModelParameterRows.
+    let activeProvider = DEFAULT_PROVIDER
+    let providerResolvedFromHost = false
+    const providerListeners = new Set()
+    const subscribeProvider = (cb) => {
+      providerListeners.add(cb)
+      return () => { providerListeners.delete(cb) }
+    }
+    const getProviderSnapshot = () => activeProvider
+    const noteProvider = (status) => {
+      if (!status || typeof status !== 'object') return
+      const candidate = typeof status.provider === 'string' && status.provider.trim().length > 0
+        ? status.provider.trim()
+        : ''
+      if (!candidate) return
+      providerResolvedFromHost = true
+      if (candidate !== activeProvider) {
+        activeProvider = candidate
+        for (const cb of [...providerListeners]) cb()
+      }
+    }
+    const useProviderId = () => (typeof React.useSyncExternalStore === 'function'
+      ? React.useSyncExternalStore(subscribeProvider, getProviderSnapshot)
+      : activeProvider)
 
     const isZh = () => typeof navigator !== 'undefined' && /^zh/i.test(navigator.language || '')
     const t = (en, cn) => (isZh() ? cn : en)
@@ -756,8 +782,9 @@ window.__ModuleLoader__.load({
           await new Promise((resolve) => setTimeout(resolve, 400))
         }
       }
+      const observeStatus = (promise) => promise.then((s) => { noteProvider(s); return s })
       return {
-        status: () => call('status'),
+        status: () => observeStatus(call('status')),
         /**
          * Status that never waits for the remote service. Background reads
          * (row warm-up, live settings) use this so a page that has not mounted
@@ -767,16 +794,16 @@ window.__ModuleLoader__.load({
         statusNow: () => {
           const service = scope.get(`remote.${SERVICE}`)
           if (!service || typeof service.status !== 'function') return Promise.resolve(undefined)
-          return Promise.resolve(service.status()).then(unwrap)
+          return observeStatus(Promise.resolve(service.status()).then(unwrap))
         },
         quota: (request) => call('quota', request === true ? { force: true } : request && typeof request === 'object' ? request : undefined),
-        warmup: (request) => call('warmup', request && typeof request === 'object' ? request : undefined),
-        configure: (patch) => call('configure', patch),
+        warmup: (request) => observeStatus(call('warmup', request && typeof request === 'object' ? request : undefined)),
+        configure: (patch) => observeStatus(call('configure', patch)),
         accounts: () => call('accounts'),
         login: (request) => call('login', request),
         loginCode: (request) => call('loginCode', request),
         cancelLogin: (request) => call('cancelLogin', request),
-        switchAccount: (request) => call('switchAccount', request),
+        switchAccount: (request) => observeStatus(call('switchAccount', request)),
         snapshotAccount: (request) => call('snapshotAccount', request && typeof request === 'object' ? request : undefined),
         importCredential: (request) => call('importCredential', request),
         exportCredential: (request) => call('exportCredential', request),
@@ -3754,7 +3781,8 @@ window.__ModuleLoader__.load({
     function QuotaPill(props) {
       const state = useStore(props.store)
       const selection = state && state.current
-      const active = !!selection && selection.provider === PROVIDER
+      const providerId = useProviderId()
+      const active = !!selection && selection.provider === providerId
       const rootRef = React.useRef(null)
       // Closing with Escape hands focus back to the trigger instead of the page top.
       const triggerRef = React.useRef(null)
@@ -3811,6 +3839,19 @@ window.__ModuleLoader__.load({
           if (s && typeof s === 'object') setRuntimeStatus(s)
         }).catch(() => undefined)
       }, [props.client])
+
+      // Cold-boot provider discovery: if `apply()` ran before remote connected
+      // and the host uses a custom `config.provider`, probe `statusNow()` once
+      // until the host reports its authoritative provider id.
+      React.useEffect(() => {
+        if (active || providerResolvedFromHost || !selection || !selection.provider) return undefined
+        if (typeof props.client.statusNow !== 'function') return undefined
+        let live = true
+        props.client.statusNow().then((s) => {
+          if (live && s && typeof s === 'object') setRuntimeStatus(s)
+        }).catch(() => undefined)
+        return () => { live = false }
+      }, [active, props.client, selection && selection.provider])
 
       const refresh = React.useCallback(async (force) => {
         const model = modelRef.current
@@ -4579,15 +4620,21 @@ window.__ModuleLoader__.load({
       } catch { return null }
     }
     const stored = readStoredSettings()
+    if (stored && typeof stored.provider === 'string' && stored.provider.trim().length > 0) {
+      activeProvider = stored.provider.trim()
+    }
     let cachedSettings = stored === null ? null : {
+      ...(typeof stored.provider === 'string' && stored.provider.trim().length > 0 ? { provider: stored.provider.trim() } : {}),
       configuredContextWindow: Number(stored.configuredContextWindow) || 0,
       longDecodeContinuations: Number.isFinite(stored.longDecodeContinuations) ? stored.longDecodeContinuations : 3,
     }
     /** Remember the settings-bearing half of a status snapshot. */
     const rememberSettings = (status) => {
       if (!status || typeof status !== 'object') return
+      noteProvider(status)
       cachedSettings = {
         ...cachedSettings,
+        ...(typeof status.provider === 'string' && status.provider.trim().length > 0 ? { provider: status.provider.trim() } : {}),
         ...(Number.isFinite(status.configuredContextWindow) ? { configuredContextWindow: status.configuredContextWindow } : {}),
         ...(Number.isFinite(status.longDecodeContinuations) ? { longDecodeContinuations: status.longDecodeContinuations } : {}),
       }
@@ -4884,7 +4931,8 @@ window.__ModuleLoader__.load({
     function ModelParameterRows(props) {
       const state = useStore(props.directory.store)
       const selection = state && state.current
-      const active = !!selection && selection.provider === PROVIDER
+      const providerId = useProviderId()
+      const active = !!selection && selection.provider === providerId
       const [status, setStatus] = React.useState(cachedSettings)
       const [busy, setBusy] = React.useState(false)
       // Accordion: at most one parameter panel is open at a time.
@@ -4893,11 +4941,11 @@ window.__ModuleLoader__.load({
       const contextButtonRef = React.useRef(null)
       const decodeButtonRef = React.useRef(null)
       React.useEffect(() => {
-        if (!active) return undefined
+        if (!active && (providerResolvedFromHost || !selection || !selection.provider)) return undefined
         let live = true
         props.client.statusNow().then((s) => { if (live && s) { rememberSettings(s); setStatus({ ...s }) } }).catch(() => { /* keep the last observation */ })
         return () => { live = false }
-      }, [active, props.client])
+      }, [active, props.client, selection && selection.provider])
       // Leaving the menu or locking the rows collapses any open panel.
       React.useEffect(() => {
         if (!active || props.locked) setOpenKey(null)

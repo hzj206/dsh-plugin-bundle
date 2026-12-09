@@ -474,6 +474,31 @@ export function nativeBridgeSystemPrompt(rulesText: string, toolContracts?: stri
 }
 
 /**
+ * Compute a paragraph-level delta between two DSH system prompts so mid-turn
+ * `<system_update>` notices appended to MCP tool results carry only the newly
+ * added or modified paragraphs instead of re-sending 10+ KB of unchanged prompt
+ * text (which would otherwise exceed `agy`'s inline MCP output cap and spill to
+ * disk).
+ * @param previous - previously delivered raw system prompt text, if known.
+ * @param next - updated raw system prompt text.
+ * @returns changed paragraphs joined by blank lines, or `''` when identical.
+ */
+export function diffSystemUpdate(previous: string | undefined, next: string): string {
+  const nextTrimmed = next.trim()
+  const prevTrimmed = previous?.trim() ?? ''
+  if (prevTrimmed.length === 0) return nextTrimmed
+  const prevList = prevTrimmed.split(/\n{2,}/).map(p => p.trim()).filter(Boolean)
+  const nextList = nextTrimmed.length === 0 ? [] : nextTrimmed.split(/\n{2,}/).map(p => p.trim()).filter(Boolean)
+  const prevSet = new Set(prevList)
+  const nextSet = new Set(nextList)
+  const changed = nextList.filter(p => !prevSet.has(p))
+  if (changed.length > 0) return changed.join('\n\n')
+  const removed = prevList.filter(p => !nextSet.has(p))
+  if (removed.length > 0) return removed.map(p => `[removed from system prompt]: ${p}`).join('\n\n')
+  return ''
+}
+
+/**
  * Render a list of messages as transcript text.
  * @param messages - earlier conversation messages.
  * @param cloak - whether to rewrite and cloak `<system_update>` blocks.

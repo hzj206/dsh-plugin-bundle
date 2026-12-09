@@ -111,6 +111,35 @@ export class KeyedMutex {
                 this.tails.delete(key);
         };
     }
+    /**
+     * Synchronously acquire the lock for one key if it is currently uncontended.
+     * @param key - lock key.
+     * @returns the release function, or undefined when the key is already held.
+     */
+    tryAcquire(key) {
+        if (this.tails.has(key))
+            return undefined;
+        let release;
+        const current = new Promise(resolve => { release = resolve; });
+        this.tails.set(key, current);
+        return () => {
+            release();
+            if (this.tails.get(key) === current)
+                this.tails.delete(key);
+        };
+    }
+    /**
+     * Whether any currently held lock key begins with `prefix`.
+     * @param prefix - key prefix to match.
+     * @returns true when at least one matching key is locked.
+     */
+    hasLockedPrefix(prefix) {
+        for (const key of this.tails.keys()) {
+            if (key.startsWith(prefix))
+                return true;
+        }
+        return false;
+    }
 }
 /**
  * Stable short digest of a JSON-serializable value.

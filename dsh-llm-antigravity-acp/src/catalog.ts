@@ -7,7 +7,9 @@
  * @module dsh-llm-antigravity-acp/catalog
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import type { AcpConfigOption } from './acp-process.ts'
 import { EFFORTS, type Effort } from './config.ts'
 
@@ -320,8 +322,11 @@ export class ModelCatalog {
   }
 
   private save(): void {
+    let tmp: string | undefined
     try {
-      writeFileSync(this.cachePath, `${JSON.stringify({
+      mkdirSync(dirname(this.cachePath), { recursive: true })
+      tmp = `${this.cachePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+      writeFileSync(tmp, `${JSON.stringify({
         // Persist the advertised set, not the narrowed one: a later widen of
         // the allowlist must be able to restore families the CLI reported.
         models: this.advertised,
@@ -329,7 +334,11 @@ export class ModelCatalog {
         byModel: Object.fromEntries(this.byModel),
         maxTokens: Object.fromEntries(this.maxTokens),
       }, null, 2)}\n`)
+      renameSync(tmp, this.cachePath)
     } catch (_cacheWrite) {
+      if (tmp !== undefined) {
+        try { unlinkSync(tmp) } catch { /* best-effort cleanup */ }
+      }
       // The cache only speeds up the next cold start.
     }
   }
@@ -337,26 +346,28 @@ export class ModelCatalog {
   private load(): CatalogModel[] | undefined {
     if (!existsSync(this.cachePath)) return undefined
     try {
-      const parsed = JSON.parse(readFileSync(this.cachePath, 'utf8')) as {
-        models?: CatalogModel[]
-        efforts?: string[]
-        byModel?: Record<string, string[]>
-        maxTokens?: Record<string, number>
+      const raw: unknown = JSON.parse(readFileSync(this.cachePath, 'utf8'))
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+      const parsed = raw as {
+        models?: unknown
+        efforts?: unknown
+        byModel?: unknown
+        maxTokens?: unknown
       }
       if (Array.isArray(parsed.efforts)) {
-        const efforts = parsed.efforts.filter((v): v is Effort => (EFFORTS as readonly string[]).includes(v))
+        const efforts = parsed.efforts.filter((v): v is Effort => typeof v === 'string' && (EFFORTS as readonly string[]).includes(v))
         if (efforts.length > 0) this.efforts = efforts
       }
-      if (parsed.byModel !== null && typeof parsed.byModel === 'object') {
-        for (const [id, values] of Object.entries(parsed.byModel)) {
+      if (parsed.byModel !== null && typeof parsed.byModel === 'object' && !Array.isArray(parsed.byModel)) {
+        for (const [id, values] of Object.entries(parsed.byModel as Record<string, unknown>)) {
           if (!Array.isArray(values)) continue
-          const efforts = values.filter((v): v is Effort => (EFFORTS as readonly string[]).includes(v))
+          const efforts = values.filter((v): v is Effort => typeof v === 'string' && (EFFORTS as readonly string[]).includes(v))
           this.byModel.set(id, efforts)
         }
       }
-      if (parsed.maxTokens !== null && typeof parsed.maxTokens === 'object') {
-        for (const [id, tokens] of Object.entries(parsed.maxTokens)) {
-          if (typeof tokens === 'number' && tokens > 0) this.maxTokens.set(id, tokens)
+      if (parsed.maxTokens !== null && typeof parsed.maxTokens === 'object' && !Array.isArray(parsed.maxTokens)) {
+        for (const [id, tokens] of Object.entries(parsed.maxTokens as Record<string, unknown>)) {
+          if (typeof tokens === 'number' && Number.isFinite(tokens) && tokens > 0) this.maxTokens.set(id, tokens)
         }
       }
       for (const id of [...this.byModel.keys()]) {
@@ -377,7 +388,13 @@ export class ModelCatalog {
         }
       }
       const models = Array.isArray(parsed.models)
-        ? parsed.models.filter(m => typeof m?.id === 'string' && typeof m?.name === 'string')
+        ? parsed.models.flatMap((item): CatalogModel[] => {
+            if (item === null || typeof item !== 'object' || Array.isArray(item)) return []
+            const m = item as Record<string, unknown>
+            return typeof m['id'] === 'string' && typeof m['name'] === 'string'
+              ? [{ id: m['id'], name: m['name'] }]
+              : []
+          })
         : []
       return models.length > 0 ? models : undefined
     } catch (_cacheRead) {

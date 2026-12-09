@@ -11,6 +11,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
+import { closeSync, existsSync, fstatSync, openSync, readSync } from 'node:fs'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { AcpConfigOption, AcpPermissionOutcome, AcpPermissionRequest, AcpProcess, AcpSessionListener } from './acp-process.ts'
@@ -53,6 +54,10 @@ export interface Conversation {
   writableRoots: readonly string[]
   configOptions: AcpConfigOption[]
   systemHash: string | undefined
+  /** Latest raw DSH system prompt text sent to this ACP session, used to diff mid-turn updates. */
+  lastSystemText: string | undefined
+  /** Oversized mid-turn notices deferred to the next user prompt so MCP tool results stay under 10 KB. */
+  pendingNextPromptText: string[]
   advertisedTools: BridgeTool[]
   advertisedToolNames: Set<string>
   knownTools: Map<string, string>
@@ -136,6 +141,7 @@ export function permissionState(conv: Conversation): PermissionGateState {
     writableRoots: conv.writableRoots,
     reportedToolCalls: conv.reportedToolCalls,
     advertisedToolNames: conv.advertisedToolNames,
+    activeToolNames: conv.toolNames,
   }
 }
 
@@ -409,4 +415,116 @@ export async function applyModelAndEffort(
   conv.model = model
   conv.effort = effectiveEffort
   return modelSwitched || levelSwitched
+}
+
+const LOG_TAIL_MAX_BYTES = 256 * 1024
+
+function readFileTailUtf8(filePath: string, maxBytes = LOG_TAIL_MAX_BYTES): string | undefined {
+  if (!existsSync(filePath)) return undefined
+  let fd: number | undefined
+  try {
+    fd = openSync(filePath, 'r')
+    const size = fstatSync(fd).size
+    if (size <= 0) return ''
+    const length = Math.min(size, maxBytes)
+    const offset = Math.max(0, size - length)
+    const buf = Buffer.allocUnsafe(length)
+    const read = readSync(fd, buf, 0, length, offset)
+    return buf.subarray(0, read).toString('utf8')
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+}
+
+/** Diagnostic verdict from inspecting an `agy acp` worker's boot log for one session. */
+export type SessionBootHealth =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: 'list-experiments-failed' | 'bridge-agent-fallback'; readonly detail: string }
+
+/**
+ * Inspect `agy acp`'s front router log (`<logFile>`) and per-session worker log
+ * (`<logFile>.<pid>`) immediately after `session/new` or `session/load` settles.
+ *
+ * When `/v1internal:listExperiments` fails transiently (e.g. `EOF`, HTTP 500),
+ * `agy 1.5.27` still succeeds on `session/new` / `session/load` and completes
+ * MCP `initialize` + `tools/list`, while silently stripping all `mcp_dsh_*`
+ * declarations (on `session/load`) or falling back from `--agent dsh-bridge`
+ * to its default 12 built-in tools permanently in SQLite (on `session/new`).
+ * @param logFile - path passed via `--log-file` to `agy acp`.
+ * @param sessionId - ACP session id returned by `session/new` or `session/load`.
+ * @param engineMode - active DSH engine mode (`bridge` or `native`).
+ * @returns whether the worker booted with customization flags & bridge agent intact.
+ */
+export function inspectSessionBootHealth(
+  logFile: string | undefined,
+  sessionId: string,
+  engineMode: EngineMode,
+): SessionBootHealth {
+  if (logFile === undefined || logFile.length === 0 || sessionId.length === 0) return { ok: true }
+  const frontTail = readFileTailUtf8(logFile)
+  if (frontTail === undefined || frontTail.length === 0) return { ok: true }
+
+  // Narrow to the current front process segment when logs were appended across restarts.
+  const frontStart = frontTail.lastIndexOf('Starting ACP front')
+  const frontSegment = frontStart >= 0 ? frontTail.slice(frontStart) : frontTail
+
+  // Under `--process-per-session`, map `sessionId` -> worker number -> worker PID -> `<logFile>.<pid>`.
+  const workerPidByNum = new Map<string, string>()
+  const startedRe = /front: started worker (\d+) \(pid (\d+)\)/g
+  let match: RegExpExecArray | null
+  while ((match = startedRe.exec(frontSegment)) !== null) {
+    if (match[1] !== undefined && match[2] !== undefined) workerPidByNum.set(match[1], match[2])
+  }
+
+  let workerNum: string | undefined
+  const servedMarker = `front: session ${sessionId} served by worker `
+  const servedAt = frontSegment.lastIndexOf(servedMarker)
+  if (servedAt >= 0) {
+    const rest = frontSegment.slice(servedAt + servedMarker.length)
+    const numMatch = /^(\d+)/.exec(rest)
+    if (numMatch?.[1] !== undefined) workerNum = numMatch[1]
+  }
+
+  const workerPid = workerNum !== undefined ? workerPidByNum.get(workerNum) : undefined
+  const workerLogPath = workerPid !== undefined ? `${logFile}.${workerPid}` : logFile
+  const workerText = workerLogPath === logFile ? frontSegment : readFileTailUtf8(workerLogPath)
+  if (workerText === undefined || workerText.length === 0) return { ok: true }
+
+  // Inspect only lines from the latest `session/new` or `session/load` handled by this worker.
+  const newAt = workerText.lastIndexOf('ACP Request received: session/new')
+  const loadAt = workerText.lastIndexOf('ACP Request received: session/load')
+  const reqStart = Math.max(newAt, loadAt)
+  const relevant = reqStart >= 0 ? workerText.slice(reqStart) : workerText
+
+  let experimentFailureDetail: string | undefined
+  let bridgeFallbackDetail: string | undefined
+
+  for (const rawLine of relevant.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line.length === 0) continue
+    if (engineMode === 'bridge' && line.includes('Agent "dsh-bridge" not found')) {
+      bridgeFallbackDetail = line.slice(-200)
+    }
+    if (line.includes('Failed to poll ListExperiments:')) {
+      // Pre-auth bootstrap always logs "You are not logged into Antigravity." before OAuth loads; ignore it.
+      if (!line.includes('You are not logged into Antigravity')) {
+        experimentFailureDetail = line.slice(-200)
+      }
+    } else if (line.includes('Mendel flags or policy changed')) {
+      // Background ListExperiments retry succeeded and hydrated flags.
+      experimentFailureDetail = undefined
+    }
+  }
+
+  if (bridgeFallbackDetail !== undefined) {
+    return { ok: false, reason: 'bridge-agent-fallback', detail: bridgeFallbackDetail }
+  }
+  if (experimentFailureDetail !== undefined) {
+    return { ok: false, reason: 'list-experiments-failed', detail: experimentFailureDetail }
+  }
+  return { ok: true }
 }

@@ -25,6 +25,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
 /** Supported time ranges for usage analytics queries. */
@@ -968,21 +969,103 @@ function emptyLedger(): UsageLedgerDisk {
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isFiniteNonNegative(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function parseLedgerBucketRow(raw: unknown): LedgerBucketRow | undefined {
+  if (!isPlainObject(raw)) return undefined
+  if (
+    typeof raw['day'] !== 'string' || raw['day'].length === 0
+    || typeof raw['modelId'] !== 'string'
+    || typeof raw['familyId'] !== 'string'
+    || typeof raw['familyName'] !== 'string'
+    || typeof raw['variantName'] !== 'string'
+    || !isFiniteNonNegative(raw['calls'])
+    || !isFiniteNonNegative(raw['inputTokens'])
+    || !isFiniteNonNegative(raw['cacheReadTokens'])
+    || !isFiniteNonNegative(raw['cacheWriteTokens'])
+    || !isFiniteNonNegative(raw['outputTokens'])
+    || !isFiniteNonNegative(raw['thoughtTokens'])
+    || !isFiniteNonNegative(raw['textOutTokens'])
+  ) {
+    return undefined
+  }
+  const modelEnum = typeof raw['modelEnum'] === 'number' && Number.isFinite(raw['modelEnum'])
+    ? raw['modelEnum']
+    : undefined
+  return {
+    day: raw['day'],
+    ...(modelEnum !== undefined ? { modelEnum } : {}),
+    modelId: raw['modelId'],
+    familyId: raw['familyId'],
+    familyName: raw['familyName'],
+    variantName: raw['variantName'],
+    calls: raw['calls'],
+    inputTokens: raw['inputTokens'],
+    cacheReadTokens: raw['cacheReadTokens'],
+    cacheWriteTokens: raw['cacheWriteTokens'],
+    outputTokens: raw['outputTokens'],
+    thoughtTokens: raw['thoughtTokens'],
+    textOutTokens: raw['textOutTokens'],
+  }
+}
+
+function parseLedgerFileEntry(raw: unknown): LedgerFileEntry | undefined {
+  if (!isPlainObject(raw)) return undefined
+  if (
+    typeof raw['sourceKey'] !== 'string' || raw['sourceKey'].length === 0
+    || typeof raw['path'] !== 'string'
+    || !isFiniteNonNegative(raw['mtimeMs'])
+    || !isFiniteNonNegative(raw['size'])
+    || !Array.isArray(raw['buckets'])
+  ) {
+    return undefined
+  }
+  const buckets: LedgerBucketRow[] = []
+  for (const item of raw['buckets']) {
+    const parsedRow = parseLedgerBucketRow(item)
+    if (parsedRow !== undefined) buckets.push(parsedRow)
+  }
+  return {
+    sourceKey: raw['sourceKey'],
+    path: raw['path'],
+    mtimeMs: raw['mtimeMs'],
+    size: raw['size'],
+    buckets,
+  }
+}
+
 function readLedgerFromDisk(filePath: string): UsageLedgerDisk {
   if (!existsSync(filePath)) return emptyLedger()
   try {
     const raw = readFileSync(filePath, 'utf8')
-    const parsed = JSON.parse(raw) as Partial<UsageLedgerDisk>
-    if (parsed === null || typeof parsed !== 'object' || parsed.version !== 1) return emptyLedger()
+    const parsed: unknown = JSON.parse(raw)
+    if (!isPlainObject(parsed) || parsed['version'] !== 1) return emptyLedger()
+    const knownEnums: Record<string, KnownModelEnumEntry> = {}
+    if (isPlainObject(parsed['knownEnums'])) {
+      for (const [key, value] of Object.entries(parsed['knownEnums'])) {
+        if (isPlainObject(value) && typeof value['modelId'] === 'string' && typeof value['displayName'] === 'string') {
+          knownEnums[key] = { modelId: value['modelId'], displayName: value['displayName'] }
+        }
+      }
+    }
+    const files: Record<string, LedgerFileEntry> = {}
+    if (isPlainObject(parsed['files'])) {
+      for (const [key, value] of Object.entries(parsed['files'])) {
+        const entry = parseLedgerFileEntry(value)
+        if (entry !== undefined) files[key] = entry
+      }
+    }
     return {
       version: 1,
-      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
-      knownEnums: parsed.knownEnums !== null && typeof parsed.knownEnums === 'object' && !Array.isArray(parsed.knownEnums)
-        ? { ...parsed.knownEnums }
-        : {},
-      files: parsed.files !== null && typeof parsed.files === 'object' && !Array.isArray(parsed.files)
-        ? { ...parsed.files }
-        : {},
+      updatedAt: typeof parsed['updatedAt'] === 'string' ? parsed['updatedAt'] : new Date().toISOString(),
+      knownEnums,
+      files,
     }
   } catch {
     return emptyLedger()
@@ -1074,10 +1157,11 @@ function conversationDirsForAccount(account: UsageAccountSource, platform: NodeJ
   return out
 }
 
-function standaloneCliDirFor(accounts: readonly UsageAccountSource[]): string | undefined {
-  const sys = accounts.find(a => a.system)
-  if (sys === undefined || sys.homeDir.length === 0) return undefined
-  return join(sys.homeDir, '.gemini', 'antigravity-cli', 'conversations')
+function standaloneCliDirFor(accounts: readonly UsageAccountSource[], fallbackHomeDir?: string): string | undefined {
+  const sys = accounts.find(a => a.system && a.homeDir.length > 0)
+  const home = sys?.homeDir ?? (fallbackHomeDir !== undefined && fallbackHomeDir.length > 0 ? fallbackHomeDir : homedir())
+  if (home.length === 0) return undefined
+  return join(home, '.gemini', 'antigravity-cli', 'conversations')
 }
 
 /**
@@ -1090,7 +1174,7 @@ export class UsageLedgerStore {
 
   /**
    * @param ledgerPath - absolute path to `usage-ledger.json`.
-   * @param options - injectable platform, scan TTL, and clock for tests.
+   * @param options - injectable platform, scan TTL, clock, and standalone home directory for tests.
    */
   constructor(
     private readonly ledgerPath: string,
@@ -1098,6 +1182,7 @@ export class UsageLedgerStore {
       platform?: NodeJS.Platform
       scanTtlMs?: number
       now?: () => number
+      standaloneHomeDir?: string
     } = {},
   ) {}
 
@@ -1159,7 +1244,7 @@ export class UsageLedgerStore {
           scanDirs.push({ sourceKey: acc.accountId, dir })
         }
       }
-      const standaloneDir = standaloneCliDirFor(accounts)
+      const standaloneDir = standaloneCliDirFor(accounts, this.options.standaloneHomeDir)
       if (standaloneDir !== undefined) {
         const sk = normalizePathKey(standaloneDir, this.platform())
         if (!seenDirKeys.has(sk)) {

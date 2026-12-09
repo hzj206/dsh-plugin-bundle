@@ -3816,3 +3816,142 @@ test('Usage AccountSelect scales to 8 accounts without segmented overflow, prese
   assert.equal(trigger().props['aria-expanded'], false)
   view.unmount()
 })
+
+test('Bug #12: host RuntimeStatus exposes custom provider id and QuotaPill + ModelParameterRows follow it dynamically', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { AntigravityRuntime } = await import('../lib/runtime.js')
+  const home = mkdtempSync(join(tmpdir(), 'agy-u7-provider-'))
+  let rt
+  try {
+    rt = new AntigravityRuntime({
+      config: {
+        provider: 'antigravity-work',
+        displayName: 'Antigravity Work',
+        modelDisplayNames: {},
+        binary: '',
+        home,
+        defaultEffort: 'high',
+        contextWindow: 0,
+        visibleModels: [],
+        quotaCacheTtlSeconds: 60,
+        longDecodeContinuations: 3,
+        degradeAction: 'fallback',
+        engineMode: 'bridge',
+        promptCloak: true,
+        realUsageCompaction: false,
+        cliOnlyQuota: true,
+        accounts: [],
+      },
+      platform: 'linux',
+      log: { info() {}, warn() {}, error() {}, debug() {} },
+      runCommand: async () => ({ code: 1, stdout: '', stderr: '' }),
+      spawnAcp: () => { throw new Error('unused') },
+      readImage: async () => undefined,
+      canReadImages: () => false,
+      onModelsChanged() {},
+      isSubagentSession: () => false,
+    })
+    const hostStatus = rt.status()
+    assert.equal(hostStatus.provider, 'antigravity-work', 'RuntimeStatus.provider must reflect configured host provider id')
+
+    const { registered, mount, store } = loadClientPlugin({
+      language: 'zh-CN',
+      remoteService: {
+        status: async () => hostStatus,
+        quota: async () => ({
+          status: 'ok',
+          model: 'gemini-4-neon',
+          updatedAt: new Date(FIXED_NOW).toISOString(),
+          groups: [{
+            kind: 'gemini',
+            name: 'Gemini',
+            description: '',
+            buckets: [{ id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remainingFraction: 0.9, resetTime: isoAfterHours(48) }],
+          }],
+        }),
+        configure: async (patch) => ({ ...hostStatus, configuredContextWindow: patch.contextWindow ?? hostStatus.configuredContextWindow }),
+      },
+    })
+    store.setCurrent({ provider: 'antigravity-work', model: 'gemini-4-neon' })
+
+    const pillSlot = registered.get('conversation.input.right')
+    const pillView = mount(pillSlot.Component, pillSlot.meta.inject('sess-custom-provider'))
+    const paramsSlot = registered.get('conversation.input.model.parameters')
+    const paramsView = mount(paramsSlot.Component, {
+      ...paramsSlot.meta.inject('sess-custom-provider'),
+      locked: false,
+      dismiss() {},
+      reportFailure() {},
+    })
+    await flush()
+
+    assert.ok(pillView.tree !== null, 'QuotaPill must render when selection.provider matches host custom provider id')
+    assert.ok(findOne(pillView.tree, (n) => n.tag === 'button'), 'QuotaPill trigger button must render')
+    assert.ok(paramsView.tree !== null, 'ModelParameterRows must render when selection.provider matches host custom provider id')
+    assert.equal(findAll(paramsView.tree, (n) => n.props && n.props.role === 'menuitem').length, 2)
+
+    // Unrelated providers (including hardcoded default 'antigravity' when host is configured as 'antigravity-work') stay hidden.
+    store.setCurrent({ provider: 'antigravity', model: 'gemini-4-neon' })
+    await flush()
+    assert.equal(pillView.tree, null, 'QuotaPill must hide when selection.provider does not match host custom provider id')
+    assert.equal(paramsView.tree, null, 'ModelParameterRows must hide when selection.provider does not match host custom provider id')
+
+    pillView.unmount()
+    paramsView.unmount()
+  } finally {
+    if (rt) await rt.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Bug #12 (cold-boot race): QuotaPill and ModelParameterRows still discover custom provider id when remote mounts after apply()', async () => {
+  let remoteReady = false
+  const customStatus = {
+    provider: 'antigravity-eu',
+    state: 'ready',
+    version: '1.5.27',
+    contextWindow: 1_048_576,
+    configuredContextWindow: 0,
+    defaultEffort: 'high',
+    longDecodeContinuations: 3,
+    accounts: [],
+  }
+  const { registered, mount, store } = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      status: async () => (remoteReady ? customStatus : undefined),
+      quota: async () => ({
+        status: 'ok',
+        model: 'gemini-4-neon',
+        updatedAt: new Date(FIXED_NOW).toISOString(),
+        groups: [{
+          kind: 'gemini',
+          name: 'Gemini',
+          description: '',
+          buckets: [{ id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remainingFraction: 0.85, resetTime: isoAfterHours(24) }],
+        }],
+      }),
+    },
+  })
+  // apply(ctx) ran while remote was disconnected (statusNow returned undefined).
+  await flush()
+  remoteReady = true
+  store.setCurrent({ provider: 'antigravity-eu', model: 'gemini-4-neon' })
+
+  const pillSlot = registered.get('conversation.input.right')
+  const pillView = mount(pillSlot.Component, pillSlot.meta.inject('sess-cold-eu'))
+  const paramsSlot = registered.get('conversation.input.model.parameters')
+  const paramsView = mount(paramsSlot.Component, {
+    ...paramsSlot.meta.inject('sess-cold-eu'),
+    locked: false,
+    dismiss() {},
+    reportFailure() {},
+  })
+  await flush()
+
+  assert.ok(pillView.tree !== null, 'QuotaPill must recover custom provider id once remote connects')
+  assert.ok(paramsView.tree !== null, 'ModelParameterRows must recover custom provider id once remote connects')
+  pillView.unmount()
+  paramsView.unmount()
+})

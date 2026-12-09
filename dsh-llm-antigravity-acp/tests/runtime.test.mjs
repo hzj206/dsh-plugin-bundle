@@ -896,7 +896,29 @@ test('permission gate routes agy generic call_mcp_tool dispatcher via its Server
     }, port), { outcome: 'selected', optionId: 'allow' })
   }
 
-  // A tool the session does not advertise is still refused.
+  // A dynamically added tool present in `activeToolNames` (even though not in initial
+  // `advertisedToolNames`) is allowed directly without warning.
+  {
+    const before = warnings.length
+    const reported = new Map()
+    recordReportedToolCall({ reportedToolCalls: reported }, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cm_dyn',
+      name: 'call_mcp_tool',
+      kind: 'other',
+      rawInput: { ServerName: 'dsh', ToolName: 'browser_console_eval' },
+    })
+    assert.deepEqual(answerPermission(makeState(reported, { activeToolNames: new Set(['bash', 'web_fetch', 'browser_console_eval']) }), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'cm_dyn', name: 'call_mcp_tool', kind: 'other', rawInput: { ServerName: 'dsh', ToolName: 'browser_console_eval' } },
+      options,
+    }, port), { outcome: 'selected', optionId: 'allow' })
+    assert.equal(warnings.length, before, 'active dynamically added tool must not emit an unoffered warning')
+  }
+
+  // An unoffered tool on `call_mcp_tool` with explicit `ServerName: "dsh"` after a
+  // completed MCP handshake is forwarded to our loopback bridge (which rejects it with
+  // a recoverable `isError: true` tool error instead of aborting the turn).
   {
     const reported = new Map()
     recordReportedToolCall({ reportedToolCalls: reported }, {
@@ -909,6 +931,30 @@ test('permission gate routes agy generic call_mcp_tool dispatcher via its Server
     assert.deepEqual(answerPermission(makeState(reported), {
       sessionId: 's1',
       toolCall: { toolCallId: 'cm_3', name: 'call_mcp_tool', kind: 'other', rawInput: { ServerName: 'dsh', ToolName: 'not_a_tool' } },
+      options,
+    }, port), { outcome: 'selected', optionId: 'allow' })
+
+    // Without a completed MCP handshake, an unoffered `call_mcp_tool` target is still refused.
+    assert.deepEqual(answerPermission(makeState(reported), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'cm_3', name: 'call_mcp_tool', kind: 'other', rawInput: { ServerName: 'dsh', ToolName: 'not_a_tool' } },
+      options,
+    }, { hasHandshake: () => false, warn: () => {} }), { outcome: 'selected', optionId: 'deny' })
+  }
+
+  // Omitted `ServerName` on `call_mcp_tool` MUST still refuse unoffered tools at the gate.
+  {
+    const reported = new Map()
+    recordReportedToolCall({ reportedToolCalls: reported }, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cm_noSrv_unoffered',
+      name: 'call_mcp_tool',
+      kind: 'other',
+      rawInput: { ToolName: 'not_a_tool' },
+    })
+    assert.deepEqual(answerPermission(makeState(reported), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'cm_noSrv_unoffered', name: 'call_mcp_tool', kind: 'other', rawInput: { ToolName: 'not_a_tool' } },
       options,
     }, port), { outcome: 'selected', optionId: 'deny' })
   }

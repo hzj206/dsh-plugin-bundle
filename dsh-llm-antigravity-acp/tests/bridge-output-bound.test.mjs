@@ -11,10 +11,10 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AntigravityAdapter } from '../lib/adapter.js'
-import { bridgeSystemPrompt } from '../lib/history.js'
+import { bridgeSystemPrompt, diffSystemUpdate } from '../lib/history.js'
 import { AntigravityRuntime } from '../lib/runtime.js'
 import {
-  boundBridgeContent, boundBridgeToolText, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, READ_PAGING_NOTE, toBridgeTools,
+  boundBridgeContent, boundBridgeToolText, consumeToolDelta, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, READ_PAGING_NOTE, toBridgeTools,
 } from '../lib/tool-bridge.js'
 
 const bytes = text => Buffer.byteLength(text, 'utf8')
@@ -238,4 +238,119 @@ test('a failed read is bounded head and tail instead of paged', () => {
 test('the read paging note stands alone on an empty description', () => {
   const [tool] = toBridgeTools([{ name: 'read', description: '', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } }])
   assert.equal(tool.description.replaceAll('\u200b', ''), READ_PAGING_NOTE)
+})
+
+test('diffSystemUpdate returns only newly added or modified paragraphs', () => {
+  const base = 'Paragraph one.\n\nParagraph two stays unchanged.\n\nParagraph three.'
+  assert.equal(diffSystemUpdate(base, base), '')
+  assert.equal(diffSystemUpdate(base, `${base}\n\nBrowser bridge connected.`), 'Browser bridge connected.')
+  assert.equal(
+    diffSystemUpdate(base, 'Paragraph one.\n\nParagraph two edited.\n\nParagraph three.'),
+    'Paragraph two edited.',
+  )
+  assert.equal(diffSystemUpdate(undefined, 'Fresh prompt.'), 'Fresh prompt.')
+})
+
+test('consumeToolDelta compacts and defers overflow when bounded by maxBytes', () => {
+  const conv = { advertisedToolNames: new Set(['read']), knownTools: new Map() }
+  const burst = Array.from({ length: 20 }, (_, i) => ({
+    name: `browser_tool_${i}`,
+    description: `Perform browser operation #${i} with detailed guidance. ${'Extra docs. '.repeat(25)}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        selector: { type: 'string', description: 'CSS selector for target element on the page.' },
+        expression: { type: 'string', description: 'JavaScript expression evaluated in page context.' },
+      },
+      required: ['selector'],
+    },
+  }))
+
+  // With a 3,600-byte budget, all 20 tools compact cleanly to signatures in one shot.
+  const compacted = consumeToolDelta(conv, burst, 3_600)
+  assert.ok(bytes(compacted) <= 3_600, `compacted delta is ${bytes(compacted)} bytes`)
+  assert.match(compacted, /browser_tool_0\(selector\*, expression\)/)
+  assert.match(compacted, /browser_tool_19\(selector\*, expression\)/)
+  assert.equal(consumeToolDelta(conv, burst, 3_600), '', 'all committed tools should not re-emit')
+
+  // With a very tight budget, only fitting tools are committed; the remainder arrives on the next call.
+  const convTight = { advertisedToolNames: new Set(['read']), knownTools: new Map() }
+  assert.equal(consumeToolDelta(convTight, burst, 30), '', 'budget below header overhead emits nothing and commits nothing')
+  assert.equal(convTight.knownTools.size, 0)
+  const part1 = consumeToolDelta(convTight, burst, 800)
+  assert.ok(bytes(part1) > 0 && bytes(part1) <= 800, `part1 is ${bytes(part1)} bytes`)
+  assert.ok(convTight.knownTools.size > 0 && convTight.knownTools.size < burst.length)
+  const part2 = consumeToolDelta(convTight, burst)
+  assert.match(part2, /browser_tool_19/)
+  assert.equal(convTight.knownTools.size, burst.length)
+})
+
+test('mid-turn tool burst + full system_update stays within MAX_BRIDGE_RESULT_BYTES and avoids disk spill', { timeout: 60_000 }, async () => {
+  const adapter = makeAdapter()
+  const basePrompt = [
+    'You are an AI agent powered by DeepSeek Harness.',
+    ...Array.from({ length: 40 }, (_, i) => `Static guidance paragraph #${i}: ${'word '.repeat(55)}`),
+  ].join('\n\n')
+  assert.ok(bytes(basePrompt) > 12_000, 'base system prompt should exceed 12 KB')
+  const sys = { id: 'sys', role: 'system', content: [{ type: 'text', text: basePrompt }], source: { kind: 'system-prompt' } }
+  const user = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'CALL read {"file_path":"/w/src/big.ts"}' }], source: { kind: 'user' } }
+  const readTool = { name: 'read', description: 'Read a file', parameters: { type: 'object', properties: { file_path: { type: 'string' }, offset: { type: 'number' }, limit: { type: 'number' } }, required: ['file_path'] } }
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-midturn-burst', tools: [readTool] }
+  const step1 = await collect(adapter.stream({ ...base, messages: [sys, user] }))
+  const call = step1.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+  assert.equal(call.name, 'read')
+
+  // Mid-turn: 20 browser tools are added and DSH appends an updated full system message
+  // carrying the 12 KB base prompt (including a sanitized sentence) plus one new paragraph.
+  const browserTools = Array.from({ length: 20 }, (_, i) => ({
+    name: i === 0 ? 'browser_console_eval' : `browser_devtools_${i}`,
+    description: `Browser devtools operation ${i}. ${'Long tool documentation text. '.repeat(20)}`,
+    parameters: {
+      type: 'object',
+      properties: {
+        expression: { type: 'string', description: 'JS expression to evaluate in controlled tab.' },
+        frame: { type: 'number', description: 'Optional iframe index.' },
+      },
+      required: ['expression'],
+    },
+  }))
+  const assistant = { id: 'a1', role: 'assistant', content: step1.filter(c => c.type === 'block-end').map(c => c.block), source: { kind: 'model', provider: 'antigravity', model: 'gemini-4-argon' } }
+  const result = { id: 't1', role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: readOutput({ to: 2000, total: 2400 }) }], source: { kind: 'tool', callId: call.id } }
+  const sysUpdate = {
+    id: 'sys2',
+    role: 'system',
+    content: [{ type: 'text', text: `${basePrompt}\n\nBrowser DevTools extension is now attached.` }],
+    source: { kind: 'system-prompt' },
+  }
+  const step2 = await collect(adapter.stream({
+    ...base,
+    tools: [readTool, ...browserTools],
+    messages: [sys, user, assistant, result, sysUpdate],
+  }))
+  const reply = step2.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+  assert.ok(reply.startsWith('RESULT(read)='), reply.slice(0, 80))
+  const delivered = reply.slice('RESULT(read)='.length)
+  const uncloaked = delivered.replaceAll('\u200b', '')
+  assert.ok(bytes(delivered) <= MAX_BRIDGE_RESULT_BYTES, `mid-turn result with burst+system_update was ${bytes(delivered)} bytes (> ${MAX_BRIDGE_RESULT_BYTES})`)
+  assert.match(uncloaked, /<system_update>\nBrowser DevTools extension is now attached\.\n<\/system_update>/)
+  assert.doesNotMatch(uncloaked, /Static guidance paragraph #0/, 'unchanged system paragraphs must not be resent mid-turn')
+  assert.doesNotMatch(uncloaked, /coding agent in this session/, 'sanitized unchanged sentences must not falsely re-emit in system_update')
+  assert.match(uncloaked, /browser_console_eval/, 'newly added browser tool must remain visible inline')
+})
+
+test('unknown tool error suggests matching prefix tools for immediate self-recovery', { timeout: 60_000 }, async () => {
+  const adapter = makeAdapter()
+  const sys = { id: 'sys', role: 'system', content: [{ type: 'text', text: 'You are DSH.' }], source: { kind: 'system-prompt' } }
+  const browserEval = { name: 'browser_console_eval', description: 'Eval JS', parameters: { type: 'object', properties: { expression: { type: 'string' } } } }
+  const browserSnap = { name: 'browser_snapshot', description: 'Snapshot', parameters: { type: 'object', properties: {} } }
+  const step = await collect(adapter.stream({
+    provider: 'antigravity',
+    model: 'gemini-4-argon',
+    sessionId: 'S-unknown-hint',
+    tools: [browserEval, browserSnap],
+    messages: [sys, { id: 'u1', role: 'user', content: [{ type: 'text', text: 'CALL dsh_call_tool {"name":"browser_execute","arguments":{}}' }], source: { kind: 'user' } }],
+  }))
+  const reply = step.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+  assert.match(reply, /The harness has no tool named browser_execute/)
+  assert.match(reply, /Available browser_\* tools: browser_console_eval, browser_snapshot/)
 })

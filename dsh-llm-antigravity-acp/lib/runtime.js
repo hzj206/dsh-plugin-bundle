@@ -13,14 +13,14 @@ import { basename, join } from 'node:path';
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import { AccountHealthStore, DEFAULT_TOS_APPEAL_URL, readActiveAccountRecord, readSessionAccountPins, writeActiveAccountRecord, writeSessionAccountPins, } from './account-health.js';
 import { AcpProcess } from './acp-process.js';
-import { applyModelAndEffort, detachBridge, freshReanswer, historyPrefixIntact, isOwnMessage, MAIN_PURPOSE, mountBridge, pendingInput, permissionState, planPrompt, } from './acp-session.js';
+import { applyModelAndEffort, detachBridge, freshReanswer, historyPrefixIntact, inspectSessionBootHealth, isOwnMessage, MAIN_PURPOSE, mountBridge, pendingInput, permissionState, planPrompt, } from './acp-session.js';
 import { AccountPool, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, loginCommand, pluginHome, proxyUrlFromEnv, readAccountEmail, readAccountIdentity, SYSTEM_ACCOUNT_ID, TRANSIENT_COOLDOWN_MS, } from './accounts.js';
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from './catalog.js';
 import { isTosSuspensionText, isVerificationText, parseAcpTierMeta } from './cloudcode.js';
 import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS } from './config.js';
 import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice } from './conversation.js';
 import { latestSlotTokenState, readStoredCredentialFileRaw, readStoredCredentialRaw, unlockAccountKeychain, writeSlotCredentialFile } from './credential.js';
-import { AGENT_TOOL_PREFIX, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest, renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES, } from './history.js';
+import { AGENT_TOOL_PREFIX, cloakProse, diffSystemUpdate, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest, renderFullToolContracts, renderTranscript, replayPrompt, sanitizeSystemPrompt, splitSystem, textOf, UNLOCKED_REPLAY_BUDGET_BYTES, } from './history.js';
 import { labeled } from './labels.js';
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.js';
 import { McpBridge } from './mcp-bridge.js';
@@ -30,8 +30,8 @@ import { RouteHealth } from './route-health.js';
 import { RunFingerprintCache } from './run-fingerprint.js';
 import { SessionStore } from './session-store.js';
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel } from './slots.js';
-import { answerPermission as decidePermission, boundBridgeContent, consumeToolDelta, filterToolsForEngineMode, MAX_EAGER_BRIDGE_TOOL_BYTES, resolveActiveToolSchemas, toBridgeTools, } from './tool-bridge.js';
-import { hasGenMetadata, isGemini4Flagship, isHighReasoningEffort, peekMaxGenMetadataIdx, peekMaxModelStepIdx, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, } from './usage-db.js';
+import { answerPermission as decidePermission, boundBridgeContent, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, resolveActiveToolSchemas, splitUtf8Prefix, toBridgeTools, } from './tool-bridge.js';
+import { detectUsageTableSource, isGemini4Flagship, isHighReasoningEffort, peekMaxGenMetadataIdx, peekMaxModelStepIdx, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, } from './usage-db.js';
 import { UsageLedgerStore, } from './usage-stats.js';
 import { delay, digest, isPermanentAuthErrorText, KeyedMutex, nonInteractiveCliEnv, redactSecrets } from './util.js';
 import { parseImportedCredential, parseOAuthBlob, readWindowsCredential, writeWindowsCredential } from './wincred.js';
@@ -71,6 +71,11 @@ const FALLBACK_ACP_CLIENT_VERSION = '1.5.5';
 const NO_ACCOUNT_MESSAGE = '没有可用的 Antigravity 账号，请在设置页添加账号或使用本机登录。';
 const CONTINUE_PROMPT = 'Continue exactly where your previous output stopped. Do not repeat any earlier text.';
 const REROLL_CONTINUATION_PROMPT = '[HARNESS_NOTICE] Your previous attempt was discarded before reaching the user because upstream routed it to a degraded fallback node without executing any tools. Disregard any prior unexecuted draft, inspect the full context and workspace with your tools as needed, and complete my latest request above from scratch.';
+/** Retry delays when an `agy` session worker booted with failed `ListExperiments` or `dsh-bridge` fallback. */
+const SESSION_BOOT_RETRY_DELAYS_MS = [250, 750];
+/** Marker for a transient ACP worker boot failure (`ListExperiments` / `dsh-bridge` fallback) that must not erase persisted sessions. */
+class SessionBootDegradedError extends Error {
+}
 /** Owner of the ACP processes, the MCP bridge, and every conversation. */
 export class AntigravityRuntime {
     host;
@@ -88,6 +93,10 @@ export class AntigravityRuntime {
     pool;
     slots = new Map();
     logins = new Map();
+    /** Per-account login lifecycle generation bumped on every cancel/restart to invalidate superseded in-flight logins. */
+    loginGenerations = new Map();
+    /** In-flight `agy acp --login` children spawned before `readLoginUrl` settles so cancel/dispose terminates them immediately. */
+    startingLogins = new Map();
     sessionAccountPins;
     activeAccountId;
     /** Monotonic epoch bumped on local credential mutations so stale background refreshes never clobber fresh slots. */
@@ -97,6 +106,8 @@ export class AntigravityRuntime {
     lastAccount;
     conversations = new Map();
     tenants = new Map();
+    /** Recently detached tenants kept authorized briefly while `session/close` drains `notifications/cancelled` and `DELETE`. */
+    closingTenants = new Map();
     /** Per-turn call-id tags already issued or observed in history; keeps `<rootCallId>:ptc:<n>` unique session-wide. */
     usedTurnTags = new Set();
     mutex = new KeyedMutex();
@@ -249,6 +260,8 @@ export class AntigravityRuntime {
             promptCloak: conv.promptCloak ?? (conv.engineMode === 'native' ? false : true),
             ...(conv.sessionCwd !== undefined ? { sessionCwd: conv.sessionCwd } : {}),
             systemHash: conv.systemHash,
+            ...(conv.lastSystemText !== undefined ? { lastSystemText: conv.lastSystemText } : {}),
+            ...(conv.pendingNextPromptText.length > 0 ? { pendingNextPromptText: [...conv.pendingNextPromptText] } : {}),
             knownIds: [...conv.knownIds],
             advertisedTools: conv.advertisedTools.map(t => ({ ...t })),
             knownTools: [...conv.knownTools.entries()],
@@ -500,20 +513,28 @@ export class AntigravityRuntime {
         }
     }
     stopSlotProcess(slot, reason) {
+        slot.generation += 1;
         const proc = slot.process;
+        const startingProc = slot.startingProcess;
         for (const conv of this.conversations.values()) {
-            if (conv.accountId === slot.layout.id || (proc !== undefined && conv.process === proc)) {
+            if (conv.accountId === slot.layout.id
+                || (proc !== undefined && conv.process === proc)
+                || (startingProc !== undefined && conv.process === startingProc)) {
                 this.dropTurn(conv, reason);
                 void this.resetSession(conv);
             }
         }
         slot.process = undefined;
+        slot.startingProcess = undefined;
         slot.starting = undefined;
         slot.engineMode = undefined;
         slot.frontCwd = undefined;
         slot.state = 'idle';
         slot.error = undefined;
-        proc?.stop();
+        if (proc !== undefined)
+            void proc.stop();
+        if (startingProc !== undefined && startingProc !== proc)
+            void startingProc.stop();
     }
     applyAccounts() {
         const layouts = this.resolveLayouts(this.host.config);
@@ -522,14 +543,13 @@ export class AntigravityRuntime {
         for (const [id, slot] of [...this.slots]) {
             if (live.has(id))
                 continue;
+            this.cancelLogin(id);
+            this.stopSlotProcess(slot, 'The account serving this conversation was removed.');
             for (const conv of this.conversations.values()) {
                 if (conv.accountId !== id)
                     continue;
-                this.dropTurn(conv, 'The account serving this conversation was removed.');
-                void this.resetSession(conv);
                 conv.accountId = undefined;
             }
-            slot.process?.stop();
             this.slots.delete(id);
             this.health.delete(id);
         }
@@ -548,7 +568,7 @@ export class AntigravityRuntime {
                 this.slots.set(layout.id, newSlot(layout, this.platform));
                 continue;
             }
-            if (rebaseSlot(slot, layout, this.platform) && slot.process !== undefined) {
+            if (rebaseSlot(slot, layout, this.platform) && (slot.process !== undefined || slot.starting !== undefined)) {
                 this.stopSlotProcess(slot, 'Account environment changed; restarting ACP front.');
             }
         }
@@ -864,6 +884,7 @@ export class AntigravityRuntime {
         const sessionAccounts = this.collectSessionAccounts();
         const pinnedSessions = this.collectPinnedSessions();
         return {
+            provider: this.host.config.provider,
             displayName: this.displayName(),
             modelDisplayNames: this.modelDisplayNames(),
             state: this.overallState(),
@@ -1325,6 +1346,16 @@ export class AntigravityRuntime {
         }
         return false;
     }
+    launchSlotStart(slot, preferredCwd) {
+        if (slot.starting !== undefined)
+            return slot.starting;
+        const tracked = this.startSlot(slot, preferredCwd).finally(() => {
+            if (slot.starting === tracked)
+                slot.starting = undefined;
+        });
+        slot.starting = tracked;
+        return tracked;
+    }
     async ensureSlotReady(slot, preferredCwd) {
         if (this.disposed)
             throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT');
@@ -1342,12 +1373,10 @@ export class AntigravityRuntime {
         }
         if (slot.process?.alive === true)
             return slot.process;
-        slot.starting ??= this.startSlot(slot, preferredCwd).finally(() => { slot.starting = undefined; });
-        const proc = await slot.starting;
+        const proc = await this.launchSlotStart(slot, preferredCwd);
         if (slot.engineMode !== this.engineMode()) {
             this.stopSlotProcess(slot, 'Antigravity engine mode changed during startup; restarting ACP front.');
-            slot.starting ??= this.startSlot(slot, preferredCwd).finally(() => { slot.starting = undefined; });
-            return slot.starting;
+            return this.launchSlotStart(slot, preferredCwd);
         }
         return proc;
     }
@@ -1432,11 +1461,17 @@ export class AntigravityRuntime {
                 resolve();
             });
         });
+        for (const child of this.startingLogins.values()) {
+            child.terminate();
+            pendingExits.push(awaitBoundedChildExit(child));
+        }
+        this.startingLogins.clear();
         for (const session of this.logins.values()) {
             session.child.terminate();
             pendingExits.push(awaitBoundedChildExit(session.child));
         }
         this.logins.clear();
+        this.loginGenerations.clear();
         for (const conv of this.conversations.values()) {
             if (conv.turn === undefined)
                 this.persistConversation(conv);
@@ -1445,9 +1480,21 @@ export class AntigravityRuntime {
         }
         this.conversations.clear();
         this.tenants.clear();
-        const inFlightStarts = [...this.slots.values()]
-            .map(slot => slot.starting)
-            .filter((task) => task !== undefined);
+        for (const [key, draining] of this.closingTenants.entries()) {
+            clearTimeout(draining.timer);
+            this.bridge.forgetTenant(key);
+        }
+        this.closingTenants.clear();
+        const inFlightStarts = [];
+        for (const slot of this.slots.values()) {
+            slot.generation += 1;
+            if (slot.startingProcess !== undefined) {
+                pendingExits.push(slot.startingProcess.stop());
+                slot.startingProcess = undefined;
+            }
+            if (slot.starting !== undefined)
+                inFlightStarts.push(slot.starting);
+        }
         if (inFlightStarts.length > 0) {
             await Promise.allSettled(inFlightStarts);
         }
@@ -1456,6 +1503,7 @@ export class AntigravityRuntime {
                 pendingExits.push(slot.process.stop());
             }
             slot.process = undefined;
+            slot.startingProcess = undefined;
             slot.starting = undefined;
             slot.engineMode = undefined;
             slot.frontCwd = undefined;
@@ -1782,6 +1830,7 @@ export class AntigravityRuntime {
         const freshSession = conv.sessionId === undefined;
         if (freshSession) {
             conv.systemHash = digest(systemText);
+            conv.lastSystemText = systemText;
             await this.openSession(conv, slot, engineMode, promptCloak, effectiveCwd, systemText, activeSchemas, tools, proc);
         }
         const switched = await this.select(conv, proc, options.model, effort);
@@ -1794,13 +1843,22 @@ export class AntigravityRuntime {
             : LOCKED_REPLAY_BUDGET_BYTES;
         let blocks;
         if (plan.rebuild) {
+            for (const m of [...plan.history, ...plan.input]) {
+                if (m.role === 'system') {
+                    const raw = textOf(m.content);
+                    conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(raw) : raw;
+                }
+            }
             blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak);
         }
         else {
-            blocks = await inputPrompt(plan.input, this.host.readImage, { omitPureToolUpdates: true, cloak: promptCloak });
+            const compactInput = this.diffSystemMessages(conv, plan.input, promptCloak);
+            blocks = await inputPrompt(compactInput, this.host.readImage, { omitPureToolUpdates: true, cloak: promptCloak });
+            const deferred = conv.pendingNextPromptText.splice(0);
             const toolDelta = consumeToolDelta(conv, tools);
-            if (toolDelta.length > 0)
-                blocks.unshift({ type: 'text', text: `${toolDelta}\n\n` });
+            const prefix = [...deferred, toolDelta].filter(Boolean).join('\n\n');
+            if (prefix.length > 0)
+                blocks.unshift({ type: 'text', text: `${prefix}\n\n` });
         }
         const nextKnownIds = messageIds(preparedMessages);
         conv.reportedToolCalls.clear();
@@ -1867,6 +1925,7 @@ export class AntigravityRuntime {
             conv.reanswer.blocks = original;
             conv.reanswer.blocksAreReplay = state.blocksAreReplay;
             conv.systemHash = digest(system);
+            conv.lastSystemText = system;
             // Tag the replayed system text so the fresh session's first 2048-token block hashes
             // differently upstream: the fallback pool's prefix cache no longer matches this request.
             await this.openSession(conv, slot, engineMode, promptCloak, effectiveCwd, `[reanswer:${conv.tag}:${state.granted}]\n\n${system}`, activeSchemas, tools, proc);
@@ -1874,6 +1933,12 @@ export class AntigravityRuntime {
             this.pinUsageCursors(conv, freshDb);
             await this.select(conv, proc, options.model, effort);
             if (plan !== undefined) {
+                for (const m of [...plan.history, ...plan.input]) {
+                    if (m.role === 'system') {
+                        const raw = textOf(m.content);
+                        conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(raw) : raw;
+                    }
+                }
                 const replayBudget = slot.preflight?.unlock.status === 'unlocked'
                     ? UNLOCKED_REPLAY_BUDGET_BYTES
                     : LOCKED_REPLAY_BUDGET_BYTES;
@@ -1884,13 +1949,23 @@ export class AntigravityRuntime {
                 conv.reanswer.blocksAreReplay = true;
             }
             else {
+                if (original.length > 0) {
+                    for (const m of reanswerMessages) {
+                        if (m.role === 'system') {
+                            const raw = textOf(m.content);
+                            conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(raw) : raw;
+                        }
+                    }
+                }
                 blocks = original.length > 0 ? original : [{ type: 'text', text: REROLL_CONTINUATION_PROMPT }];
             }
         }
         else {
             conv.promptGen++;
             await Promise.race([conv.promptSettled, delay(3_000)]);
-            blocks = [{ type: 'text', text: REROLL_CONTINUATION_PROMPT }];
+            const deferred = conv.pendingNextPromptText.splice(0);
+            const prefix = deferred.length > 0 ? `${deferred.join('\n\n')}\n\n` : '';
+            blocks = [{ type: 'text', text: `${prefix}${REROLL_CONTINUATION_PROMPT}` }];
         }
         conv.sandboxMode = sandboxMode;
         conv.writableRoots = writableRoots;
@@ -1939,35 +2014,61 @@ export class AntigravityRuntime {
         if (!dbExists && caps?.loadSession !== true && caps?.sessionCapabilities?.load === undefined) {
             return false;
         }
-        conv.reportedToolCalls.clear();
-        conv.advertisedTools = persisted.advertisedTools.map(t => ({ ...t }));
-        conv.advertisedToolNames = new Set(persisted.advertisedTools.map(t => t.name));
-        conv.knownTools = new Map(persisted.knownTools);
-        conv.engineMode = engineMode;
-        conv.promptCloak = promptCloak;
-        conv.sessionCwd = effectiveCwd;
         syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir);
-        const mount = this.mountConversationBridge(conv, slot, engineMode, promptCloak, system, activeSchemas);
         this.pool.touch(slot.layout.id);
         try {
-            const result = await proc.loadSession({
-                sessionId: persisted.acpSessionId,
-                cwd: effectiveCwd,
-                mcpServers: mount.mcpServers,
-                _meta: { antigravity: { systemPrompt: { append: mount.systemAppend } } },
-            }, mount.listener, 60_000);
-            const modelOption = result.configOptions?.find(o => o.category === 'model' || o.id === 'model');
-            if (modelOption?.options !== undefined && modelOption.options.length === 0 && (result.models?.availableModels?.length ?? 0) === 0) {
-                void proc.closeSession(result.sessionId || persisted.acpSessionId).catch(() => undefined);
-                throw new LlmError(labeled('TRANSPORT', 'Antigravity loaded the ACP session with an empty model catalog (likely a transient upstream timeout).'), 'TRANSPORT');
+            const maxAttempts = SESSION_BOOT_RETRY_DELAYS_MS.length + 1;
+            let result;
+            let loadedSessionId = persisted.acpSessionId;
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                conv.reportedToolCalls.clear();
+                conv.advertisedTools = persisted.advertisedTools.map(t => ({ ...t }));
+                conv.advertisedToolNames = new Set(persisted.advertisedTools.map(t => t.name));
+                conv.knownTools = new Map(persisted.knownTools);
+                conv.engineMode = engineMode;
+                conv.promptCloak = promptCloak;
+                conv.sessionCwd = effectiveCwd;
+                const mount = this.mountConversationBridge(conv, slot, engineMode, promptCloak, system, activeSchemas);
+                const loaded = await proc.loadSession({
+                    sessionId: persisted.acpSessionId,
+                    cwd: effectiveCwd,
+                    mcpServers: mount.mcpServers,
+                    _meta: { antigravity: { systemPrompt: { append: mount.systemAppend } } },
+                }, mount.listener, 60_000);
+                loadedSessionId = loaded.sessionId || persisted.acpSessionId;
+                const modelOption = loaded.configOptions?.find(o => o.category === 'model' || o.id === 'model');
+                if (modelOption?.options !== undefined && modelOption.options.length === 0 && (loaded.models?.availableModels?.length ?? 0) === 0) {
+                    this.closeAndDrainTenant(proc, loadedSessionId, conv.tenantKey, conv.tenantSecret);
+                    conv.tenantKey = undefined;
+                    conv.tenantSecret = undefined;
+                    throw new LlmError(labeled('TRANSPORT', 'Antigravity loaded the ACP session with an empty model catalog (likely a transient upstream timeout).'), 'TRANSPORT');
+                }
+                const bootHealth = inspectSessionBootHealth(slot.layout.logFile, loadedSessionId, engineMode);
+                if (!bootHealth.ok) {
+                    this.host.log.warn(`antigravity-acp: [${slot.layout.id}] session/load worker for ${loadedSessionId} booted degraded (${bootHealth.reason}: ${bootHealth.detail}; attempt ${attempt + 1}/${maxAttempts})`);
+                    await proc.closeSession(loadedSessionId);
+                    detachBridge(conv, tenant => this.releaseTenant(tenant));
+                    const backoffMs = SESSION_BOOT_RETRY_DELAYS_MS[attempt];
+                    if (backoffMs !== undefined) {
+                        await delay(backoffMs);
+                        continue;
+                    }
+                    throw new SessionBootDegradedError(`Antigravity session/load failed to initialize customization flags (${bootHealth.reason}: ${bootHealth.detail}); retry shortly.`);
+                }
+                result = loaded;
+                break;
             }
-            conv.sessionId = result.sessionId || persisted.acpSessionId;
+            if (result === undefined)
+                throw new SessionBootDegradedError('Antigravity session/load did not yield a healthy worker.');
+            conv.sessionId = loadedSessionId;
             conv.process = proc;
             conv.engineMode = engineMode;
             conv.promptCloak = promptCloak;
             conv.sessionCwd = effectiveCwd;
             conv.configOptions = result.configOptions ?? [];
             conv.systemHash = persisted.systemHash;
+            conv.lastSystemText = persisted.lastSystemText ?? system;
+            conv.pendingNextPromptText = persisted.pendingNextPromptText !== undefined ? [...persisted.pendingNextPromptText] : [];
             conv.knownIds = [...persisted.knownIds];
             conv.issuedIds = new Set(persisted.issuedIds);
             conv.model = undefined;
@@ -1981,6 +2082,11 @@ export class AntigravityRuntime {
             conv.promptCloak = undefined;
             conv.sessionCwd = undefined;
             detachBridge(conv, tenant => this.releaseTenant(tenant));
+            if (error instanceof SessionBootDegradedError) {
+                // Keep the persisted session binding intact: the durable session itself is valid and
+                // only the transient upstream ListExperiments poll failed during worker startup.
+                throw new LlmError(labeled('TRANSPORT', error.message), 'TRANSPORT', { cause: error });
+            }
             this.sessions.forget(dshId);
             this.host.log.info(`antigravity-acp: session/load unavailable for ${persisted.acpSessionId} (${error instanceof Error ? error.message : String(error)}); falling back to session/new`);
             return false;
@@ -2087,6 +2193,8 @@ export class AntigravityRuntime {
             writableRoots: [],
             configOptions: [],
             systemHash: undefined,
+            lastSystemText: undefined,
+            pendingNextPromptText: [],
             advertisedTools: [],
             advertisedToolNames: new Set(),
             knownTools: new Map(),
@@ -2115,6 +2223,11 @@ export class AntigravityRuntime {
     async startSlot(slot, preferredCwd) {
         if (this.disposed)
             throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT');
+        const generation = slot.generation;
+        const isStale = () => this.disposed
+            || this.slots.get(slot.layout.id) !== slot
+            || slot.generation !== generation;
+        const staleError = () => new LlmError(labeled('TRANSPORT', this.disposed ? 'Antigravity provider was disposed' : `Antigravity slot "${slot.layout.id}" startup was superseded`), 'TRANSPORT');
         slot.state = 'starting';
         slot.error = undefined;
         const engineMode = this.engineMode();
@@ -2122,12 +2235,12 @@ export class AntigravityRuntime {
         let proc;
         try {
             const preflight = await this.runPreflightSlot(slot, engineMode);
-            if (this.disposed)
-                throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT');
+            if (isStale())
+                throw staleError();
             syncBridgeAgent(preflight.home, engineMode);
             await this.bridge.start();
-            if (this.disposed)
-                throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT');
+            if (isStale())
+                throw staleError();
             const defaultWorkspace = engineMode === 'native'
                 ? (canonicalizeExistingDir(preflight.workspace) ?? preflight.workspace)
                 : preflight.workspace;
@@ -2154,34 +2267,45 @@ export class AntigravityRuntime {
                 clientVersion: engineMode === 'native' ? this.fingerprints.pluginVersion() : acpClientVersion(preflight.version),
                 log: message => this.host.log.warn(message),
             });
+            slot.startingProcess = proc;
             proc.onExit(error => this.onProcessExit(proc, error));
             await proc.start(120_000);
-            if (this.disposed) {
+            if (isStale()) {
                 await proc.stop();
-                throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT');
+                throw staleError();
             }
             void this.fingerprints.binaryDigest(preflight.binary).then((agyDigest) => {
                 if (this.disposed)
                     return;
                 this.host.log.info(`antigravity-acp: [${slot.layout.id}] run plugin=${this.fingerprints.pluginDigest()} agy=${preflight.version} sha256:${agyDigest ?? 'unknown'} engineMode=${engineMode} degradeAction=${this.degradeAction()} promptCloak=${String(this.effectivePromptCloak(engineMode))} cliOnlyQuota=${String(this.cliOnlyQuota())} argv=${JSON.stringify(argv.slice(1))}`);
             });
+            if (slot.startingProcess === proc)
+                slot.startingProcess = undefined;
             slot.process = proc;
+            slot.engineMode = engineMode;
+            slot.frontCwd = frontCwd;
             slot.state = 'ready';
             slot.readyAt = Date.now();
             this.lastError = undefined;
             return proc;
         }
         catch (error) {
-            if (proc !== undefined && proc.alive)
-                void proc.stop();
-            slot.engineMode = undefined;
-            slot.frontCwd = undefined;
-            if (!this.disposed) {
+            if (proc !== undefined) {
+                if (slot.startingProcess === proc)
+                    slot.startingProcess = undefined;
+                if (proc.alive)
+                    void proc.stop();
+            }
+            if (!isStale()) {
+                slot.engineMode = undefined;
+                slot.frontCwd = undefined;
                 slot.state = 'error';
                 slot.error = error instanceof Error ? error.message : String(error);
                 this.lastError = slot.error;
             }
-            else {
+            else if (this.disposed) {
+                slot.engineMode = undefined;
+                slot.frontCwd = undefined;
                 slot.state = 'idle';
             }
             throw mapError(error);
@@ -2320,24 +2444,47 @@ export class AntigravityRuntime {
     async openSession(conv, slot, engineMode, promptCloak, effectiveCwd, system, activeSchemas, tools, proc) {
         syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir);
         this.pool.touch(slot.layout.id);
-        conv.reportedToolCalls.clear();
-        conv.advertisedTools = [...tools];
-        conv.advertisedToolNames = new Set(tools.map(t => t.name));
-        conv.knownTools = new Map(tools.map(t => [t.name, digest(t)]));
-        conv.engineMode = engineMode;
-        conv.promptCloak = promptCloak;
-        conv.sessionCwd = effectiveCwd;
-        const mount = this.mountConversationBridge(conv, slot, engineMode, promptCloak, system, activeSchemas);
         try {
-            const result = await proc.newSession({
-                cwd: effectiveCwd,
-                mcpServers: mount.mcpServers,
-                _meta: { antigravity: { systemPrompt: { append: mount.systemAppend } } },
-            }, mount.listener, 120_000);
-            const modelOption = result.configOptions?.find(o => o.category === 'model' || o.id === 'model');
-            if (modelOption?.options !== undefined && modelOption.options.length === 0 && (result.models?.availableModels?.length ?? 0) === 0) {
-                void proc.closeSession(result.sessionId).catch(() => undefined);
-                throw new LlmError(labeled('TRANSPORT', 'Antigravity initialized the ACP session with an empty model catalog (likely a transient upstream timeout); retrying with a fresh session.'), 'TRANSPORT');
+            const maxAttempts = SESSION_BOOT_RETRY_DELAYS_MS.length + 1;
+            let result;
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                conv.reportedToolCalls.clear();
+                conv.advertisedTools = [...tools];
+                conv.advertisedToolNames = new Set(tools.map(t => t.name));
+                conv.knownTools = new Map(tools.map(t => [t.name, digest(t)]));
+                conv.engineMode = engineMode;
+                conv.promptCloak = promptCloak;
+                conv.sessionCwd = effectiveCwd;
+                const mount = this.mountConversationBridge(conv, slot, engineMode, promptCloak, system, activeSchemas);
+                const opened = await proc.newSession({
+                    cwd: effectiveCwd,
+                    mcpServers: mount.mcpServers,
+                    _meta: { antigravity: { systemPrompt: { append: mount.systemAppend } } },
+                }, mount.listener, 120_000);
+                const modelOption = opened.configOptions?.find(o => o.category === 'model' || o.id === 'model');
+                if (modelOption?.options !== undefined && modelOption.options.length === 0 && (opened.models?.availableModels?.length ?? 0) === 0) {
+                    this.closeAndDrainTenant(proc, opened.sessionId, conv.tenantKey, conv.tenantSecret);
+                    conv.tenantKey = undefined;
+                    conv.tenantSecret = undefined;
+                    throw new LlmError(labeled('TRANSPORT', 'Antigravity initialized the ACP session with an empty model catalog (likely a transient upstream timeout); retrying with a fresh session.'), 'TRANSPORT');
+                }
+                const bootHealth = inspectSessionBootHealth(slot.layout.logFile, opened.sessionId, engineMode);
+                if (!bootHealth.ok) {
+                    this.host.log.warn(`antigravity-acp: [${slot.layout.id}] session/new worker for ${opened.sessionId} booted degraded (${bootHealth.reason}: ${bootHealth.detail}; attempt ${attempt + 1}/${maxAttempts}); discarding session before prompt`);
+                    await proc.closeSession(opened.sessionId);
+                    detachBridge(conv, tenant => this.releaseTenant(tenant));
+                    const backoffMs = SESSION_BOOT_RETRY_DELAYS_MS[attempt];
+                    if (backoffMs !== undefined) {
+                        await delay(backoffMs);
+                        continue;
+                    }
+                    throw new LlmError(labeled('TRANSPORT', `Antigravity session/new failed to initialize customization flags (${bootHealth.reason}: ${bootHealth.detail}); retry shortly.`), 'TRANSPORT');
+                }
+                result = opened;
+                break;
+            }
+            if (result === undefined) {
+                throw new LlmError(labeled('TRANSPORT', 'Antigravity session/new did not yield a healthy worker.'), 'TRANSPORT');
             }
             conv.sessionId = result.sessionId;
             conv.process = proc;
@@ -2364,7 +2511,7 @@ export class AntigravityRuntime {
     authorizeTenant(tenantKey, bearerToken) {
         if (tenantKey === undefined || bearerToken === undefined)
             return false;
-        const secret = this.tenants.get(tenantKey)?.tenantSecret;
+        const secret = this.tenants.get(tenantKey)?.tenantSecret ?? this.closingTenants.get(tenantKey)?.secret;
         if (secret === undefined)
             return false;
         const left = Buffer.from(bearerToken, 'utf8');
@@ -2375,10 +2522,43 @@ export class AntigravityRuntime {
         }
         return timingSafeEqual(left, right);
     }
+    dropClosingTenant(tenantKey) {
+        const draining = this.closingTenants.get(tenantKey);
+        if (draining === undefined)
+            return;
+        clearTimeout(draining.timer);
+        this.closingTenants.delete(tenantKey);
+        this.bridge.forgetTenant(tenantKey);
+    }
+    /**
+     * Detach a tenant from live routing immediately, then keep its bearer secret
+     * authorized only while `session/close` settles (bounded to 2.5s) so `agy` can
+     * send `notifications/cancelled` and `DELETE` without `401 Unauthorized`.
+     */
+    closeAndDrainTenant(proc, sessionId, tenantKey, tenantSecret) {
+        if (tenantKey !== undefined)
+            this.tenants.delete(tenantKey);
+        const shouldClose = proc !== undefined && sessionId !== undefined && proc.alive;
+        if (shouldClose && tenantKey !== undefined && tenantSecret !== undefined && !this.disposed) {
+            this.dropClosingTenant(tenantKey);
+            const timer = setTimeout(() => this.dropClosingTenant(tenantKey), 2_500);
+            timer.unref?.();
+            this.closingTenants.set(tenantKey, { secret: tenantSecret, timer });
+            void proc.closeSession(sessionId).finally(() => this.dropClosingTenant(tenantKey));
+            return;
+        }
+        if (shouldClose)
+            void proc.closeSession(sessionId);
+        if (tenantKey !== undefined) {
+            this.dropClosingTenant(tenantKey);
+            this.bridge.forgetTenant(tenantKey);
+        }
+    }
     releaseTenant(conv) {
         if (conv.tenantKey === undefined)
             return;
         this.tenants.delete(conv.tenantKey);
+        this.dropClosingTenant(conv.tenantKey);
         this.bridge.forgetTenant(conv.tenantKey);
     }
     answerPermission(conv, request) {
@@ -2409,10 +2589,7 @@ export class AntigravityRuntime {
     async resetSession(conv, keepPersisted = false) {
         if (!keepPersisted)
             this.sessions.forget(conv.dshSessionId);
-        if (conv.sessionId !== undefined && conv.process !== undefined) {
-            void conv.process.closeSession(conv.sessionId);
-        }
-        this.releaseTenant(conv);
+        this.closeAndDrainTenant(conv.process, conv.sessionId, conv.tenantKey, conv.tenantSecret);
         conv.sessionId = undefined;
         conv.tenantKey = undefined;
         conv.tenantSecret = undefined;
@@ -2422,6 +2599,8 @@ export class AntigravityRuntime {
         conv.sessionCwd = undefined;
         conv.sandboxMode = undefined;
         conv.writableRoots = [];
+        conv.lastSystemText = undefined;
+        conv.pendingNextPromptText = [];
         conv.advertisedTools = [];
         conv.advertisedToolNames.clear();
         conv.knownTools.clear();
@@ -2480,8 +2659,10 @@ export class AntigravityRuntime {
             return conv.usageSource;
         if (!existsSync(dbPath))
             return undefined;
-        conv.usageSource = hasGenMetadata(dbPath) ? 'gen' : 'steps';
-        return conv.usageSource;
+        const detected = detectUsageTableSource(dbPath);
+        if (detected !== undefined)
+            conv.usageSource = detected;
+        return detected;
     }
     /**
      * The one read path: read the generations committed since the last read, judge their
@@ -2701,6 +2882,54 @@ export class AntigravityRuntime {
         if (conv.turn === turn)
             conv.turn = undefined;
     }
+    diffSystemMessages(conv, messages, promptCloak) {
+        const out = [];
+        for (const message of messages) {
+            if (message.role !== 'system') {
+                out.push(message);
+                continue;
+            }
+            const raw = textOf(message.content);
+            const normalized = promptCloak ? sanitizeSystemPrompt(raw) : raw;
+            const delta = diffSystemUpdate(conv.lastSystemText, normalized);
+            conv.lastSystemText = normalized;
+            if (delta.length > 0) {
+                out.push({ ...message, content: [{ type: 'text', text: delta }] });
+            }
+        }
+        return out;
+    }
+    renderMidTurnExtras(conv, extras, promptCloak) {
+        const userMessages = [];
+        const noticeParts = [];
+        for (const message of extras) {
+            if (message.role === 'developer' && message.content.length > 0 && message.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')) {
+                continue;
+            }
+            if (message.role === 'system') {
+                const raw = textOf(message.content);
+                const normalized = promptCloak ? sanitizeSystemPrompt(raw) : raw;
+                const delta = diffSystemUpdate(conv.lastSystemText, normalized);
+                conv.lastSystemText = normalized;
+                if (delta.length > 0) {
+                    const body = promptCloak ? cloakProse(delta) : delta;
+                    noticeParts.push(`<system_update>\n${body}\n</system_update>`);
+                }
+                continue;
+            }
+            if (message.role === 'user') {
+                userMessages.push(message);
+            }
+            else {
+                const rendered = renderTranscript([message], promptCloak);
+                if (rendered.length > 0)
+                    noticeParts.push(rendered);
+            }
+        }
+        const userText = userMessages.length > 0 ? renderTranscript(userMessages, promptCloak) : '';
+        const noticeText = noticeParts.join('\n\n');
+        return { userText, noticeText };
+    }
     async deliverResults(conv, slot, messages, proc, tools, promptCloak) {
         const turn = conv.turn;
         const results = new Map();
@@ -2716,13 +2945,13 @@ export class AntigravityRuntime {
         const extras = messages.slice(last + 1);
         if (extras.some(m => m.role === 'assistant' || m.role === 'tool'))
             return false;
-        const nonPureExtras = extras.filter(m => !(m.role === 'developer' && m.content.length > 0 && m.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')));
-        const extraText = nonPureExtras.length > 0 ? renderTranscript(nonPureExtras, promptCloak) : '';
-        const toolDelta = consumeToolDelta(conv, tools);
-        const suffix = [toolDelta, extraText].filter(Boolean).join('\n\n');
+        const { userText, noticeText } = this.renderMidTurnExtras(conv, extras, promptCloak);
         const pending = [...turn.pendingCalls.values()];
         turn.pendingCalls.clear();
         if (turn.finished || !this.isTurnLive(turn)) {
+            const deferred = conv.pendingNextPromptText.splice(0);
+            const toolDelta = consumeToolDelta(conv, tools);
+            const suffix = [...deferred, toolDelta, noticeText, userText].filter(Boolean).join('\n\n');
             const transcript = renderTranscript(pending.map(call => results.get(call.id)), promptCloak);
             conv.reportedToolCalls.clear();
             conv.turn = new AcpTurn(this.nextTurnTag(messages), conv.engineMode === 'native');
@@ -2731,6 +2960,86 @@ export class AntigravityRuntime {
             this.startPrompt(conv, proc, [{ type: 'text', text: `${transcript}${suffix ? `\n\n${suffix}` : ''}\n\nContinue the task with these tool results.` }]);
             return true;
         }
+        // Keep the combined MCP tool response (tool output + tool/system/steering suffix)
+        // within MAX_BRIDGE_RESULT_BYTES so `agy` never spills the response to disk and
+        // truncates away newly added tool declarations or mid-turn updates.
+        const lastMessage = pending.length > 0 ? results.get(pending[pending.length - 1].id) : undefined;
+        const hasNonTextBlock = lastMessage !== undefined && lastMessage.content.some(b => b.type !== 'text');
+        const rawLastToolBytes = lastMessage === undefined
+            ? 0
+            : lastMessage.content.reduce((sum, b) => sum + (b.type === 'text' ? Buffer.byteLength(b.text, 'utf8') : 0), 0);
+        const minReserve = hasNonTextBlock ? Math.floor(MAX_BRIDGE_RESULT_BYTES / 4) : 16;
+        const toolReserve = rawLastToolBytes === 0
+            ? minReserve
+            : Math.max(minReserve, Math.min(rawLastToolBytes + Math.max(64, lastMessage?.content.length ?? 0), Math.floor(MAX_BRIDGE_RESULT_BYTES / 2)));
+        const suffixBudget = Math.max(0, MAX_BRIDGE_RESULT_BYTES - toolReserve - 2);
+        if (noticeText.length > 0)
+            conv.pendingNextPromptText.push(noticeText);
+        // Give toolDelta priority budget so oversized mid-turn steering cannot starve
+        // newly added tool declarations, while preserving room for inline notices that fit.
+        const userBytes = Buffer.byteLength(userText, 'utf8');
+        const firstPendingBytes = conv.pendingNextPromptText.length > 0
+            ? Buffer.byteLength(conv.pendingNextPromptText[0], 'utf8')
+            : 0;
+        const pendingDemand = firstPendingBytes > 0 && firstPendingBytes <= suffixBudget ? firstPendingBytes + 2 : 0;
+        const nonToolDemand = (userBytes > 0 ? userBytes + 2 : 0) + pendingDemand;
+        const toolDeltaFloor = Math.min(1_536, Math.floor(suffixBudget / 2));
+        const toolDeltaBudget = nonToolDemand === 0
+            ? suffixBudget
+            : Math.max(toolDeltaFloor, suffixBudget - nonToolDemand);
+        const inlineParts = [];
+        let usedSuffixBytes = 0;
+        const toolDelta = toolDeltaBudget > 0 ? consumeToolDelta(conv, tools, toolDeltaBudget) : '';
+        if (toolDelta.length > 0) {
+            inlineParts.push(toolDelta);
+            usedSuffixBytes += Buffer.byteLength(toolDelta, 'utf8');
+        }
+        if (userText.length > 0) {
+            const sep = inlineParts.length > 0 ? 2 : 0;
+            const remaining = suffixBudget - usedSuffixBytes - sep;
+            if (userBytes <= remaining) {
+                inlineParts.push(userText);
+                usedSuffixBytes += sep + userBytes;
+            }
+            else {
+                const truncMarker = '\n[user steering message truncated for inline MCP limit; remainder queued]';
+                const markerBytes = Buffer.byteLength(truncMarker, 'utf8');
+                const prefixBudget = remaining - markerBytes;
+                if (prefixBudget >= 64) {
+                    const { head, tail } = splitUtf8Prefix(userText, prefixBudget);
+                    if (head.length > 0) {
+                        const inlineUser = `${head}${truncMarker}`;
+                        inlineParts.push(inlineUser);
+                        usedSuffixBytes += sep + Buffer.byteLength(inlineUser, 'utf8');
+                        if (tail.length > 0) {
+                            const continued = tail.trimStart().startsWith('<user>')
+                                ? tail
+                                : `<user>\n[continued from truncated mid-turn steering]\n${tail}${tail.trimEnd().endsWith('</user>') ? '' : '\n</user>'}`;
+                            conv.pendingNextPromptText.unshift(continued);
+                        }
+                    }
+                    else {
+                        conv.pendingNextPromptText.unshift(userText);
+                    }
+                }
+                else {
+                    conv.pendingNextPromptText.unshift(userText);
+                }
+            }
+        }
+        // Drain deferred notices (including any newly queued mid-turn noticeText) in FIFO
+        // order whenever the current live tool step has spare inline budget.
+        while (conv.pendingNextPromptText.length > 0) {
+            const nextNotice = conv.pendingNextPromptText[0];
+            const nextBytes = Buffer.byteLength(nextNotice, 'utf8');
+            const sep = inlineParts.length > 0 ? 2 : 0;
+            if (usedSuffixBytes + sep + nextBytes > suffixBudget)
+                break;
+            conv.pendingNextPromptText.shift();
+            inlineParts.push(nextNotice);
+            usedSuffixBytes += sep + nextBytes;
+        }
+        const suffix = inlineParts.join('\n\n');
         for (const [index, call] of pending.entries()) {
             const message = results.get(call.id);
             const tail = index === pending.length - 1 && suffix.length > 0 ? `\n\n${suffix}` : '';
@@ -2972,7 +3281,7 @@ export class AntigravityRuntime {
                 ? rawArgs
                 : {};
             if (!conv.toolNames.has(targetName)) {
-                return { content: [{ type: 'text', text: `The harness has no tool named ${targetName}.` }], isError: true };
+                return this.unknownToolError(targetName, conv.toolNames);
             }
             const gated = await this.evaluateToolGate(conv, turn, request.signal);
             if (gated !== undefined)
@@ -2981,13 +3290,26 @@ export class AntigravityRuntime {
             return this.awaitCall(turn, call, request.signal);
         }
         if (!conv.toolNames.has(request.name)) {
-            return { content: [{ type: 'text', text: `The harness has no tool named ${request.name}.` }], isError: true };
+            return this.unknownToolError(request.name, conv.toolNames);
         }
         const gated = await this.evaluateToolGate(conv, turn, request.signal);
         if (gated !== undefined)
             return gated;
         const call = turn.park(request.name, request.arguments);
         return this.awaitCall(turn, call, request.signal);
+    }
+    unknownToolError(name, available) {
+        const prefix = name.includes('_') ? name.slice(0, name.indexOf('_') + 1) : '';
+        const matches = prefix.length > 0
+            ? [...available].filter(t => t.startsWith(prefix)).sort().slice(0, 12)
+            : [];
+        const hint = matches.length > 0
+            ? ` Available ${prefix}* tools: ${matches.join(', ')}. Use ${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME} with {"name":"<tool>","arguments":{...}} if a tool is not directly declared.`
+            : '';
+        return {
+            content: [{ type: 'text', text: `The harness has no tool named ${name}.${hint}` }],
+            isError: true,
+        };
     }
     async awaitCall(turn, call, signal) {
         let timer;
@@ -3133,6 +3455,8 @@ export class AntigravityRuntime {
         return { raw: parsed.rawJson, ...(parsed.email !== undefined ? { email: parsed.email } : {}) };
     }
     hasActiveTurnForSession(sessionId) {
+        if (this.mutex.hasLockedPrefix(`${sessionId}|`))
+            return true;
         for (const conv of this.conversations.values()) {
             if (conv.dshSessionId !== sessionId)
                 continue;
@@ -3140,6 +3464,43 @@ export class AntigravityRuntime {
                 return true;
         }
         return false;
+    }
+    /**
+     * Synchronously lock every conversation key belonging to `sessionId` (plus
+     * `${sessionId}|main`) against concurrent `stream()` turns. Fails closed
+     * (returning undefined) if any turn is already active or opening.
+     */
+    tryAcquireSessionLocks(sessionId) {
+        if (this.hasActiveTurnForSession(sessionId))
+            return undefined;
+        const keys = new Set([`${sessionId}|${MAIN_PURPOSE}`]);
+        for (const conv of this.conversations.values()) {
+            if (conv.dshSessionId === sessionId)
+                keys.add(conv.key);
+        }
+        const releases = [];
+        for (const key of [...keys].sort()) {
+            const rel = this.mutex.tryAcquire(key);
+            if (rel === undefined) {
+                for (const r of releases.reverse())
+                    r();
+                return undefined;
+            }
+            releases.push(rel);
+        }
+        for (const conv of this.conversations.values()) {
+            if (conv.dshSessionId !== sessionId)
+                continue;
+            if (conv.opening || (conv.turn !== undefined && !conv.turn.finished)) {
+                for (const r of releases.reverse())
+                    r();
+                return undefined;
+            }
+        }
+        return () => {
+            for (const r of releases.reverse())
+                r();
+        };
     }
     assertAccountSwitchable(slot) {
         const healthRec = this.health.get(slot.layout.id);
@@ -3176,9 +3537,18 @@ export class AntigravityRuntime {
                     throw new Error('antigravity-acp: 当前会话正在生成回复，请等待本轮回复结束后再切换账号。');
                 }
                 if (options.clear === true) {
-                    this.sessionAccountPins.delete(sessionId);
-                    writeSessionAccountPins(this.sessionAccountsFile, this.sessionAccountPins);
-                    return this.status();
+                    const releaseSession = this.tryAcquireSessionLocks(sessionId);
+                    if (releaseSession === undefined) {
+                        throw new Error('antigravity-acp: 当前会话正在生成回复，请等待本轮回复结束后再切换账号。');
+                    }
+                    try {
+                        this.sessionAccountPins.delete(sessionId);
+                        writeSessionAccountPins(this.sessionAccountsFile, this.sessionAccountPins);
+                        return this.status();
+                    }
+                    finally {
+                        releaseSession();
+                    }
                 }
                 if (accountId === undefined || accountId.trim().length === 0) {
                     throw new Error('antigravity-acp: 请选择要切换的目标账号。');
@@ -3193,30 +3563,43 @@ export class AntigravityRuntime {
                         throw new Error(`antigravity-acp: 账号 "${accountId}" 尚未登录或未保存凭据，请先在设置中登录或导入凭据。`);
                     }
                 }
-                if (!target.layout.enabled) {
-                    const enabledProfiles = this.pool.list().map(layout => ({
-                        ...accountProfileOf(layout),
-                        ...(layout.id === target.layout.id ? { enabled: true } : {}),
-                    }));
-                    this.configure({ accounts: enabledProfiles });
-                    target = this.slotFor(accountId);
+                // Re-verify and lock every conversation key for this session against concurrent `stream()`
+                // after async identity I/O so an active turn can never have its ACP session reset mid-flight.
+                const releaseSession = this.tryAcquireSessionLocks(sessionId);
+                if (releaseSession === undefined) {
+                    throw new Error('antigravity-acp: 当前会话正在生成回复，请等待本轮回复结束后再切换账号。');
                 }
-                this.sessionAccountPins.set(sessionId, { accountId: target.layout.id, updatedAt: Date.now() });
-                writeSessionAccountPins(this.sessionAccountsFile, this.sessionAccountPins);
-                // Reset only this session's old ACP session if it was bound to a different
-                // account, leaving every other conversation and ACP front process untouched.
-                for (const conv of this.conversations.values()) {
-                    if (conv.dshSessionId !== sessionId)
-                        continue;
-                    if (conv.accountId !== target.layout.id) {
-                        await this.resetSession(conv, true);
-                        conv.accountId = target.layout.id;
-                        conv.dirty = true;
+                try {
+                    target = this.slotFor(accountId);
+                    this.assertAccountSwitchable(target);
+                    if (!target.layout.enabled) {
+                        const enabledProfiles = this.pool.list().map(layout => ({
+                            ...accountProfileOf(layout),
+                            ...(layout.id === target.layout.id ? { enabled: true } : {}),
+                        }));
+                        this.configure({ accounts: enabledProfiles });
+                        target = this.slotFor(accountId);
+                    }
+                    this.sessionAccountPins.set(sessionId, { accountId: target.layout.id, updatedAt: Date.now() });
+                    writeSessionAccountPins(this.sessionAccountsFile, this.sessionAccountPins);
+                    // Reset only this session's old ACP session if it was bound to a different
+                    // account, leaving every other conversation and ACP front process untouched.
+                    for (const conv of this.conversations.values()) {
+                        if (conv.dshSessionId !== sessionId)
+                            continue;
+                        if (conv.accountId !== target.layout.id) {
+                            await this.resetSession(conv, true);
+                            conv.accountId = target.layout.id;
+                            conv.dirty = true;
+                        }
+                    }
+                    const persisted = this.sessions.get(sessionId);
+                    if (persisted !== undefined && persisted.accountId !== target.layout.id) {
+                        this.sessions.forget(sessionId);
                     }
                 }
-                const persisted = this.sessions.get(sessionId);
-                if (persisted !== undefined && persisted.accountId !== target.layout.id) {
-                    this.sessions.forget(sessionId);
+                finally {
+                    releaseSession();
                 }
                 // Kick off a non-blocking background quota warmup only when cold so
                 // switching accounts completes immediately (<10ms) instead of blocking on CLI spawns.
@@ -3559,9 +3942,16 @@ export class AntigravityRuntime {
         const slot = this.slotFor(accountId);
         const binary = this.binary ?? resolveAgyBinary(this.host.config.command);
         this.binary = binary;
+        // Cancel any active or in-flight sign-in for this account and capture the new generation.
+        this.cancelLogin(accountId);
+        const loginGen = this.loginGenerations.get(accountId) ?? 0;
+        const isLoginStale = () => this.disposed
+            || this.slots.get(accountId) !== slot
+            || (this.loginGenerations.get(accountId) ?? 0) !== loginGen;
+        const staleLoginError = () => new LlmError(labeled('TRANSPORT', this.disposed ? 'Antigravity provider was disposed' : `Sign-in for account "${accountId}" was cancelled or superseded`), 'TRANSPORT');
         await ensureLayout(slot.layout, this.host.runCommand, this.platform, this.engineMode());
-        if (this.disposed)
-            throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT');
+        if (isLoginStale())
+            throw staleLoginError();
         // On Windows, only the machine (`system: true`) slot touches Windows
         // Credential Manager; snapshot it beforehand so cancel/failure restores it.
         // Non-system Windows slots run under `WSL_INTEROP` + isolated `USERPROFILE`
@@ -3572,25 +3962,41 @@ export class AntigravityRuntime {
             this.invalidateWinCredCache();
             const saved = await this.saveCurrentWinCredToOwningSlot();
             previousWinCred = saved.raw;
+            if (isLoginStale())
+                throw staleLoginError();
         }
         const command = loginCommand(slot.layout, binary, this.platform);
-        this.logins.get(accountId)?.child.terminate();
-        this.logins.delete(accountId);
         const argv = this.platform === 'win32' && !slot.layout.system
             ? [binary, 'acp', '--gemini-dir', slot.layout.geminiDir, '--app-data-dir', 'agy', '--login']
             : [binary, 'acp', '--login'];
         const child = this.host.spawnAcp(argv, slot.layout.workspace, slot.env);
-        const { url, detail, outputTail } = await readLoginUrl(child, 45_000);
-        if (this.disposed) {
+        this.startingLogins.set(accountId, child);
+        let url = '';
+        let detail = '';
+        let outputTail;
+        try {
+            const parsed = await readLoginUrl(child, 45_000);
+            url = parsed.url;
+            detail = parsed.detail;
+            outputTail = parsed.outputTail;
+        }
+        finally {
+            if (this.startingLogins.get(accountId) === child)
+                this.startingLogins.delete(accountId);
+        }
+        if (isLoginStale()) {
             child.terminate();
             await child.exited.catch(() => undefined);
-            throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT');
+            throw staleLoginError();
         }
         if (url.length === 0) {
             child.terminate();
             const reason = detail.length > 0 ? ` (${detail})` : '';
             throw new LlmError(`Antigravity returned no sign-in URL for account "${accountId}"${reason}. Run this in a terminal instead: ${command}`, 'AUTH');
         }
+        const prior = this.logins.get(accountId);
+        if (prior !== undefined && prior.child !== child)
+            prior.child.terminate();
         void child.exited.then(() => { if (this.logins.get(accountId)?.child === child)
             this.logins.delete(accountId); });
         this.logins.set(accountId, {
@@ -3751,6 +4157,12 @@ export class AntigravityRuntime {
      * @param accountId - account whose sign-in should stop.
      */
     cancelLogin(accountId) {
+        this.loginGenerations.set(accountId, (this.loginGenerations.get(accountId) ?? 0) + 1);
+        const starting = this.startingLogins.get(accountId);
+        if (starting !== undefined) {
+            this.startingLogins.delete(accountId);
+            starting.terminate();
+        }
         const session = this.logins.get(accountId);
         if (session === undefined)
             return;

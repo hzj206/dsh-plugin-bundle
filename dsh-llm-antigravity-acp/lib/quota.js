@@ -390,11 +390,47 @@ export class QuotaReader {
                 if (now - entry.at > MAX_PERSISTED_CACHE_AGE_MS)
                     continue;
                 const snap = entry.snapshot;
-                if (snap === undefined || snap === null || typeof snap !== 'object' || snap.status !== 'ok')
+                if (snap === undefined || snap === null || typeof snap !== 'object' || Array.isArray(snap) || snap.status !== 'ok')
                     continue;
                 if (!Array.isArray(snap.groups))
                     continue;
-                this.cached.set(accountId, { snapshot: snap, at: entry.at });
+                const groups = [];
+                for (const rawGroup of snap.groups) {
+                    if (rawGroup === null || typeof rawGroup !== 'object' || Array.isArray(rawGroup))
+                        continue;
+                    const g = rawGroup;
+                    if (typeof g['name'] !== 'string' || !Array.isArray(g['buckets']))
+                        continue;
+                    const buckets = [];
+                    for (const rawBucket of g['buckets']) {
+                        if (rawBucket === null || typeof rawBucket !== 'object' || Array.isArray(rawBucket))
+                            continue;
+                        const b = rawBucket;
+                        if (typeof b['id'] !== 'string'
+                            || typeof b['name'] !== 'string'
+                            || typeof b['window'] !== 'string'
+                            || typeof b['remainingFraction'] !== 'number'
+                            || !Number.isFinite(b['remainingFraction'])
+                            || typeof b['resetTime'] !== 'string')
+                            continue;
+                        buckets.push({
+                            id: b['id'],
+                            name: b['name'],
+                            window: b['window'],
+                            remainingFraction: b['remainingFraction'],
+                            resetTime: b['resetTime'],
+                            ...(b['disabled'] === true ? { disabled: true } : {}),
+                        });
+                    }
+                    const kind = g['kind'] === 'gemini' || g['kind'] === 'argon' || g['kind'] === 'claude' ? g['kind'] : undefined;
+                    groups.push({
+                        ...(kind !== undefined ? { kind } : {}),
+                        name: g['name'],
+                        description: typeof g['description'] === 'string' ? g['description'] : '',
+                        buckets,
+                    });
+                }
+                this.cached.set(accountId, { snapshot: { ...snap, groups }, at: entry.at });
                 if (typeof entry.modelsFetchedAt === 'number' && Number.isFinite(entry.modelsFetchedAt)) {
                     this.modelsFetchedAt.set(accountId, entry.modelsFetchedAt);
                 }

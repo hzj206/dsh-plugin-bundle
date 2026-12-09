@@ -355,3 +355,47 @@ test('a session DB without gen_metadata keeps reading steps as before', async ()
   assert.equal(hasGenMetadata(dbPath()), false)
   assert.deepEqual(gaps(), [])
 })
+
+test('hasGenMetadata checks table presence in sqlite_master and an empty 0-row gen_metadata table never disables degradation gating on later turns', async () => {
+  const { home, runtime, adapter, prompts } = makeRuntime({
+    plan: [
+      { text: 'turn 1 answer before any gen_metadata row exists' },
+      { text: 'turn 2 truncated answer', gen: { cwmEstTokens: 378_421, inputTokens: 3_069, cachedReadTokens: 124_928, outputTokens: 90, thoughtTokens: 1_120, textOutTokens: 75, ttftSeconds: 3.1, streamSeconds: 0.4 } },
+    ],
+  })
+  runtime.configure({ degradeAction: 'full' })
+
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite')
+  const emptyGenDb = join(home, 'empty-gen-table.db')
+  const db0 = new DatabaseSync(emptyGenDb)
+  db0.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);')
+  db0.close()
+  assert.equal(hasGenMetadata(emptyGenDb), true, 'a 0-row gen_metadata table must be recognized as gen-capable')
+
+  // Simulate agy 1.5.27 creating the empty gen_metadata table on session/new, before any row is written on turn 1.
+  const step1 = []
+  let createdEmptyTable = false
+  for await (const chunk of adapter.stream(argonStep('M5', [sys, user('u1', 'first turn')]))) {
+    step1.push(chunk)
+    if (!createdEmptyTable && prompts().length > 0) {
+      createdEmptyTable = true
+      const p = sessionDbPath(home, prompts()[0].session)
+      mkdirSync(dirname(p), { recursive: true })
+      const db = new DatabaseSync(p)
+      db.exec('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);')
+      db.close()
+    }
+  }
+  assert.equal(finishOf(step1).reason.kind, 'stop')
+
+  // Turn 2 writes a blatantly 128K-truncated gen_metadata row; verifyEndTurn must still catch and reject it!
+  const history = [sys, user('u1', 'first turn'), assistantFrom('a1', step1), user('u2', 'second turn')]
+  let err = null
+  try {
+    await collect(adapter.stream(argonStep('M5', history)))
+  } catch (e) {
+    err = e
+  }
+  assert.ok(err !== null, 'degradation gate must not be permanently disabled after an initial 0-row gen_metadata check')
+  assert.equal(err.code, 'DEGRADED_ROUTE')
+})
