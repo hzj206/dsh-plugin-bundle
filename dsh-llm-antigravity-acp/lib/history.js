@@ -458,6 +458,49 @@ export function diffSystemUpdate(previous, next) {
         return removed.map(p => `[removed from system prompt]: ${p}`).join('\n\n');
     return '';
 }
+/** Maximum UTF-8 byte delta allowed for an in-session incremental leading system prompt update. */
+const MAX_INCREMENTAL_SYSTEM_UPDATE_BYTES = 16_384;
+/** Single-line DSH model identity paragraph that changes whenever the user switches models in a session. */
+const MODEL_IDENTITY_PARAGRAPH_RE = /^You are a coding agent powered by the [^\n]+ model\.$/;
+/**
+ * Whether a change to the leading system prompt can be delivered incrementally
+ * via `<system_update>` inside the live ACP session (for example when switching
+ * models in DSH or toggling a single tool/browser paragraph) instead of tearing
+ * down the ACP session and replaying history from scratch.
+ * @param previous - previously delivered leading system prompt text.
+ * @param next - updated leading system prompt text.
+ * @returns true when the update preserves the session's core system prompt.
+ */
+export function canIncrementallyUpdateSystem(previous, next) {
+    const prevTrimmed = previous?.trim() ?? '';
+    const nextTrimmed = next.trim();
+    if (prevTrimmed.length === 0 || nextTrimmed.length === 0)
+        return false;
+    if (prevTrimmed === nextTrimmed)
+        return true;
+    const delta = diffSystemUpdate(prevTrimmed, nextTrimmed);
+    if (delta.length === 0)
+        return true;
+    if (utf8Bytes(delta) > MAX_INCREMENTAL_SYSTEM_UPDATE_BYTES)
+        return false;
+    const prevList = prevTrimmed.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+    const nextList = nextTrimmed.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+    if (prevList.length === 0 || nextList.length === 0)
+        return false;
+    if (prevList.length === 1
+        && nextList.length === 1
+        && MODEL_IDENTITY_PARAGRAPH_RE.test(prevList[0] ?? '')
+        && MODEL_IDENTITY_PARAGRAPH_RE.test(nextList[0] ?? '')) {
+        return true;
+    }
+    const nextSet = new Set(nextList);
+    let retained = 0;
+    for (const p of prevList) {
+        if (nextSet.has(p))
+            retained++;
+    }
+    return retained * 2 >= prevList.length;
+}
 /**
  * Render a list of messages as transcript text.
  * @param messages - earlier conversation messages.
@@ -574,18 +617,20 @@ export async function promptBlocks(content, resolveImage) {
  * @param resolveImage - image byte resolver.
  * @param maxHistoryBytes - combined history and input byte ceiling; defaults to {@link UNLOCKED_REPLAY_BUDGET_BYTES}.
  * @param cloak - whether to rewrite and cloak `<system_update>` blocks.
- * @returns prompt blocks.
+ * @returns prompt blocks together with dropped-message and budget stats.
  */
-export async function replayPrompt(history, input, resolveImage, maxHistoryBytes, cloak = false) {
+export async function replayPromptWithStats(history, input, resolveImage, maxHistoryBytes, cloak = false) {
     const inputBlocks = input.length > 0
         ? await inputPrompt(input, resolveImage, { cloak })
         : [{ type: 'text', text: EMPTY_INPUT_CONTINUATION }];
     const blocks = [];
+    const maxBytes = maxHistoryBytes ?? UNLOCKED_REPLAY_BUDGET_BYTES;
+    let droppedMessages = 0;
     if (history.length > 0) {
-        const maxBytes = maxHistoryBytes ?? UNLOCKED_REPLAY_BUDGET_BYTES;
         const inputBytes = inputBlocks.reduce((total, block) => total + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0);
         const overhead = utf8Bytes(HISTORY_OPEN) + utf8Bytes(HISTORY_CLOSE) + OMISSION_NOTICE_RESERVE_BYTES;
-        const { text, kept } = historyTranscript(history, Math.max(0, maxBytes - inputBytes - overhead), cloak);
+        const { text, kept, dropped } = historyTranscript(history, Math.max(0, maxBytes - inputBytes - overhead), cloak);
+        droppedMessages = dropped;
         if (text.length > 0)
             blocks.push({ type: 'text', text });
         if (kept.length > 0) {
@@ -600,7 +645,10 @@ export async function replayPrompt(history, input, resolveImage, maxHistoryBytes
         }
     }
     blocks.push(...inputBlocks);
-    return blocks;
+    return { blocks, droppedMessages, budgetBytes: maxBytes };
+}
+export async function replayPrompt(history, input, resolveImage, maxHistoryBytes, cloak = false) {
+    return (await replayPromptWithStats(history, input, resolveImage, maxHistoryBytes, cloak)).blocks;
 }
 async function resolveHistoryImages(kept, input, resolveImage) {
     const seenIds = new Set();
@@ -673,7 +721,7 @@ function historyTranscript(history, budget, cloak = false) {
     if (dropped > 0)
         parts.unshift(`[Earlier ${dropped} history messages omitted to fit the context replay budget]`);
     const text = parts.length === 0 ? '' : `${HISTORY_OPEN}${parts.join('\n\n')}${HISTORY_CLOSE}`;
-    return { text, kept };
+    return { text, kept, dropped };
 }
 function truncatedToolTranscript(message, budget, cloak = false) {
     const marker = '\n[tool result truncated to fit the context replay budget]';

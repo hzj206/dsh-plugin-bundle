@@ -889,6 +889,45 @@ def _x86_match_cmp_imm8(body, pos, rex, modrm, imm8):
     return None
 
 
+_X86_NOPS = (
+    b"\x66\x0f\x1f\x84\x00\x00\x00\x00\x00",  # 9-byte NOP
+    b"\x0f\x1f\x84\x00\x00\x00\x00\x00",      # 8-byte NOP
+    b"\x0f\x1f\x80\x00\x00\x00\x00",          # 7-byte NOP
+    b"\x66\x0f\x1f\x44\x00\x00",              # 6-byte NOP
+    b"\x0f\x1f\x44\x00\x00",                  # 5-byte NOP
+    b"\x0f\x1f\x40\x00",                      # 4-byte NOP
+    b"\x0f\x1f\x00",                          # 3-byte NOP
+    b"\x66\x90",                              # 2-byte NOP (xchg %ax,%ax)
+    b"\x90",                                  # 1-byte NOP
+)
+
+
+def _x86_skip_nops(body, pos, max_bytes=16):
+    """Advance `pos` past standard x86-64 compiler alignment NOPs."""
+    end = min(len(body), pos + max_bytes)
+    cur = pos
+    while cur < end:
+        matched = False
+        for nop in _X86_NOPS:
+            if cur + len(nop) <= end and body[cur:cur + len(nop)] == nop:
+                cur += len(nop)
+                matched = True
+                break
+        if not matched:
+            break
+    return cur
+
+
+def _x86_find_trailing_jmp_rel8(body, start, limit):
+    """Find `eb rel8` ending the block `[start, limit)`, allowing trailing alignment NOPs before `limit`."""
+    if limit - start < 2:
+        return None
+    for j in range(limit - 2, max(start - 1, limit - 18), -1):
+        if body[j] == 0xEB and _x86_skip_nops(body, j + 2, limit - (j + 2)) == limit:
+            return j
+    return None
+
+
 def _x86_zero_insn_len(body, pos):
     """Return byte length (2 or 3) of `xor %r32,%r32` at `pos`, else 0."""
     n = len(body)
@@ -915,12 +954,12 @@ def _x86_find_zeroing_xor(body, start):
 def _scan_oneharness_x86(body):
     """Find the OneHarness `0xe` / `0x17` step-type dispatch in x86-64 code.
 
-    Supports both compiler branch layouts:
+    Supports both compiler branch layouts (including Go 1.24+ alignment NOPs):
       - ("je", je_rel, zero_rel):
             cmp $0xe,%r32 ; je <64k> ; cmp $0x17,%r32 ; jne <16k> ; xor %rDst,%rDst
       - ("jne_fallthrough", fall_start, patched_fall):
-            cmp $0xe,%r32 ; jne <c17> ; <load 64k> ; jmp <merge>
-        c17:cmp $0x17,%r32 ; jne <16k> ; xor %rDst,%rDst ; jmp <merge>
+            cmp $0xe,%r32 ; jne <c17> ; <load 64k> ; jmp <merge> ; [nops]
+        c17:cmp $0x17,%r32 ; jne <16k> ; [nops] ; xor %rDst,%rDst ; [nops] ; jmp <merge>
     """
     n = len(body)
     for rel in range(0, max(0, n - 16)):
@@ -944,23 +983,28 @@ def _scan_oneharness_x86(body):
 
         elif op == 0x75:  # jne rel8 (Go 1.24+ x86-64 fallthrough layout)
             disp0 = body[br_rel + 1]
-            if not 4 <= disp0 <= 32:
+            if not 4 <= disp0 <= 40:
                 continue
             fall_start = br_rel + 2
             c17 = fall_start + disp0
-            if c17 > n or body[c17 - 2] != 0xEB:  # fallthrough ends in jmp rel8
+            if c17 > n:
                 continue
-            merge_from_0e = c17 + struct.unpack_from("<b", body, c17 - 1)[0]
+            jmp0e = _x86_find_trailing_jmp_rel8(body, fall_start, c17)
+            if jmp0e is None:
+                continue
+            merge_from_0e = (jmp0e + 2) + struct.unpack_from("<b", body, jmp0e + 1)[0]
             jne = _x86_match_cmp_imm8(body, c17, rex, modrm, 0x17)
             if jne is None or jne + 1 >= n or body[jne] != 0x75:
                 continue
-            zero_rel = jne + 2
+            zero_rel = _x86_skip_nops(body, jne + 2)
             zlen = _x86_zero_insn_len(body, zero_rel)
-            jmp17 = zero_rel + zlen
-            if zlen == 0 or jmp17 + 1 >= n or body[jmp17] != 0xEB:
+            if zlen == 0:
+                continue
+            jmp17 = _x86_skip_nops(body, zero_rel + zlen)
+            if jmp17 + 1 >= n or body[jmp17] != 0xEB:
                 continue
             merge_from_17 = (jmp17 + 2) + struct.unpack_from("<b", body, jmp17 + 1)[0]
-            slot_len = (c17 - 2) - fall_start
+            slot_len = jmp0e - fall_start
             if merge_from_0e != merge_from_17 or slot_len < zlen:
                 continue
             patched_fall = body[zero_rel:zero_rel + zlen] + (b"\x90" * (slot_len - zlen))

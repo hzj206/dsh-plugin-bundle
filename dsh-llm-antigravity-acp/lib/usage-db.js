@@ -508,6 +508,33 @@ export function hasGenMetadata(dbPath) {
  * @param dbPath - path to `<sessionId>.db`.
  * @returns `'gen'`, `'steps'`, or `undefined`.
  */
+/**
+ * Count completed internal `STEP_TYPE_CHECKPOINT` (23, status 3) steps inside
+ * one `agy` conversation DB. Used to detect silent `agy`-side context compaction
+ * that never emits a DSH `compaction/summary` event.
+ * @param dbPath - path to `<sessionId>.db`.
+ * @returns number of completed checkpoint steps, or `0` when unavailable.
+ */
+export function countCheckpointSteps(dbPath) {
+    if (!existsSync(dbPath))
+        return 0;
+    const Database = loadDatabaseSync();
+    if (Database === undefined)
+        return 0;
+    try {
+        const db = new Database(dbPath, { readOnly: true, timeout: 100 });
+        try {
+            const row = db.prepare('SELECT COUNT(*) AS count FROM steps WHERE step_type = 23 AND status = 3').get();
+            return typeof row?.count === 'number' && Number.isFinite(row.count) && row.count >= 0 ? row.count : 0;
+        }
+        finally {
+            db.close();
+        }
+    }
+    catch {
+        return 0;
+    }
+}
 export function detectUsageTableSource(dbPath) {
     if (!existsSync(dbPath))
         return undefined;

@@ -25,6 +25,10 @@ export class RouteHealth {
     turnDegradeHit = undefined;
     turnEvaluatedSteps = 0;
     turnSawExactPrefixCache = false;
+    /** Count of silent `agy` internal `STEP_TYPE_CHECKPOINT` compactions observed in this session. */
+    agyCompactions = 0;
+    lastAgyCompaction = undefined;
+    lastReplayTruncation = undefined;
     /**
      * @param main - whether this is the DSH session's main conversation, the only
      * one whose live degradation state is published.
@@ -44,6 +48,26 @@ export class RouteHealth {
         this.turnEvaluatedSteps = 0;
         this.turnSawExactPrefixCache = false;
     }
+    /** Record a silent internal `agy` `STEP_TYPE_CHECKPOINT` context compaction. */
+    noteAgyCompaction(fromTokens, toTokens) {
+        this.agyCompactions += 1;
+        this.lastAgyCompaction = {
+            fromTokens: Math.max(0, Math.round(fromTokens)),
+            toTokens: Math.max(0, Math.round(toTokens)),
+            at: new Date().toISOString(),
+        };
+    }
+    /** Record that a session rebuild truncated earlier messages to fit `budgetBytes`. */
+    noteReplayTruncation(droppedMessages, budgetBytes, unlockStatus) {
+        if (droppedMessages <= 0)
+            return;
+        this.lastReplayTruncation = {
+            droppedMessages,
+            budgetBytes,
+            unlockStatus,
+            at: new Date().toISOString(),
+        };
+    }
     /**
      * A fresh object with the same `main` flag and ceiling source.
      * @param options - fields carried over instead of cleared; callers that keep
@@ -56,6 +80,14 @@ export class RouteHealth {
             next.interceptedSteps = this.interceptedSteps;
         if (options.keep?.includes('lastInterceptedState') === true)
             next.lastInterceptedState = this.lastInterceptedState;
+        if (options.keep?.includes('agyCompactions') === true)
+            next.agyCompactions = this.agyCompactions;
+        if (options.keep?.includes('lastAgyCompaction') === true && this.lastAgyCompaction !== undefined) {
+            next.lastAgyCompaction = { ...this.lastAgyCompaction };
+        }
+        if (options.keep?.includes('lastReplayTruncation') === true && this.lastReplayTruncation !== undefined) {
+            next.lastReplayTruncation = { ...this.lastReplayTruncation };
+        }
         return next;
     }
     /**
@@ -196,12 +228,36 @@ export class RouteHealth {
      * the last refused verdict while the route counts as healed.
      * @returns the snapshot, or undefined when this conversation has no verdict.
      */
-    snapshot() {
+    snapshot(fallbackModel = '') {
         const active = this.degradeState;
         const healed = active === undefined && this.interceptedSteps > 0 ? this.lastInterceptedState : undefined;
         const state = active ?? healed;
-        if (state === undefined)
+        const hasContextNotices = this.agyCompactions > 0 || this.lastReplayTruncation !== undefined;
+        if (state === undefined && !hasContextNotices)
             return undefined;
+        const contextExtra = {
+            ...(this.agyCompactions > 0 ? { agyCompactions: this.agyCompactions } : {}),
+            ...(this.lastAgyCompaction !== undefined ? { lastAgyCompaction: { ...this.lastAgyCompaction } } : {}),
+            ...(this.lastReplayTruncation !== undefined ? { lastReplayTruncation: { ...this.lastReplayTruncation } } : {}),
+        };
+        if (state === undefined) {
+            return {
+                model: fallbackModel,
+                degraded: false,
+                score: 0,
+                signals: [],
+                streamTps: 0,
+                wallTps: 0,
+                ttftSeconds: 0,
+                thoughtTokens: 0,
+                contextTokens: this.lastContextTokens,
+                consecutiveDegradedTurns: this.consecutiveDegradedTurns,
+                interceptedSteps: this.interceptedSteps,
+                hasHealthyArgonCache: this.hasHealthyArgonCache,
+                ...contextExtra,
+                updatedAt: this.lastAgyCompaction?.at ?? this.lastReplayTruncation?.at ?? new Date().toISOString(),
+            };
+        }
         const degraded = active !== undefined && state.verdict.degraded;
         return {
             model: state.model,
@@ -216,6 +272,7 @@ export class RouteHealth {
             consecutiveDegradedTurns: this.consecutiveDegradedTurns,
             interceptedSteps: this.interceptedSteps,
             hasHealthyArgonCache: this.hasHealthyArgonCache,
+            ...contextExtra,
             updatedAt: state.updatedAt,
         };
     }

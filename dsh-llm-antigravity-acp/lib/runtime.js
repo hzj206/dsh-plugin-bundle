@@ -20,18 +20,18 @@ import { isTosSuspensionText, isVerificationText, parseAcpTierMeta } from './clo
 import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS } from './config.js';
 import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice } from './conversation.js';
 import { latestSlotTokenState, readStoredCredentialFileRaw, readStoredCredentialRaw, unlockAccountKeychain, writeSlotCredentialFile } from './credential.js';
-import { AGENT_TOOL_PREFIX, cloakProse, diffSystemUpdate, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest, renderFullToolContracts, renderTranscript, replayPrompt, sanitizeSystemPrompt, splitSystem, textOf, UNLOCKED_REPLAY_BUDGET_BYTES, } from './history.js';
+import { AGENT_TOOL_PREFIX, canIncrementallyUpdateSystem, cloakProse, diffSystemUpdate, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest, renderFullToolContracts, renderTranscript, replayPromptWithStats, sanitizeSystemPrompt, splitSystem, textOf, UNLOCKED_REPLAY_BUDGET_BYTES, } from './history.js';
 import { labeled } from './labels.js';
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.js';
 import { McpBridge } from './mcp-bridge.js';
-import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW, readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, } from './preflight.js';
+import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW, prepareHome, presetContextWindowFor, readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, } from './preflight.js';
 import { groupForModel, isWeeklyBucket, QuotaReader, resolveModelQuota } from './quota.js';
 import { RouteHealth } from './route-health.js';
 import { RunFingerprintCache } from './run-fingerprint.js';
 import { SessionStore } from './session-store.js';
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel } from './slots.js';
 import { answerPermission as decidePermission, boundBridgeContent, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, resolveActiveToolSchemas, splitUtf8Prefix, toBridgeTools, } from './tool-bridge.js';
-import { detectUsageTableSource, isGemini4Flagship, isHighReasoningEffort, peekMaxGenMetadataIdx, peekMaxModelStepIdx, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, } from './usage-db.js';
+import { countCheckpointSteps, detectUsageTableSource, isGemini4Flagship, isHighReasoningEffort, peekMaxGenMetadataIdx, peekMaxModelStepIdx, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, } from './usage-db.js';
 import { UsageLedgerStore, } from './usage-stats.js';
 import { delay, digest, isPermanentAuthErrorText, KeyedMutex, nonInteractiveCliEnv, redactSecrets } from './util.js';
 import { parseImportedCredential, parseOAuthBlob, readWindowsCredential, writeWindowsCredential } from './wincred.js';
@@ -260,6 +260,7 @@ export class AntigravityRuntime {
             promptCloak: conv.promptCloak ?? (conv.engineMode === 'native' ? false : true),
             ...(conv.sessionCwd !== undefined ? { sessionCwd: conv.sessionCwd } : {}),
             systemHash: conv.systemHash,
+            ...(conv.leadingSystemText !== undefined ? { leadingSystemText: conv.leadingSystemText } : {}),
             ...(conv.lastSystemText !== undefined ? { lastSystemText: conv.lastSystemText } : {}),
             ...(conv.pendingNextPromptText.length > 0 ? { pendingNextPromptText: [...conv.pendingNextPromptText] } : {}),
             knownIds: [...conv.knownIds],
@@ -324,6 +325,24 @@ export class AntigravityRuntime {
         const discovered = this.catalog.maxTokensFor(model);
         const ceiling = this.primaryPreflight()?.unlock.status === 'unlocked' ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW;
         return discovered !== undefined && discovered > 0 ? Math.min(discovered, ceiling) : ceiling;
+    }
+    /**
+     * Safe real-token compaction guard strictly below `agy`'s silent internal
+     * `STEP_TYPE_CHECKPOINT` trigger (`786,432` unlocked / `204,800` locked).
+     * Keeps DSH's visible `compaction/summary` ahead of `agy`'s invisible checkpoint.
+     */
+    agySafeCompactionTokensFor(model) {
+        if (model !== undefined && model.startsWith('gpt-oss'))
+            return undefined;
+        const preflight = this.primaryPreflight();
+        if (preflight === undefined)
+            return undefined;
+        const declared = model !== undefined && model.length > 0 ? this.contextWindowFor(model) : this.contextWindow();
+        const dsh80 = Math.floor(declared * 0.8);
+        // Unlocked `agy` silently checkpoints at 80% of 983,040 = 786,432; guard at 740,000 (~46K headroom).
+        // Locked `agy` silently checkpoints at 80% of 256,000 = 204,800; guard at 200,000.
+        const agySafe = preflight.unlock.status === 'unlocked' ? 740_000 : 200_000;
+        return Math.min(agySafe, dsh80);
     }
     /**
      * Effort one family will actually run at: the nearest offered effort, or the
@@ -484,6 +503,24 @@ export class AntigravityRuntime {
             this.applyAccounts();
         if (next.visibleModels !== undefined)
             this.catalog.applyVisibility(this.providerVisible());
+        if (next.contextWindow !== undefined || next.accounts !== undefined) {
+            const primaryPreflight = this.primaryPreflight();
+            const primaryUnlocked = primaryPreflight !== undefined ? primaryPreflight.unlock.status === 'unlocked' : undefined;
+            for (const slot of this.slots.values()) {
+                if (!existsSync(slot.layout.geminiDir))
+                    continue;
+                const slotUnlocked = slot.preflight !== undefined ? slot.preflight.unlock.status === 'unlocked' : primaryUnlocked;
+                const preset = this.effectiveSlotContextPreset(slot, slotUnlocked);
+                if (preset === undefined)
+                    continue;
+                try {
+                    prepareHome(slot.layout.geminiDir, slot.layout.homeDir, nextEngineMode, { contextWindow: preset });
+                }
+                catch {
+                    // Best-effort sync; preflight will re-apply on next spawn.
+                }
+            }
+        }
         this.notifyModelsChanged();
         return this.status();
     }
@@ -956,7 +993,7 @@ export class AntigravityRuntime {
         for (const conv of this.conversations.values()) {
             if (conv.purpose !== MAIN_PURPOSE || conv.dshSessionId === undefined || conv.sessionId === undefined)
                 continue;
-            const health = conv.health.snapshot();
+            const health = conv.health.snapshot(conv.model ?? '');
             if (health === undefined)
                 continue;
             out[conv.dshSessionId] = { sessionId: conv.dshSessionId, acpSessionId: conv.sessionId, ...health };
@@ -1807,7 +1844,7 @@ export class AntigravityRuntime {
                 this.dropTurn(conv, 'The conversation history was compacted or rewritten; rebuilding the session from the harness history.');
             }
             else {
-                const resumed = await this.deliverResults(conv, slot, preparedMessages, proc, tools, promptCloak);
+                const resumed = await this.deliverResults(conv, slot, preparedMessages, proc, tools, promptCloak, systemText);
                 if (resumed) {
                     yield* this.pump(conv, slot, proc, options, effort, { nextKnownIds: messageIds(preparedMessages) });
                     return;
@@ -1830,6 +1867,7 @@ export class AntigravityRuntime {
         const freshSession = conv.sessionId === undefined;
         if (freshSession) {
             conv.systemHash = digest(systemText);
+            conv.leadingSystemText = systemText;
             conv.lastSystemText = systemText;
             await this.openSession(conv, slot, engineMode, promptCloak, effectiveCwd, systemText, activeSchemas, tools, proc);
         }
@@ -1838,7 +1876,8 @@ export class AntigravityRuntime {
         if ((freshSession || resumedFromDisk) && switched && settleMs > 0) {
             await new Promise(resolve => setTimeout(resolve, settleMs));
         }
-        const replayBudget = slot.preflight?.unlock.status === 'unlocked'
+        const unlockStatus = slot.preflight?.unlock.status ?? 'unknown';
+        const replayBudget = unlockStatus === 'unlocked'
             ? UNLOCKED_REPLAY_BUDGET_BYTES
             : LOCKED_REPLAY_BUDGET_BYTES;
         let blocks;
@@ -1849,14 +1888,20 @@ export class AntigravityRuntime {
                     conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(raw) : raw;
                 }
             }
-            blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak);
+            const replayed = await replayPromptWithStats(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak);
+            blocks = replayed.blocks;
+            if (replayed.droppedMessages > 0) {
+                conv.health.noteReplayTruncation(replayed.droppedMessages, replayed.budgetBytes, unlockStatus);
+                this.host.log.warn(`antigravity-acp: [${slot.layout.id}] replay omitted ${replayed.droppedMessages} earlier message(s) to fit ${replayed.budgetBytes}B budget (unlock=${unlockStatus})`);
+            }
         }
         else {
+            const leadingSysNotice = this.consumeLeadingSystemDelta(conv, systemText, promptCloak);
             const compactInput = this.diffSystemMessages(conv, plan.input, promptCloak);
             blocks = await inputPrompt(compactInput, this.host.readImage, { omitPureToolUpdates: true, cloak: promptCloak });
             const deferred = conv.pendingNextPromptText.splice(0);
             const toolDelta = consumeToolDelta(conv, tools);
-            const prefix = [...deferred, toolDelta].filter(Boolean).join('\n\n');
+            const prefix = [...deferred, leadingSysNotice, toolDelta].filter(Boolean).join('\n\n');
             if (prefix.length > 0)
                 blocks.unshift({ type: 'text', text: `${prefix}\n\n` });
         }
@@ -1925,6 +1970,7 @@ export class AntigravityRuntime {
             conv.reanswer.blocks = original;
             conv.reanswer.blocksAreReplay = state.blocksAreReplay;
             conv.systemHash = digest(system);
+            conv.leadingSystemText = system;
             conv.lastSystemText = system;
             // Tag the replayed system text so the fresh session's first 2048-token block hashes
             // differently upstream: the fallback pool's prefix cache no longer matches this request.
@@ -1939,10 +1985,16 @@ export class AntigravityRuntime {
                         conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(raw) : raw;
                     }
                 }
-                const replayBudget = slot.preflight?.unlock.status === 'unlocked'
+                const unlockStatus = slot.preflight?.unlock.status ?? 'unknown';
+                const replayBudget = unlockStatus === 'unlocked'
                     ? UNLOCKED_REPLAY_BUDGET_BYTES
                     : LOCKED_REPLAY_BUDGET_BYTES;
-                blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak);
+                const replayed = await replayPromptWithStats(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak);
+                blocks = replayed.blocks;
+                if (replayed.droppedMessages > 0) {
+                    conv.health.noteReplayTruncation(replayed.droppedMessages, replayed.budgetBytes, unlockStatus);
+                    this.host.log.warn(`antigravity-acp: [${slot.layout.id}] reanswer replay omitted ${replayed.droppedMessages} earlier message(s) to fit ${replayed.budgetBytes}B budget (unlock=${unlockStatus})`);
+                }
                 // A later replacement of this session must re-send the full replay, not the
                 // stale incremental input the replaced session was originally sent.
                 conv.reanswer.blocks = blocks;
@@ -1994,7 +2046,10 @@ export class AntigravityRuntime {
             this.sessions.forget(dshId);
             return false;
         }
-        if (persisted.systemHash !== digest(system)) {
+        const persistedLeading = persisted.leadingSystemText ?? persisted.lastSystemText;
+        const systemIntact = persisted.systemHash === digest(system)
+            || canIncrementallyUpdateSystem(persistedLeading, system);
+        if (!systemIntact) {
             this.sessions.forget(dshId);
             return false;
         }
@@ -2067,7 +2122,8 @@ export class AntigravityRuntime {
             conv.sessionCwd = effectiveCwd;
             conv.configOptions = result.configOptions ?? [];
             conv.systemHash = persisted.systemHash;
-            conv.lastSystemText = persisted.lastSystemText ?? system;
+            conv.leadingSystemText = persistedLeading;
+            conv.lastSystemText = persisted.lastSystemText ?? persistedLeading ?? system;
             conv.pendingNextPromptText = persisted.pendingNextPromptText !== undefined ? [...persisted.pendingNextPromptText] : [];
             conv.knownIds = [...persisted.knownIds];
             conv.issuedIds = new Set(persisted.issuedIds);
@@ -2193,6 +2249,7 @@ export class AntigravityRuntime {
             writableRoots: [],
             configOptions: [],
             systemHash: undefined,
+            leadingSystemText: undefined,
             lastSystemText: undefined,
             pendingNextPromptText: [],
             advertisedTools: [],
@@ -2205,6 +2262,8 @@ export class AntigravityRuntime {
             genMetaCursor: -1,
             usageCursor: -1,
             backfilledSteps: 0,
+            checkpointCount: 0,
+            lastReportedContextTokens: 0,
             health: new RouteHealth(purpose === MAIN_PURPOSE, () => this.fastDecodeWallTps()),
             reanswer: freshReanswer(),
             promptGen: 0,
@@ -2320,6 +2379,23 @@ export class AntigravityRuntime {
             return undefined;
         }
     }
+    /**
+     * Resolve the `agy` `settings.json` context-window preset for one account slot,
+     * respecting any narrower per-account cap and avoiding downgrading Auto (`0`)
+     * before binary unlock state is known.
+     */
+    effectiveSlotContextPreset(slot, unlocked) {
+        const globalCfg = this.configuredContextWindow();
+        const slotCfg = slot.layout.contextWindow;
+        const effective = globalCfg > 0 && slotCfg > 0
+            ? Math.min(globalCfg, slotCfg)
+            : globalCfg > 0 ? globalCfg : slotCfg;
+        if (effective > 0)
+            return presetContextWindowFor(effective, unlocked === true);
+        if (unlocked === undefined)
+            return undefined;
+        return presetContextWindowFor(0, unlocked);
+    }
     runPreflightSlot(slot, engineMode = this.engineMode()) {
         if (slot.preflight !== undefined)
             return Promise.resolve(slot.preflight);
@@ -2332,7 +2408,8 @@ export class AntigravityRuntime {
             const script = config.patchScript.length > 0 ? config.patchScript : defaultPatchScript();
             const unlock = await checkUnlock(binary, script, config.autoPatch, this.host.runCommand);
             this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`);
-            await ensureLayout(slot.layout, this.host.runCommand, this.platform, engineMode);
+            const desiredPreset = this.effectiveSlotContextPreset(slot, unlock.status === 'unlocked');
+            await ensureLayout(slot.layout, this.host.runCommand, this.platform, engineMode, desiredPreset);
             const identity = await readAccountIdentity(slot.layout, this.runCmd, this.platform, this.credentialOptionsFor(slot)).catch(() => ({
                 email: undefined,
                 hasRefreshToken: false,
@@ -2421,7 +2498,7 @@ export class AntigravityRuntime {
             this.resetUsageReading(conv);
             // Same process, same session history of refused answers: keep what the
             // pill already reported about them.
-            conv.health = conv.health.reset({ keep: ['interceptedSteps', 'lastInterceptedState'] });
+            conv.health = conv.health.reset({ keep: ['interceptedSteps', 'lastInterceptedState', 'agyCompactions', 'lastAgyCompaction', 'lastReplayTruncation'] });
             conv.reanswer = freshReanswer();
             conv.dirty = crashedMidTurn;
         }
@@ -2599,6 +2676,7 @@ export class AntigravityRuntime {
         conv.sessionCwd = undefined;
         conv.sandboxMode = undefined;
         conv.writableRoots = [];
+        conv.leadingSystemText = undefined;
         conv.lastSystemText = undefined;
         conv.pendingNextPromptText = [];
         conv.advertisedTools = [];
@@ -2633,6 +2711,7 @@ export class AntigravityRuntime {
     pinUsageCursors(conv, dbPath) {
         conv.genMetaCursor = peekMaxGenMetadataIdx(dbPath);
         conv.usageCursor = peekMaxModelStepIdx(dbPath);
+        conv.checkpointCount = countCheckpointSteps(dbPath);
     }
     /**
      * Forget everything known about one ACP session's usage reading: its cursors, the
@@ -2644,6 +2723,18 @@ export class AntigravityRuntime {
         conv.genMetaCursor = -1;
         conv.usageCursor = -1;
         conv.backfilledSteps = 0;
+        conv.checkpointCount = 0;
+        conv.lastReportedContextTokens = 0;
+    }
+    detectAgyCheckpoint(conv, slot, dbPath, prevContextTokens, nextContextTokens) {
+        if (!existsSync(dbPath))
+            return;
+        const nextCount = countCheckpointSteps(dbPath);
+        if (nextCount <= conv.checkpointCount)
+            return;
+        conv.checkpointCount = nextCount;
+        conv.health.noteAgyCompaction(prevContextTokens, nextContextTokens);
+        this.host.log.warn(`antigravity-acp: [${slot.layout.id}] agy internally compacted session ${conv.sessionId ?? '?'} via STEP_TYPE_CHECKPOINT (${prevContextTokens} -> ${nextContextTokens} tokens); DSH message history was not compacted.`);
     }
     /**
      * Which table reports this ACP session's per-step usage. Decided once per session,
@@ -2779,6 +2870,7 @@ export class AntigravityRuntime {
                     const dbPath = sessionDbPath(slot.layout.geminiDir, currentSessionId);
                     if (!existsSync(dbPath))
                         return undefined;
+                    const prevContextTokens = conv.lastReportedContextTokens;
                     const source = this.usageSource(conv, dbPath);
                     if (source === 'steps') {
                         // Legacy fallback for an old `agy` without `gen_metadata`: completed steps
@@ -2793,7 +2885,15 @@ export class AntigravityRuntime {
                         conv.usageCursor = batch.maxIdx;
                         conv.health.observeStepBatchHealth(options.model, effort, batch);
                         turn.recordStepBatch(batch);
-                        return summarizeStepBatchUsage(batch);
+                        const summary = summarizeStepBatchUsage(batch);
+                        const peakBefore = Math.max(prevContextTokens, ...batch.steps.slice(0, -1).map(s => Math.max(0, s.inputTokens) + Math.max(0, s.cachedReadTokens)));
+                        const nextCtx = Math.max(0, summary.usage.inputTokens ?? 0) + Math.max(0, summary.usage.cachedReadTokens ?? 0);
+                        this.detectAgyCheckpoint(conv, slot, dbPath, peakBefore, nextCtx);
+                        if (nextCtx > 0) {
+                            conv.lastReportedContextTokens = nextCtx;
+                            conv.health.lastContextTokens = nextCtx;
+                        }
+                        return summary;
                     }
                     if (source !== 'gen')
                         return undefined;
@@ -2808,10 +2908,20 @@ export class AntigravityRuntime {
                         this.reconcileTurnUsage(conv, dbPath, options.model, effort);
                     }
                     const staged = turn.takeStepUsage();
-                    if (staged === undefined)
+                    if (staged === undefined) {
+                        this.detectAgyCheckpoint(conv, slot, dbPath, prevContextTokens, conv.health.lastContextTokens);
                         return undefined;
+                    }
                     turn.recordStepBatch(staged);
-                    return summarizeStepBatchUsage(staged);
+                    const summary = summarizeStepBatchUsage(staged);
+                    const peakBefore = Math.max(prevContextTokens, ...staged.steps.slice(0, -1).map(s => Math.max(0, s.inputTokens) + Math.max(0, s.cachedReadTokens)));
+                    const nextCtx = Math.max(0, summary.usage.inputTokens ?? 0) + Math.max(0, summary.usage.cachedReadTokens ?? 0);
+                    this.detectAgyCheckpoint(conv, slot, dbPath, peakBefore, nextCtx);
+                    if (nextCtx > 0) {
+                        conv.lastReportedContextTokens = nextCtx;
+                        conv.health.lastContextTokens = nextCtx;
+                    }
+                    return summary;
                 },
             }, options.signal)) {
                 if (chunk.type === 'block-end' && chunk.block.type === 'tool-call')
@@ -2882,6 +2992,20 @@ export class AntigravityRuntime {
         if (conv.turn === turn)
             conv.turn = undefined;
     }
+    consumeLeadingSystemDelta(conv, systemText, promptCloak) {
+        const nextHash = digest(systemText);
+        if (conv.systemHash === nextHash)
+            return '';
+        const prevLeading = conv.leadingSystemText ?? conv.lastSystemText;
+        const delta = diffSystemUpdate(prevLeading, systemText);
+        conv.systemHash = nextHash;
+        conv.leadingSystemText = systemText;
+        if (conv.lastSystemText === prevLeading)
+            conv.lastSystemText = systemText;
+        if (delta.length === 0)
+            return '';
+        return `<system_update>\n${promptCloak ? cloakProse(sanitizeSystemPrompt(delta)) : delta}\n</system_update>`;
+    }
     diffSystemMessages(conv, messages, promptCloak) {
         const out = [];
         for (const message of messages) {
@@ -2930,7 +3054,7 @@ export class AntigravityRuntime {
         const noticeText = noticeParts.join('\n\n');
         return { userText, noticeText };
     }
-    async deliverResults(conv, slot, messages, proc, tools, promptCloak) {
+    async deliverResults(conv, slot, messages, proc, tools, promptCloak, systemText = '') {
         const turn = conv.turn;
         const results = new Map();
         let last = -1;
@@ -2945,7 +3069,11 @@ export class AntigravityRuntime {
         const extras = messages.slice(last + 1);
         if (extras.some(m => m.role === 'assistant' || m.role === 'tool'))
             return false;
-        const { userText, noticeText } = this.renderMidTurnExtras(conv, extras, promptCloak);
+        const leadingSystemNotice = systemText.length > 0
+            ? this.consumeLeadingSystemDelta(conv, systemText, promptCloak)
+            : '';
+        const { userText, noticeText: rawNoticeText } = this.renderMidTurnExtras(conv, extras, promptCloak);
+        const noticeText = [leadingSystemNotice, rawNoticeText].filter(Boolean).join('\n\n');
         const pending = [...turn.pendingCalls.values()];
         turn.pendingCalls.clear();
         if (turn.finished || !this.isTurnLive(turn)) {

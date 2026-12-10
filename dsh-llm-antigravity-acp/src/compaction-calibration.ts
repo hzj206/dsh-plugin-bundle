@@ -143,6 +143,15 @@ export interface CompactionCalibrationOptions {
   readonly provider: string
   /** Live toggle read on every `measure()` call. */
   enabled(): boolean
+  /**
+   * Optional real-token safety ceiling strictly below `agy`'s silent internal
+   * `STEP_TYPE_CHECKPOINT` threshold (`~786K` unlocked, `~204K` locked). When
+   * live unpruned `agy` usage reaches this ceiling, DSH compaction pressure is
+   * raised so visible `compaction/summary` triggers before `agy` silently compacts.
+   */
+  agySafeCompactionTokens?(model: string | undefined): number | undefined
+  /** Declared model context window used to compute DSH's 80% compaction threshold. */
+  contextWindowFor?(model: string | undefined): number | undefined
 }
 
 /**
@@ -237,11 +246,15 @@ export function calibrateTokenMeterMeasurement(
   options: CompactionCalibrationOptions,
 ): TokenMeterMeasurement {
   try {
-    if (!options.enabled()) return raw
+    const calibrationEnabled = options.enabled()
+    const hasAgyCeilingGuard = typeof options.agySafeCompactionTokens === 'function'
+    if (!calibrationEnabled && !hasAgyCeilingGuard) return raw
     if (raw === null || typeof raw !== 'object') return raw
-    // Preserve `'usage'` (e.g. image-heavy sessions where real usage >= heuristic)
-    // and `'none'` (empty sessions) untouched.
-    if (raw.baseline?.kind !== 'estimated') return raw
+    const isEstimated = raw.baseline?.kind === 'estimated'
+    const isUsage = raw.baseline?.kind === 'usage'
+    // Preserve `'none'` (empty sessions) untouched; when no agy ceiling guard is
+    // configured, also preserve `'usage'` untouched (backwards-compatible).
+    if (!isEstimated && !(isUsage && hasAgyCeilingGuard)) return raw
     if (!Array.isArray(raw.nodes) || raw.nodes.length === 0) return raw
     if (session === null || typeof session !== 'object' || typeof session.eventAt !== 'function') return raw
 
@@ -366,6 +379,35 @@ export function calibrateTokenMeterMeasurement(
         postAnchorTokens += tokens
       }
     }
+
+    // `agy` silent-checkpoint guard: `agy`'s live ACP trajectory never receives
+    // DSH's `compaction/prune` replacements and triggers an invisible internal
+    // `STEP_TYPE_CHECKPOINT` at ~786K tokens (unlocked 1M) or ~204K–510K (locked).
+    // When live unpruned `agy` usage reaches the safe ceiling, elevate pressure
+    // to DSH's 80% compaction threshold so visible `compaction/summary` runs first.
+    const toolsGrowth = estimateToolsGrowthTokens(sessionHeader, requestHeader)
+    const agyLiveUsage = usageTotal + postAnchorTokens + toolsGrowth
+    const safeLimit = options.agySafeCompactionTokens?.(targetModel)
+    if (safeLimit !== undefined && Number.isFinite(safeLimit) && safeLimit > 0 && agyLiveUsage >= safeLimit) {
+      const declaredWindow = options.contextWindowFor?.(targetModel)
+      const dshThreshold = declaredWindow !== undefined && Number.isFinite(declaredWindow) && declaredWindow > 0
+        ? Math.ceil(declaredWindow * 0.8)
+        : Math.ceil(safeLimit / 0.75)
+      if (raw.totalTokens >= dshThreshold) return raw
+      const frozenUsage = Object.freeze({ ...anchorUsage })
+      return Object.freeze({
+        ...raw,
+        baseline: Object.freeze({
+          kind: 'usage' as const,
+          tokens: usageTotal,
+          usage: frozenUsage,
+        }),
+        surfaceDeltaTokens: Math.max(0, dshThreshold - usageTotal),
+        totalTokens: dshThreshold,
+      })
+    }
+
+    if (!calibrationEnabled || !isEstimated) return raw
 
     let estimatedAnchor: number
     if (skippedUnbilledSeqs.size > 0) {

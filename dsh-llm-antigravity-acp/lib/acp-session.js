@@ -14,7 +14,7 @@ import { closeSync, existsSync, fstatSync, openSync, readSync } from 'node:fs';
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import { nearestEffort } from './catalog.js';
 import { EFFORTS } from './config.js';
-import { bridgeSystemPrompt, MCP_SERVER_NAME, nativeBridgeSystemPrompt } from './history.js';
+import { bridgeSystemPrompt, canIncrementallyUpdateSystem, MCP_SERVER_NAME, nativeBridgeSystemPrompt } from './history.js';
 import { labeled } from './labels.js';
 import { recordReportedToolCall } from './tool-bridge.js';
 import { digest } from './util.js';
@@ -75,7 +75,11 @@ export function pendingInput(messages, isOwn) {
  * @returns true when the session may be continued incrementally.
  */
 export function historyPrefixIntact(conv, system, messages) {
-    if (conv.knownIds === undefined || conv.systemHash !== digest(system))
+    if (conv.knownIds === undefined)
+        return false;
+    const systemIntact = conv.systemHash === digest(system)
+        || canIncrementallyUpdateSystem(conv.leadingSystemText ?? conv.lastSystemText, system);
+    if (!systemIntact)
         return false;
     const known = conv.knownIds;
     return known.length <= messages.length

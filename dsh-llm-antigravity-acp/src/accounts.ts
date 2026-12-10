@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import type { TierDowngradeAlert, TierHistoryEntry } from './account-health.ts'
 import type { AccountProfile, EngineMode } from './config.ts'
 import { decodeStoredCredential, readStoredCredentialRaw, type ReadCredentialOptions } from './credential.ts'
-import { defaultHome, prepareHome, type CommandRunner } from './preflight.ts'
+import { defaultHome, prepareHome, type AgyPresetContextWindow, type CommandRunner } from './preflight.ts'
 import { parseOAuthBlob } from './wincred.ts'
 
 /** Id of the implicit account that reuses this machine's own login. */
@@ -698,9 +698,15 @@ export async function ensureLayout(
   run: CommandRunner,
   platform: NodeJS.Platform = process.platform,
   engineMode: EngineMode = 'bridge',
+  desiredContextWindow?: AgyPresetContextWindow,
 ): Promise<boolean> {
   mkdirSync(layout.homeDir, { recursive: true })
-  prepareHome(layout.geminiDir, layout.homeDir, engineMode)
+  prepareHome(
+    layout.geminiDir,
+    layout.homeDir,
+    engineMode,
+    desiredContextWindow !== undefined ? { contextWindow: desiredContextWindow } : undefined,
+  )
   if (layout.system || platform !== 'darwin') return false
   return ensureLoginKeychain(layout, run)
 }

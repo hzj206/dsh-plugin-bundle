@@ -433,6 +433,8 @@ export function apply(ctx, config) {
         meterCtx.effect(() => installRealUsageCompactionCalibrator(tokenMeter, {
             provider: config.provider,
             enabled: () => runtime.realUsageCompaction(),
+            agySafeCompactionTokens: model => runtime.agySafeCompactionTokensFor(model),
+            contextWindowFor: model => model !== undefined ? runtime.contextWindowFor(model) : runtime.contextWindow(),
         }), 'antigravity-acp: real-usage compaction calibrator');
     });
     if (config.warmup) {

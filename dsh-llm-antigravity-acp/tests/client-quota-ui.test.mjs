@@ -3955,3 +3955,72 @@ test('Bug #12 (cold-boot race): QuotaPill and ModelParameterRows still discover 
   pillView.unmount()
   paramsView.unmount()
 })
+
+test('QuotaPill popover surfaces silent agy internal compaction and replay truncation notices across all models', async () => {
+  const { registered, mount } = loadClientPlugin({
+    language: 'zh-CN',
+    initialModel: { provider: 'antigravity', model: 'claude-opus-5-5' },
+    remoteService: {
+      status: async () => ({
+        provider: 'antigravity',
+        state: 'ready',
+        version: '1.5.27',
+        contextWindow: 1_048_576,
+        configuredContextWindow: 0,
+        defaultEffort: 'high',
+        longDecodeContinuations: 3,
+        accounts: [],
+        sessionHealth: {
+          'sess-ctx-notice': {
+            sessionId: 'sess-ctx-notice',
+            acpSessionId: 'acp-ctx-notice',
+            model: 'claude-opus-5-5',
+            degraded: false,
+            score: 0,
+            signals: [],
+            streamTps: 0,
+            wallTps: 0,
+            ttftSeconds: 0,
+            thoughtTokens: 0,
+            contextTokens: 64_200,
+            consecutiveDegradedTurns: 0,
+            interceptedSteps: 0,
+            hasHealthyArgonCache: false,
+            agyCompactions: 1,
+            lastAgyCompaction: { fromTokens: 786_500, toTokens: 64_200, at: new Date(FIXED_NOW).toISOString() },
+            lastReplayTruncation: { droppedMessages: 18, budgetBytes: 163_840, unlockStatus: 'locked', at: new Date(FIXED_NOW).toISOString() },
+            updatedAt: new Date(FIXED_NOW).toISOString(),
+          },
+        },
+      }),
+      quota: async () => ({
+        status: 'ok',
+        model: 'claude-opus-5-5',
+        updatedAt: new Date(FIXED_NOW).toISOString(),
+        groups: [{
+          kind: 'claude',
+          name: 'Claude',
+          description: '',
+          buckets: [{ id: 'claude-weekly', name: 'Weekly', window: 'weekly', remainingFraction: 0.9, resetTime: isoAfterHours(24) }],
+        }],
+      }),
+    },
+  })
+  const slot = registered.get('conversation.input.right')
+  const view = mount(slot.Component, slot.meta.inject('sess-ctx-notice'))
+  await flush()
+  const btn = findOne(view.tree, (n) => n.tag === 'button')
+  btn.props.onClick()
+  await flush()
+
+  const cpNotice = findOne(view.tree, (n) => n.props && n.props['data-agy-internal-compaction'] === '1')
+  assert.ok(cpNotice, 'popover must surface silent agy internal compaction even on non-flagship models')
+  assert.match(textOf(cpNotice), /Antigravity 内部已静默压缩上下文 1 次 \(787K → 64K\)/)
+
+  const truncNotice = findOne(view.tree, (n) => n.props && n.props['data-agy-replay-truncation'] === '18')
+  assert.ok(truncNotice, 'popover must surface replay truncation notice')
+  assert.match(textOf(truncNotice), /会话重建因 160 KB 回放上限省略了较早的 18 条消息（当前 256K 未解锁）/)
+
+  assert.equal(findOne(view.tree, (n) => n.props && n.props['data-agy-degrade-card'] === 'true'), null, 'flagship degradation card must stay hidden on Claude')
+  view.unmount()
+})

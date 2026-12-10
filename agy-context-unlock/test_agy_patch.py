@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Unit tests for agy-patch.py Gate 4B x86-64 OneHarness dispatch scanner."""
+
+import importlib.util
+import os
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SPEC = importlib.util.spec_from_file_location("agy_patch", os.path.join(HERE, "agy-patch.py"))
+AP = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(AP)
+
+
+class Gate4BX86Test(unittest.TestCase):
+    def _run_gate4b(self, body_bytes):
+        data = bytearray(b"\x90" * 0x100 + body_bytes + b"\x90" * 0x40)
+        funcs = {AP.FUNC_ONEHARNESS_STEP: (0x100, len(body_bytes))}
+        changed1, msg1 = AP.patch_gate4b_oneharness_user_input(data, funcs, 0x140001000, 0, "x86-64")
+        changed2, msg2 = AP.patch_gate4b_oneharness_user_input(data, funcs, 0x140001000, 0, "x86-64")
+        return bytes(data[0x100:0x100 + len(body_bytes)]), changed1, msg1, changed2, msg2
+
+    def test_agy_1_5_27_with_66_90_alignment_nop_between_xor_and_jmp(self):
+        # Exact bytes observed in G:\agy\agy.exe 1.5.27 at stepToMessage + 0x948:
+        #   cmp $0x0e,%edx ; jne +0x0a
+        #   mov 0x240(%rsp),%rdi ; jmp +0x13 (-> +0x22)
+        #   cmp $0x17,%edx ; jne +0x06
+        #   xor %edi,%edi ; 66 90 (2-byte NOP) ; jmp +0x08 (-> +0x22)
+        #   mov 0x238(%rsp),%rdi
+        #   test %rdi,%rdi
+        body = bytes.fromhex(
+            "83fa0e"
+            "750a"
+            "488bbc2440020000"
+            "eb13"
+            "83fa17"
+            "7506"
+            "31ff"
+            "6690"
+            "eb08"
+            "488bbc2438020000"
+            "4885ff"
+        )
+        patched, c1, msg1, c2, msg2 = self._run_gate4b(body)
+        self.assertTrue(c1, msg1)
+        self.assertFalse(c2, msg2)
+        self.assertIn("already patched", msg2)
+        # 8-byte mov replaced by `xor %edi,%edi` + 6x NOP; trailing `eb 13` preserved.
+        self.assertEqual(patched[5:13], bytes.fromhex("31ff909090909090"))
+        self.assertEqual(patched[13:15], bytes.fromhex("eb13"))
+
+    def test_alignment_nops_after_fallthrough_jmp_and_around_xor(self):
+        # Alignment NOPs both after 0x0e fallthrough jmp (before cmp $0x17) and around xor.
+        mov_64k = bytes.fromhex("488bbc2440020000")
+        mov_16k = bytes.fromhex("488bbc2438020000")
+        c17_body = bytes.fromhex("90" "31ff" "0f1f4000") + b"\xeb" + bytes([len(mov_16k)])
+        merge_disp_0e = 2 + 3 + 2 + len(c17_body) + len(mov_16k)
+        fall = mov_64k + bytes([0xEB, merge_disp_0e]) + bytes.fromhex("6690")
+        body = (
+            bytes.fromhex("83fa0e")
+            + bytes([0x75, len(fall)])
+            + fall
+            + bytes.fromhex("83fa17")
+            + bytes([0x75, len(c17_body)])
+            + c17_body
+            + mov_16k
+            + bytes.fromhex("4885ff")
+        )
+        patched, c1, msg1, c2, msg2 = self._run_gate4b(body)
+        self.assertTrue(c1, msg1)
+        self.assertFalse(c2, msg2)
+        self.assertIn("already patched", msg2)
+        self.assertEqual(patched[5:5 + len(mov_64k)], bytes.fromhex("31ff909090909090"))
+
+    def test_classic_unpadded_jne_fallthrough_still_matches(self):
+        body = bytes.fromhex(
+            "83fa0e"
+            "750a"
+            "488bbc2440020000"
+            "eb11"
+            "83fa17"
+            "7504"
+            "31ff"
+            "eb08"
+            "488bbc2438020000"
+            "4885ff"
+        )
+        patched, c1, msg1, c2, msg2 = self._run_gate4b(body)
+        self.assertTrue(c1, msg1)
+        self.assertFalse(c2, msg2)
+        self.assertEqual(patched[5:13], bytes.fromhex("31ff909090909090"))
+
+
+if __name__ == "__main__":
+    unittest.main()

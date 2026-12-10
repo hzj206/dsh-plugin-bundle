@@ -1474,13 +1474,13 @@ test('prepareHome pre-seeds Gemini 4 Hydrogen (High) in settings.json without ov
   const settingsPath = join(dir, 'agy', 'settings.json')
   const seeded = JSON.parse(readFileSync(settingsPath, 'utf8'))
   assert.equal(seeded.model, 'Gemini 4 Hydrogen (High)')
-  assert.equal(seeded.contextWindow, '512K')
+  assert.equal(seeded.contextWindow, '900K')
   assert.equal(seeded.toolPermission, 'request-review')
 
   const cliSettingsPath = join(dir, 'antigravity-cli', 'settings.json')
   const cliSeeded = JSON.parse(readFileSync(cliSettingsPath, 'utf8'))
   assert.equal(cliSeeded.model, 'Gemini 4 Hydrogen (High)')
-  assert.equal(cliSeeded.contextWindow, '512K')
+  assert.equal(cliSeeded.contextWindow, '900K')
 
   const { writeFileSync } = requireSqlite('node:fs')
   // Legacy Argon Medium/High defaults are upgraded to Hydrogen High.

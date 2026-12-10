@@ -3478,11 +3478,18 @@ window.__ModuleLoader__.load({
       const healthMap = runtimeStatus && runtimeStatus.sessionHealth && typeof runtimeStatus.sessionHealth === 'object'
         ? runtimeStatus.sessionHealth
         : null
-      const sessionHealth = isFlagship && props.sessionId && healthMap ? healthMap[props.sessionId] || null : null
+      const rawSessionHealth = props.sessionId && healthMap ? healthMap[props.sessionId] || null : null
+      const sessionHealth = isFlagship ? rawSessionHealth : null
       const isDegraded = !!(sessionHealth && sessionHealth.degraded === true)
       const interceptedCount = sessionHealth && Number(sessionHealth.interceptedSteps) > 0
         ? Number(sessionHealth.interceptedSteps)
         : 0
+      const agyCompaction = rawSessionHealth && Number(rawSessionHealth.agyCompactions) > 0
+        ? { count: Number(rawSessionHealth.agyCompactions), last: rawSessionHealth.lastAgyCompaction || null }
+        : null
+      const replayTruncation = rawSessionHealth && rawSessionHealth.lastReplayTruncation && Number(rawSessionHealth.lastReplayTruncation.droppedMessages) > 0
+        ? rawSessionHealth.lastReplayTruncation
+        : null
 
       // Windows that govern the model on screen. `null` means the payload
       // answers a different model and must not be shown at all; an unentitled
@@ -3948,6 +3955,34 @@ window.__ModuleLoader__.load({
                   `本会话已自动重答 ${interceptedCount} 次`,
                 ))
               : null,
+          agyCompaction ? h('div', {
+            role: 'status',
+            className: 'dsh-agy-popover-alert dsh-agy-popover-alert-warn',
+            'data-agy-internal-compaction': String(agyCompaction.count),
+            style: { marginTop: 9, marginBottom: 0 },
+          }, (() => {
+            const fromTok = agyCompaction.last && Number(agyCompaction.last.fromTokens) > 0 ? Math.round(Number(agyCompaction.last.fromTokens) / 1000) : 0
+            const toTok = agyCompaction.last && Number(agyCompaction.last.toTokens) > 0 ? Math.round(Number(agyCompaction.last.toTokens) / 1000) : 0
+            const range = fromTok > 0 && toTok > 0 ? ` (${fromTok}K → ${toTok}K)` : ''
+            return t(
+              `Antigravity internally compacted context ${agyCompaction.count} time(s)${range} without DSH compaction.`,
+              `Antigravity 内部已静默压缩上下文 ${agyCompaction.count} 次${range}（DSH 消息记录未压缩）。`,
+            )
+          })()) : null,
+          replayTruncation ? h('div', {
+            role: 'status',
+            className: 'dsh-agy-popover-alert dsh-agy-popover-alert-warn',
+            'data-agy-replay-truncation': String(replayTruncation.droppedMessages),
+            style: { marginTop: 9, marginBottom: 0 },
+          }, (() => {
+            const dropped = Number(replayTruncation.droppedMessages)
+            const kb = Math.max(1, Math.round(Number(replayTruncation.budgetBytes || 0) / 1024))
+            const locked = replayTruncation.unlockStatus && replayTruncation.unlockStatus !== 'unlocked'
+            return t(
+              `Session rebuild omitted ${dropped} earlier message(s) to fit the ${kb} KB replay budget${locked ? ' (256K locked)' : ''}.`,
+              `会话重建因 ${kb} KB 回放上限省略了较早的 ${dropped} 条消息${locked ? '（当前 256K 未解锁）' : ''}。`,
+            )
+          })()) : null,
           primary && error ? h('div', { role: 'status', style: { marginTop: 4, color: '#d9534f', fontSize: 11, whiteSpace: 'normal', opacity: 0.9 } }, error) : null)))
           : null)
     }

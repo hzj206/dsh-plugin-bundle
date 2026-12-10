@@ -88,6 +88,7 @@ export class SessionStore {
                 const engineMode = asEngineMode(rec['engineMode']);
                 const promptCloak = typeof rec['promptCloak'] === 'boolean' ? rec['promptCloak'] : undefined;
                 const sessionCwd = typeof rec['sessionCwd'] === 'string' && rec['sessionCwd'].length > 0 ? rec['sessionCwd'] : undefined;
+                const leadingSystemText = typeof rec['leadingSystemText'] === 'string' ? rec['leadingSystemText'] : undefined;
                 const lastSystemText = typeof rec['lastSystemText'] === 'string' ? rec['lastSystemText'] : undefined;
                 const pendingNextPromptText = Array.isArray(rec['pendingNextPromptText'])
                     ? rec['pendingNextPromptText'].filter((x) => typeof x === 'string' && x.length > 0)
@@ -99,6 +100,7 @@ export class SessionStore {
                     ...(promptCloak !== undefined ? { promptCloak } : {}),
                     ...(sessionCwd !== undefined ? { sessionCwd } : {}),
                     systemHash: rec['systemHash'],
+                    ...(leadingSystemText !== undefined ? { leadingSystemText } : {}),
                     ...(lastSystemText !== undefined ? { lastSystemText } : {}),
                     ...(pendingNextPromptText !== undefined && pendingNextPromptText.length > 0 ? { pendingNextPromptText } : {}),
                     knownIds: rec['knownIds'].filter((x) => typeof x === 'string'),

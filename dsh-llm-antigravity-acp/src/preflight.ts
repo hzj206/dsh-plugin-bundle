@@ -22,8 +22,25 @@ export const BRIDGE_AGENT = 'dsh-bridge'
 export const MIN_AGY_VERSION: readonly [number, number, number] = [1, 4, 12]
 /** Default model display name pre-seeded into isolated `settings.json` files. */
 export const DEFAULT_SEEDED_MODEL = 'Gemini 4 Hydrogen (High)'
-/** Default context-window label aligned with `~/.gemini/antigravity-cli/settings.json`. */
-export const DEFAULT_SEEDED_CONTEXT_WINDOW = '512K'
+/** Highest valid preset accepted by `agy`'s `backend.ParsePresetContextWindow` (`256K` / `512K` / `900K`). */
+export const DEFAULT_SEEDED_CONTEXT_WINDOW = '900K'
+/** Valid preset strings recognized by `agy`'s `backend.ParsePresetContextWindow`. */
+export type AgyPresetContextWindow = '256K' | '512K' | '900K'
+const VALID_AGY_PRESET_WINDOWS = new Set<string>(['256K', '512K', '900K'])
+
+/**
+ * Map a DSH configured token window + binary unlock state onto a valid `agy`
+ * `settings.json` preset string (`256K` | `512K` | `900K`; `agy` does not
+ * recognize `"1M"`).
+ */
+export function presetContextWindowFor(tokens: number, unlocked: boolean): AgyPresetContextWindow {
+  if (tokens > 0) {
+    if (tokens <= 256_000) return '256K'
+    if (tokens <= 512_000) return '512K'
+    return '900K'
+  }
+  return unlocked ? '900K' : '256K'
+}
 /** Context window the official binary enforces without the unlock. */
 export const LOCKED_CONTEXT_WINDOW = 256_000
 /** Physical context window of the Gemini 4, Gemini 3.8, and Claude 5.5 families. */
@@ -262,7 +279,17 @@ export function syncBridgeAgent(home: string, engineMode: EngineMode): void {
  * @param engineMode - active ACP engine mode (`'native'` by default).
  * @returns the empty workspace directory used as every session's cwd.
  */
-export function prepareHome(home: string, userHome: string = homedir(), engineMode: EngineMode = 'bridge'): string {
+export interface PrepareHomeOptions {
+  /** Valid `agy` context-window preset synced from DSH configuration (`'256K' | '512K' | '900K'`). */
+  contextWindow?: AgyPresetContextWindow
+}
+
+export function prepareHome(
+  home: string,
+  userHome: string = homedir(),
+  engineMode: EngineMode = 'bridge',
+  options?: PrepareHomeOptions,
+): string {
   syncBridgeAgent(home, engineMode)
   const appData = join(home, 'agy')
   mkdirSync(join(appData, 'conversations'), { recursive: true })
@@ -270,10 +297,10 @@ export function prepareHome(home: string, userHome: string = homedir(), engineMo
   syncOAuthToken(home, userHome)
   const hostUseAiCredits = readHostUseAiCredits(userHome)
   seedHostAiCreditsConfig(join(home, 'config', 'config.json'), hostUseAiCredits)
-  seedCliSettingsFile(join(appData, 'settings.json'), userHome, hostUseAiCredits)
+  seedCliSettingsFile(join(appData, 'settings.json'), userHome, hostUseAiCredits, options?.contextWindow)
   const defaultCliAppData = join(home, 'antigravity-cli')
   mkdirSync(defaultCliAppData, { recursive: true })
-  seedCliSettingsFile(join(defaultCliAppData, 'settings.json'), userHome, hostUseAiCredits)
+  seedCliSettingsFile(join(defaultCliAppData, 'settings.json'), userHome, hostUseAiCredits, options?.contextWindow)
   seedDefaultCliProject(join(home, 'config', 'projects', `${DEFAULT_CLI_PROJECT_ID}.json`))
   seedOnboardingFile(join(appData, 'cache', 'onboarding.json'))
   seedOnboardingFile(join(defaultCliAppData, 'cache', 'onboarding.json'))
@@ -343,16 +370,23 @@ function seedHostAiCreditsConfig(configPath: string, useAiCredits: boolean | und
   )
 }
 
-function seedCliSettingsFile(settingsPath: string, userHome: string = homedir(), hostUseAiCredits?: boolean): void {
+function seedCliSettingsFile(
+  settingsPath: string,
+  userHome: string = homedir(),
+  hostUseAiCredits?: boolean,
+  desiredContextWindow?: AgyPresetContextWindow,
+): void {
   const settings = readJson(settingsPath)
   const hostCliSettings = readJson(join(userHome, '.gemini', 'antigravity-cli', 'settings.json'))
   const rawModel = typeof settings.model === 'string' ? settings.model.trim() : ''
   const model = rawModel.length > 0 && rawModel !== 'Gemini 4 Argon (Medium)' && rawModel !== 'Gemini 4 Argon (High)'
     ? rawModel
     : DEFAULT_SEEDED_MODEL
-  const contextWindow = typeof settings.contextWindow === 'string' && settings.contextWindow.trim().length > 0
-    ? settings.contextWindow
-    : DEFAULT_SEEDED_CONTEXT_WINDOW
+  const rawWindow = typeof settings.contextWindow === 'string' ? settings.contextWindow.trim() : ''
+  const existingValidWindow = VALID_AGY_PRESET_WINDOWS.has(rawWindow) ? rawWindow : undefined
+  const contextWindow = desiredContextWindow !== undefined && VALID_AGY_PRESET_WINDOWS.has(desiredContextWindow)
+    ? desiredContextWindow
+    : existingValidWindow ?? DEFAULT_SEEDED_CONTEXT_WINDOW
   const useG1Credits = typeof settings.useG1Credits === 'boolean'
     ? settings.useG1Credits
     : typeof hostCliSettings.useG1Credits === 'boolean'

@@ -18,7 +18,7 @@ import type { AcpConfigOption, AcpPermissionOutcome, AcpPermissionRequest, AcpPr
 import { nearestEffort } from './catalog.ts'
 import { EFFORTS, type Effort, type EngineMode } from './config.ts'
 import type { AcpTurn } from './conversation.ts'
-import { bridgeSystemPrompt, MCP_SERVER_NAME, nativeBridgeSystemPrompt, type AcpPromptBlock, type NativeSandboxMode } from './history.ts'
+import { bridgeSystemPrompt, canIncrementallyUpdateSystem, MCP_SERVER_NAME, nativeBridgeSystemPrompt, type AcpPromptBlock, type NativeSandboxMode } from './history.ts'
 import { labeled } from './labels.ts'
 import type { BridgeTool } from './mcp-bridge.ts'
 import type { RouteHealth } from './route-health.ts'
@@ -54,6 +54,8 @@ export interface Conversation {
   writableRoots: readonly string[]
   configOptions: AcpConfigOption[]
   systemHash: string | undefined
+  /** Leading system prompt text matching `systemHash`, preserved separately from mid-history `<system_update>` text. */
+  leadingSystemText: string | undefined
   /** Latest raw DSH system prompt text sent to this ACP session, used to diff mid-turn updates. */
   lastSystemText: string | undefined
   /** Oversized mid-turn notices deferred to the next user prompt so MCP tool results stay under 10 KB. */
@@ -79,6 +81,10 @@ export interface Conversation {
   usageCursor: number
   /** Completed steps already back-filled from `steps` because `gen_metadata` never billed them. */
   backfilledSteps: number
+  /** Completed `STEP_TYPE_CHECKPOINT` (23) rows observed in this ACP session's DB. */
+  checkpointCount: number
+  /** Latest billed prompt+cache context tokens reported by `consumeStepUsage` (before any new step overwrites `health.lastContextTokens`). */
+  lastReportedContextTokens: number
   /** Degradation fingerprint state and the numbers the quota pill reads. */
   health: RouteHealth
   /** Automatic re-answer bookkeeping; replaced as a whole whenever the ACP session is replaced. */
@@ -183,7 +189,10 @@ export function pendingInput(
  * @returns true when the session may be continued incrementally.
  */
 export function historyPrefixIntact(conv: Conversation, system: string, messages: readonly RequestMessage[]): boolean {
-  if (conv.knownIds === undefined || conv.systemHash !== digest(system)) return false
+  if (conv.knownIds === undefined) return false
+  const systemIntact = conv.systemHash === digest(system)
+    || canIncrementallyUpdateSystem(conv.leadingSystemText ?? conv.lastSystemText, system)
+  if (!systemIntact) return false
   const known = conv.knownIds
   return known.length <= messages.length
     && known.every((id, index) => messages[index]?.id === id)
