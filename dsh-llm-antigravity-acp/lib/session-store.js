@@ -104,6 +104,13 @@ export class SessionStore {
                     ...(lastSystemText !== undefined ? { lastSystemText } : {}),
                     ...(pendingNextPromptText !== undefined && pendingNextPromptText.length > 0 ? { pendingNextPromptText } : {}),
                     knownIds: rec['knownIds'].filter((x) => typeof x === 'string'),
+                    ...(typeof rec.userPrefixHash === 'string' ? { userPrefixHash: rec.userPrefixHash } : {}),
+                    ...(typeof rec.buildId === 'string' ? { buildId: rec.buildId } : {}),
+                    ...(typeof rec.checkpointCursor === 'number' && Number.isSafeInteger(rec.checkpointCursor) && rec.checkpointCursor >= -1
+                        ? { checkpointCursor: rec.checkpointCursor } : {}),
+                    ...(typeof rec.lastContextTokens === 'number' && Number.isSafeInteger(rec.lastContextTokens) && rec.lastContextTokens > 0
+                        ? { lastContextTokens: rec.lastContextTokens } : {}),
+                    ...(rec.replayReduced === true ? { replayReduced: true } : {}),
                     advertisedTools: Array.isArray(rec['advertisedTools'])
                         ? rec['advertisedTools'].flatMap((item) => {
                             const tool = parseBridgeTool(item);

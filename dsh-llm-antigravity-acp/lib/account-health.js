@@ -30,7 +30,7 @@ function asRecord(value) {
         ? value
         : undefined;
 }
-function atomicWriteJson(filePath, data) {
+export function atomicWriteJson(filePath, data) {
     let tmp;
     try {
         mkdirSync(dirname(filePath), { recursive: true });

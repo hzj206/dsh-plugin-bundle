@@ -19,6 +19,7 @@ export function newSlot(layout, platform = process.platform) {
         preflight: undefined,
         preflightPromise: undefined,
         preflightBinarySig: undefined,
+        observedWindows: new Map(),
         process: undefined,
         startingProcess: undefined,
         starting: undefined,

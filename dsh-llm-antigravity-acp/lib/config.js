@@ -56,7 +56,10 @@ export const Config = z.object({
     configVersion: maybeVolatile(z.number().step(1).min(0).default(0)),
     visibleModels: maybeVolatile(z.array(z.string()).default([])),
     defaultEffort: maybeVolatile(z.union(EFFORTS).default('high')),
-    autoPatch: z.boolean().default(true),
+    verifiedReplayProfiles: z.array(z.object({
+        version: z.string(), sha256: z.string(), maxInputBytes: z.number().step(1).min(160_000).max(2_200_000),
+    })).default([]),
+    autoPatch: z.boolean().default(false),
     patchScript: z.string().default(''),
     maxLiveSessions: z.number().step(1).min(1).max(64).default(16),
     idleSessionTtlMs: z.number().step(1).min(10_000).default(480_000),

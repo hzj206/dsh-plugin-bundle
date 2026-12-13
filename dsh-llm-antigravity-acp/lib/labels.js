@@ -8,6 +8,7 @@ const FAILURE_LABELS = {
     QUOTA: '额度用尽',
     AUTH: '未登录',
     CONTEXT_WINDOW_EXCEEDED: '上下文超限',
+    CONTEXT_INTEGRITY: '上下文保护',
     TIMEOUT: '超时',
     TRANSPORT: '连接中断',
     SERVER: '服务端错误',

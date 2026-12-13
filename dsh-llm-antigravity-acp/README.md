@@ -21,6 +21,13 @@
 
 请谨慎使用。目前付费套餐暂时还没有封号；活动、赠送一类套餐封号比较集中。拿活动号接入之前，先确认这个号可以承受损失。
 
+## 0.6.12：跟随 CLI 更新，隔离会话能力
+
+- **建议保留官方自动更新**。启动时重新读取版本、完整 SHA-256 和 ACP 握手；运行期间检查文件身份。旧进程不会把能力认证传给替换后的程序。换版本、旧索引无构建信息、真人消息被同 ID 改写时，改从 DSH 记录重建，不直接加载旧轨迹。已有显式 `autoPatch` 配置不被改写，建议关闭；插件不管理官方更新器。
+- **一次输入不等于整段上下文**。默认文本预算是 160,000 UTF-8 字节（含分隔符和前缀；不是 token 数或图片大小）。重建优先保留生效规则、最近 DSH 摘要、真人任务、当前工具回执，再分配空间给较早的历史。旧图保留文字引用，不再冒充当前附件；如需重新看图，请在当前消息附上。无法保留必要内容时返回 `CONTEXT_INTEGRITY`，不自动轮换账号。
+- **观测和暂停**。会话输入区可查看历史精简、版本、窗口、重连及内部压缩记录。记录仅存时间、类型、版本和数字，单会话最多 8 条，最多 128 个会话。桥接工具交给 DSH 前，检查可用的生成账单及内部检查点；大输入或长会话恢复缺少可核验的新账单时暂停。若发生暂停，请先确认已完成的工具操作，再决定是否重试。原生内置工具不经过同一个桥接拦截点。
+- **压缩边界**。`realUsageCompaction` 影响宿主的压力测量，不替代 DSH 的压缩事务、阈值配置或界面读数；工具剪枝不等于 CLI 也释放了空间。摘要请求不允许用删节文本替换完整历史。超过单次预算或含无法完整提交的图片时应缩小范围，或为 DSH 另配能处理该输入的摘要模型。不会在后台另发多轮付费摘要。账单异常、字节预算都不能证明服务端逐字看过了什么。
+
 ## 工作方式
 
 ```mermaid
@@ -36,11 +43,11 @@ flowchart LR
 |---|---|
 | 进程 | 由 `ctx.subprocess` 启动本机官方 `agy acp`，凭据留在官方进程与系统凭据库（macOS 钥匙串 / Windows 凭据管理器）；Windows 下显式传入 `USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`SystemRoot`、`PATH` 等用户目录与系统目录变量 |
 | 客户端标识 | ACP `clientInfo` 使用官方客户端标识 `antigravity`，版本取 `agy --version` 的 `major.minor.patch`（读不到时为 `1.5.5`）；`agy acp` 启动参数带 `--override_user_agent_name antigravity`，Cloud Code 请求的 `User-Agent` 与官方客户端一致 |
-| 隔离 | 独立 `--gemini-dir`（默认 `$DSH_HOME/cache/antigravity-acp`），预置 `settings.json` 默认 `"Gemini 4 Argon (High)"` 与 `"512K"`，并从本机 `~/.gemini/config/config.json`（`userSettings.useAiCredits`）与 `~/.gemini/antigravity-cli/settings.json` 同步 Google One AI Credits 开关；预置 `config/projects/default-cli-project.json`（消除每步的 `project_store_get_file_missing`）与 `agy/cache`、`antigravity-cli/cache` 下已完成的 `onboarding.json`。默认 `bridge` 模式以 `dsh-bridge` agent（`tools: []` + `excludeDefaultComponents: true`）去掉全部内置文件/终端工具；切换为 `native` 模式时不传 `--agent`，保留 Antigravity 原生 `<identity>` 与内置工具。多账号时每个账号另有独立 `$HOME` 与独立凭据沙箱，见下节 |
+| 隔离 | 独立 `--gemini-dir`（默认 `$DSH_HOME/cache/antigravity-acp`），预置 `settings.json` 的模型和窗口预设（按账号取 `256K`、`512K` 或 `900K`），并从本机 `~/.gemini/config/config.json`（`userSettings.useAiCredits`）与 `~/.gemini/antigravity-cli/settings.json` 同步 Google One AI Credits 开关；预置 `config/projects/default-cli-project.json`（消除每步的 `project_store_get_file_missing`）与 `agy/cache`、`antigravity-cli/cache` 下已完成的 `onboarding.json`。默认 `bridge` 模式以 `dsh-bridge` agent（`tools: []` + `excludeDefaultComponents: true`）去掉全部内置文件/终端工具；切换为 `native` 模式时不传 `--agent`，保留 Antigravity 原生 `<identity>` 与内置工具。多账号时每个账号另有独立 `$HOME` 与独立凭据沙箱，见下节 |
 | 引擎模式 | `engineMode` 支持 `bridge`（默认，DSH 工具桥接）与 `native`（原生 Agent 满血模式），可在设置页即时切换并自动重启活跃 ACP 进程。`native` 模式下会话 `cwd` 直接绑定当前工作区目录，自动过滤重叠的 DSH 文件/终端工具（`read`、`write`、`edit`、`bash`、`glob`、`grep`、`working_directory`、`job_*`、`*_mcp_resource*`），保留全部 DSH 子代理、Team、Workflow、Skill、`todo_write`、`ask_user_question`、`present`、Goal、Schedule、Web 与自定义插件工具；`agy` 内置工具权限严格对齐当前 DSH `sandbox:policy`（`read-only` / `workspace-write` 路径与软链边界校验 / `danger-full-access`），内置工具步骤实时以 `[agy]` 摘要写入思考流 |
 | 工具 | DSH 工具经每会话独立的 MCP 端点暴露为 `mcp_dsh_<name>`，超出 eager 阈值的工具完整描述同步写入 `<harness_tool_contracts>`；声明 `toolUpdate: in-history`，中途动态增删工具通过 `<harness_tool_update>` 与 `dsh_call_tool` 原地执行，让同一 ACP 会话的前缀保持稳定 |
 | 长时工具 | agy 对单次 MCP 调用有 180 秒上限且 Gemini 隐式缓存存在空闲 TTL；默认超过 85 秒（`relayAfterMs`）的调用先返回“仍在运行”提示，模型调用 `dsh_await_result` 继续等待同一结果并刷新缓存活跃度，DSH 侧只看到一次工具调用 |
-| 历史 | 同一 DSH 会话持续复用同一 ACP 会话，并在 `session-index.json` 持久化绑定，空闲回收或 DSH 重启后经原生 `session/load` 恢复原 SQLite 会话与 `thoughtSignature`；仅在上下文压缩或历史改写时以 `<dsh_history>` 转录重建（解锁时预算 2.2MB，未解锁时 160KB） |
+| 历史 | 按 DSH 会话、账号、构建和历史前缀校验 `session-index.json` 中的绑定。符合条件才复用或 `session/load`，否则从 DSH 记录按单次安全预算重建。辅助摘要不能覆盖主会话绑定 |
 | 系统提示 | 首次经 `_meta.antigravity.systemPrompt.append` 注入，同时将首轮 `AGENTS.md`（`agent-instructions`）提升至 `<user_rules>` 系统级槽位；声明 `systemPromptUpdate: in-history`，后续变化作为 `<system_update>` 增量发送。`bridge` 模式的隔离 agent 带 Antigravity `<identity>` 头。送出前会改写已知会触发上游特征匹配的英文句子（`@` 路径说明、Harness 身份句、RFC 2119 首行、Web GUI 段落的 `The browser provides no implicit DOM…` 句），并在系统提示词与工具描述的散文单词中插入零宽空格；工具名、参数名、代码片段和路径保持原样 |
 
 > 背景：早期 Antigravity ACP 服务按 `clientInfo.name` 白名单下发第三方模型（[antigravity-cli#1318](https://github.com/google-antigravity/antigravity-cli/issues/1318)）；实测 `agy` 1.5.5 对 `antigravity`、`jetbrains.dsh` 与任意名称均下发 Claude 与 GPT-OSS。插件在 ACP 握手里使用官方客户端标识，不修改官方二进制，也不接管登录态。模型与套餐矩阵见 [Choose a model](https://antigravity.google/docs/models/)。
@@ -49,7 +56,7 @@ flowchart LR
 
 | 能力 | 实现 |
 |---|---|
-| 上下文窗口 | 按模型分别声明：Gemini 4 Carbon / Argon / 3.8 Flash 与 Claude Opus 5.5 在解锁后为 `1,048,576`（输入、思考、输出共享）；未解锁时统一按 `256,000`。不预扣 `defaultMaxTokens`；DSH 默认在窗口的 80% 触发压缩。解锁脚本同步打开 Gate 4A/4B（解除 `getMaxTokensForStep` 与 `DefaultSerializer.stepToMessage` 原 64K / 192KB 单步 `USER_INPUT` 上限），支持完整重放大体量历史上下文 |
+| 上下文窗口 | 按模型能力、账号上限和实测窗口收窄；GPT-OSS 保持独立上限。下表数值为历史预设，不保证每个构建都支持。不能从窗口大小、设置项或旧版脚本结果推断一次输入可以有多大 |
 | 思考强度 | `Low` / `Medium` / `High` 三档，映射 ACP `thought_level`，同会话内切换不重建 |
 | 思考流 | `agent_thought_chunk` → reasoning 块 |
 | 用量与上下文表盘 | 经 `node:sqlite` 只读读取本机 `$home/agy/conversations/<sessionId>.db`，以每次生成的 `gen_metadata` 账单为用量来源，在每个 `tool-calls` 步与最终 `stop` 步逐步上报真实单步不相交 `TokenUsage`（`inputTokens` 为未命中缓存输入，缓存读/写与输出独立计入总量，首步无命中时显式携带 `cacheReadTokens: 0`），直接点亮 DSH 多步用量面板与底部圆环 `ContextMeter`。每轮结束时插件从 `steps` 表补报本轮尾部没被 `gen_metadata` 覆盖的完成步，并记一条 `antigravity-acp: usage-gap` 日志；老版本 `agy` 没有 `gen_metadata` 表时直接读 `steps`（`step_type = 15` Protobuf `ModelUsageStats`）；无会话库环境自动回退至轮末归一化用量 |
@@ -59,7 +66,7 @@ flowchart LR
 | 工具输出上限 | `agy` 对每个 MCP 工具结果有 10,240 字节上限，超出时切掉中段。插件先把每个结果收敛到 9,600 UTF-8 字节：`read` 保留头部和从开头起的完整行，闭合 `</content>`，并在末尾写明已显示的行号范围与下一页的 `offset`（建议 `limit: 160`）；其他工具保留按行对齐的头部（约七成预算）与尾部（约三成），中间写明省略的字节数与行数及缩小查询的办法。`read` 的工具说明与系统提示同时要求超过约 180 行的文件分页读取 |
 | 取消与重试 | 取消发送 `session/cancel` 并释放挂起调用；错误映射到 `AUTH` / `QUOTA` / `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / `SERVER`，由 `dsh-llm-retry` 退避重试 |
 | 额度 | 输入框旁药丸优先显示当前模型组每周剩余比例，点击展开可查看每周与 5 小时窗口详情及重置倒计时（`agy -p /usage`，不消耗模型额度）；设置页同步按每周优先展示套餐额度、连接状态、上下文与解锁状态。药丸按**当前选中模型**用调度器同一规则解析服务账号后只读该账号自己的窗口（Argon 读 Ultra 账号，绝不借用 Pro 账号的 Gemini 池），展开面板标注数字所属账号与套餐；账号未开通该模型时显示「未开通」而不是任何百分比；切换模型时旧读会被清空并按模型丢弃迟到的应答 |
-| 降级线路判定与自动重答 | `Gemini 4 Argon` 与 `Gemini 4 Carbon` 的每次生成都会留下 `gen_metadata` 账单，插件据此打出五维路由指纹：128K 截断、缓存断崖、解码过快、2048 块缓存、High 下浅思考。判定点有两个：回答结束时，以及工具调用执行前。指纹只是对线路的统计推断，并不能证明这次回答质量差，所以是否干预由 `degradeAction` 决定，可在设置页「降智处理」行即时切换，无需重启。默认 `truncation`：只有计费输入被截到 128K 上限（`context_truncated`）时才拒收并重答，因为这说明模型没有看到完整请求。速度、缓存粒度和思考量这几类信号只记录、在额度胶囊里显示，回答照常交付，工具调用照常交给 DSH，并继续受 DSH 原有权限和审批约束。`observe` 只记录，从不拒收。`legacy` 恢复 0.4.0 的行为，命中即拒收。拒收后本步以 `DEGRADED_ROUTE` 失败，DSH 的模型请求重试层约 1 秒后重跑同一步，插件在原 ACP 会话里发出重答指令。以下两种情况会换新会话重发：首轮刚被拦下、会话还没完成过一轮时，原样重发原问题；同会话重答已失败一次时，换一个带 `[reanswer:…]` 标记的新会话，并全量回放对话历史。预算有两层：同一请求最多 4 次，同一用户轮次的所有工具步骤合计最多 4 次。预算用满后，文字回答和工具调用都照常交付，并标记可能降级，不再以错误中止任务。整个过程不让账号冷却、不换号 |
+| 降级线路判定与自动重答 | `Gemini 4 Argon` 与 `Gemini 4 Carbon` 的每次生成都会留下 `gen_metadata` 账单，插件据此打出五维路由指纹：128K 截断、缓存断崖、解码过快、2048 块缓存、High 下浅思考。判定点有两个：回答结束时，以及工具调用执行前。指纹只是对线路的统计推断，并不能证明这次回答质量差，所以是否干预由 `degradeAction` 决定，可在设置页「降智处理」行即时切换，无需重启。默认 `truncation`：只有计费输入被截到 128K 上限（`context_truncated`）时才拒收并重答，因为这说明模型没有看到完整请求。速度、缓存粒度和思考量这几类信号只记录、在额度胶囊里显示，回答照常交付，工具调用照常交给 DSH，并继续受 DSH 原有权限和审批约束。`observe` 只记录线路指纹；独立的上下文完整性保护始终生效。`legacy` 恢复 0.4.0 的行为，命中即拒收。拒收后本步以 `DEGRADED_ROUTE` 失败，DSH 的模型请求重试层约 1 秒后重跑同一步，插件在原 ACP 会话里发出重答指令。以下两种情况会换新会话重发：首轮刚被拦下、会话还没完成过一轮时，原样重发原问题；同会话重答已失败一次时，换一个带 `[reanswer:…]` 标记的新会话，并按同一安全预算重建对话历史。线路重答预算有两层：同一请求最多 4 次，同一用户轮次的所有工具步骤合计最多 4 次。预算用满后，文字回答和工具调用都照常交付，并标记可能降级，不再以错误中止任务。整个过程不让账号冷却、不换号 |
 | 设置行 | 上下文窗口、默认思考、超长续写、降智处理、引擎模式在设置页使用统一行式控件：左侧标签、右侧当前值与 `›`，点开在同一张卡片内展开候选值（当前项打勾），选中即通过 `configure` 生效。显示别名在同一张卡片里编辑：分组名和各模型显示名只改菜单文案，路由 id 不变；保存失败时保留草稿 |
 
 ## 多账号
@@ -122,10 +129,11 @@ pnpm dsh plugin --profile web add ./plugins/dsh-llm-antigravity-acp
 | `command` | 空 | `agy` 绝对路径；空则在 macOS / Linux 查找 `~/.local/bin/agy` 与 `PATH`，在 Windows 查找 `%LOCALAPPDATA%\agy\bin\agy.exe`、`~/.local/bin/agy.exe` 与 `PATH` |
 | `home` | 空 | 隔离目录；空则 `$DSH_HOME/cache/antigravity-acp`。账号池也建在它下面 |
 | `accounts` | `[]` | 账号列表，本机账号是其中 `system: true` 的条目。每条包含 `id`（限 `A-Z a-z 0-9 . _ -`，空则由插件分配并写回）、`displayName`（备注）、`home`（空则用 `<home>/accounts/<id>`）、`enabled`、`env`（可为该账号绑定独立代理等环境变量）、`visibleModels`（该账号可服务的模型，空则跟随供应商级）、`contextWindow`（该账号的窗口收窄值，`0` 跟随全局）、`priority` 与 `weight`（调度优先级与权重） |
-| `contextWindow` | `0` | 全局默认窗口：`0` 按模型选择，Gemini/Claude 解锁后 1,048,576、否则 256,000（可在设置页即时修改）。账号的 `contextWindow` 在此基础上收窄，实际取两者较小值 |
+| `contextWindow` | `0` | 全局上限：`0` 按模型选择。账号可收窄，实际声明还受可用模型信息、运行版本和观测窗口约束；不是一次输入额度 |
 | `configVersion` | `0` | 配置结构版本，启动迁移后由插件写入当前值 |
 | `defaultEffort` | `high` | 请求未带档位时使用（可即时修改） |
-| `autoPatch` | `true` | 启动前用本机 `agy-patch.py` 检查上下文解锁，未解锁时应用 |
+| `autoPatch` | `false` | 默认仅做兼容性检查，不自动更改官方程序。显式开启是独立的旧版兼容选项，不证明长输入安全 |
+| `verifiedReplayProfiles` | `[]` | 可选：仅供已单独验证长输入能力的构建。每项需要 `version`、完整 `sha256` 及 `maxInputBytes`，校验 CLI 和 ACP 版本一致且摘要精确匹配才允许扩大预算。无预置放行项，发现异常会在本次运行中降回保守预算 |
 | `patchScript` | 空 | 解锁脚本；空则 `~/.gemini/antigravity/tools/agy-patch.py` |
 | `maxLiveSessions` | `16` | 同时保留的 ACP 会话上限 |
 | `idleSessionTtlMs` | `1800000` | 空闲会话回收时间 |

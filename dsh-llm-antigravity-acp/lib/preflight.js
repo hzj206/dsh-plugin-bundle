@@ -309,6 +309,21 @@ function seedHostAiCreditsConfig(configPath, useAiCredits) {
         },
     }, null, 2)}\n`);
 }
+/** A live window edit must not re-run home bootstrap, reset unrelated settings,
+ * or seed a different account. New accounts are initialized at first launch. */
+export function updateWindowPreset(home, contextWindow) {
+    for (const name of ['agy', 'antigravity-cli']) {
+        const path = join(home, name, 'settings.json');
+        if (!existsSync(path))
+            continue;
+        const current = JSON.parse(readFileSync(path, 'utf8'));
+        if (!current || typeof current !== 'object' || Array.isArray(current))
+            continue;
+        if (current.contextWindow === contextWindow)
+            continue;
+        writeIfChanged(path, `${JSON.stringify({ ...current, contextWindow }, null, 2)}\n`);
+    }
+}
 function seedCliSettingsFile(settingsPath, userHome = homedir(), hostUseAiCredits, desiredContextWindow) {
     const settings = readJson(settingsPath);
     const hostCliSettings = readJson(join(userHome, '.gemini', 'antigravity-cli', 'settings.json'));
@@ -351,9 +366,9 @@ export async function checkUnlock(binary, script, apply, run, options = {}) {
     const python = resolvePythonArgv(options);
     const dry = await run([...python, script, '--binary', binary, '--dry-run'], 120_000);
     const text = `${dry.stdout}\n${dry.stderr}`;
-    if (/all gates already unlocked/i.test(text))
+    if (dry.code === 0 && /all gates already unlocked/i.test(text))
         return { status: 'unlocked', applied: false, detail: 'context gates already unlocked' };
-    if (!/dry run complete/i.test(text)) {
+    if (dry.code !== 0 || !/dry run complete/i.test(text)) {
         return { status: 'unknown', applied: false, detail: `unlock check inconclusive (exit ${dry.code ?? 'null'})` };
     }
     if (!apply)
@@ -363,7 +378,7 @@ export async function checkUnlock(binary, script, apply, run, options = {}) {
         return { status: 'locked', applied: false, detail: `unlock failed (exit ${patched.code ?? 'null'}): ${patched.stderr.trim().split('\n').slice(-2).join(' ')}` };
     }
     const verify = await run([...python, script, '--binary', binary, '--dry-run'], 120_000);
-    return /all gates already unlocked/i.test(`${verify.stdout}\n${verify.stderr}`)
+    return verify.code === 0 && /all gates already unlocked/i.test(`${verify.stdout}\n${verify.stderr}`)
         ? { status: 'unlocked', applied: true, detail: 'context gates unlocked by this preflight' }
         : { status: 'unknown', applied: true, detail: 'unlock applied but verification was inconclusive' };
 }
@@ -376,7 +391,9 @@ export async function checkUnlock(binary, script, apply, run, options = {}) {
 export async function readVersion(binary, run) {
     try {
         const result = await run([binary, '--version'], 30_000);
-        return (result.stdout.trim() || result.stderr.trim()).split('\n')[0] ?? 'unknown';
+        if (result.code !== 0)
+            return 'unknown';
+        return (result.stdout.trim() || result.stderr.trim()).split('\n')[0] || 'unknown';
     }
     catch (_versionFailure) {
         // The version is diagnostic only.

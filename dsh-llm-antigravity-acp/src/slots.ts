@@ -22,6 +22,8 @@ export interface AccountSlot {
   preflightPromise: Promise<PreflightResult> | undefined
   /** File size + mtime signature of the binary at last preflight so `agy update` triggers re-check. */
   preflightBinarySig: string | undefined
+  /** CLI limits observed on this account, per model and current binary generation only. */
+  observedWindows: Map<string, number>
   process: AcpProcess | undefined
   /** In-flight ACP front constructed during `startSlot`, tracked before `initialize` completes so cancellation stops it immediately. */
   startingProcess: AcpProcess | undefined
@@ -79,6 +81,7 @@ export function newSlot(layout: AccountLayout, platform: NodeJS.Platform = proce
     preflight: undefined,
     preflightPromise: undefined,
     preflightBinarySig: undefined,
+    observedWindows: new Map(),
     process: undefined,
     startingProcess: undefined,
     starting: undefined,

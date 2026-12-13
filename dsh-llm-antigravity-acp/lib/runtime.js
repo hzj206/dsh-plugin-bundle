@@ -13,25 +13,26 @@ import { basename, join } from 'node:path';
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import { AccountHealthStore, DEFAULT_TOS_APPEAL_URL, readActiveAccountRecord, readSessionAccountPins, writeActiveAccountRecord, writeSessionAccountPins, } from './account-health.js';
 import { AcpProcess } from './acp-process.js';
-import { applyModelAndEffort, detachBridge, freshReanswer, historyPrefixIntact, inspectSessionBootHealth, isOwnMessage, MAIN_PURPOSE, mountBridge, pendingInput, permissionState, planPrompt, } from './acp-session.js';
+import { applyModelAndEffort, detachBridge, freshReanswer, historyPrefixIntact, inspectSessionBootHealth, isOwnMessage, MAIN_PURPOSE, mountBridge, pendingInput, permissionState, planPrompt, userPrefixHash, } from './acp-session.js';
 import { AccountPool, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, loginCommand, pluginHome, proxyUrlFromEnv, readAccountEmail, readAccountIdentity, SYSTEM_ACCOUNT_ID, TRANSIENT_COOLDOWN_MS, } from './accounts.js';
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from './catalog.js';
 import { isTosSuspensionText, isVerificationText, parseAcpTierMeta } from './cloudcode.js';
 import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS } from './config.js';
 import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice } from './conversation.js';
 import { latestSlotTokenState, readStoredCredentialFileRaw, readStoredCredentialRaw, unlockAccountKeychain, writeSlotCredentialFile } from './credential.js';
-import { AGENT_TOOL_PREFIX, canIncrementallyUpdateSystem, cloakProse, diffSystemUpdate, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest, renderFullToolContracts, renderTranscript, replayPromptWithStats, sanitizeSystemPrompt, splitSystem, textOf, UNLOCKED_REPLAY_BUDGET_BYTES, } from './history.js';
+import { AGENT_TOOL_PREFIX, assertPromptBudget, canIncrementallyUpdateSystem, cloakProse, diffSystemUpdate, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest, renderFullToolContracts, renderTranscript, ReplayIntegrityError, replayPromptWithStats, sanitizeSystemPrompt, splitSystem, textOf, } from './history.js';
 import { labeled } from './labels.js';
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.js';
 import { McpBridge } from './mcp-bridge.js';
-import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW, prepareHome, presetContextWindowFor, readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, } from './preflight.js';
+import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW, updateWindowPreset, presetContextWindowFor, readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, } from './preflight.js';
 import { groupForModel, isWeeklyBucket, QuotaReader, resolveModelQuota } from './quota.js';
 import { RouteHealth } from './route-health.js';
-import { RunFingerprintCache } from './run-fingerprint.js';
+import { computeBinaryDigest, RunFingerprintCache } from './run-fingerprint.js';
+import { binarySignature, ContextJournal, contextLoss, runningBuild } from './context-policy.js';
 import { SessionStore } from './session-store.js';
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel } from './slots.js';
-import { answerPermission as decidePermission, boundBridgeContent, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, resolveActiveToolSchemas, splitUtf8Prefix, toBridgeTools, } from './tool-bridge.js';
-import { countCheckpointSteps, detectUsageTableSource, isGemini4Flagship, isHighReasoningEffort, peekMaxGenMetadataIdx, peekMaxModelStepIdx, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, } from './usage-db.js';
+import { answerPermission as decidePermission, boundBridgeContent, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, resolveActiveToolSchemas, toBridgeTools, } from './tool-bridge.js';
+import { readContextProbe, detectUsageTableSource, isGemini4Flagship, isHighReasoningEffort, usageWatermark, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, } from './usage-db.js';
 import { UsageLedgerStore, } from './usage-stats.js';
 import { delay, digest, isPermanentAuthErrorText, KeyedMutex, nonInteractiveCliEnv, redactSecrets } from './util.js';
 import { parseImportedCredential, parseOAuthBlob, readWindowsCredential, writeWindowsCredential } from './wincred.js';
@@ -120,6 +121,11 @@ export class AntigravityRuntime {
     /** Re-answer budget of each conversation's current user turn; survives ACP session replacement. */
     turnBudgets = new WeakMap();
     fingerprints = new RunFingerprintCache();
+    builds = new WeakMap();
+    preflightMutex = new KeyedMutex();
+    journal;
+    demotedBuilds = new Set();
+    transportRetries = new WeakSet();
     winCredReadCache = new Map();
     runCmd;
     sweeper;
@@ -152,6 +158,7 @@ export class AntigravityRuntime {
                 this.sessionAccountPins.delete(sid);
         }
         this.sessions = new SessionStore(join(this.primaryHome, 'session-index.json'));
+        this.journal = new ContextJournal(join(this.primaryHome, 'context-notices.json'));
         this.catalog = new ModelCatalog(join(this.primaryHome, 'catalog.json'));
         this.catalog.applyVisibility(this.providerVisible());
         this.bridge = new McpBridge({
@@ -250,7 +257,8 @@ export class AntigravityRuntime {
             || conv.accountId === undefined
             || conv.systemHash === undefined
             || conv.knownIds === undefined
-            || conv.dirty) {
+            || conv.pendingVerification !== undefined || conv.contextFailure !== undefined
+            || conv.resumeTransportKey !== undefined || conv.reanswer.awaiting || conv.dirty) {
             return;
         }
         this.sessions.save(conv.dshSessionId, {
@@ -264,6 +272,11 @@ export class AntigravityRuntime {
             ...(conv.lastSystemText !== undefined ? { lastSystemText: conv.lastSystemText } : {}),
             ...(conv.pendingNextPromptText.length > 0 ? { pendingNextPromptText: [...conv.pendingNextPromptText] } : {}),
             knownIds: [...conv.knownIds],
+            ...(conv.userPrefixHash !== undefined ? { userPrefixHash: conv.userPrefixHash } : {}),
+            ...(conv.buildId !== undefined ? { buildId: conv.buildId } : {}),
+            ...(conv.checkpointCursor !== undefined ? { checkpointCursor: conv.checkpointCursor } : {}),
+            ...(conv.lastReportedContextTokens > 0 ? { lastContextTokens: conv.lastReportedContextTokens } : {}),
+            ...(conv.replayReduced ? { replayReduced: true } : {}),
             advertisedTools: conv.advertisedTools.map(t => ({ ...t })),
             knownTools: [...conv.knownTools.entries()],
             issuedIds: [...conv.issuedIds],
@@ -296,9 +309,9 @@ export class AntigravityRuntime {
      */
     contextWindow() {
         const configured = this.configuredContextWindow();
-        if (configured > 0)
-            return configured;
-        return this.primaryPreflight()?.unlock.status === 'unlocked' ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW;
+        const checked = [...this.slots.values()].filter(s => s.layout.enabled && s.preflight !== undefined);
+        const fallback = configured > 0 ? Math.min(configured, UNLOCKED_CONTEXT_WINDOW) : (checked.length ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW);
+        return Math.min(fallback, ...checked.map(s => this.slotWindow(s)));
     }
     /**
      * Declared context window of one family: a global default, narrowed by every
@@ -313,36 +326,47 @@ export class AntigravityRuntime {
         const candidates = this.pool.list().filter(layout => layout.enabled && this.servesModel(layout.id, model));
         if (candidates.length === 0)
             return fallback;
-        const windows = candidates.map(layout => layout.contextWindow > 0 ? Math.min(layout.contextWindow, fallback) : fallback);
-        return Math.min(...windows);
+        const windows = candidates.map(layout => {
+            const slot = this.slots.get(layout.id);
+            return Math.min(layout.contextWindow || fallback, slot ? this.slotWindow(slot, model) : fallback);
+        });
+        return Math.min(fallback, ...windows);
     }
     baseContextWindow(model) {
         const configured = this.configuredContextWindow();
-        if (configured > 0)
-            return model.startsWith('gpt-oss') ? Math.min(configured, GPT_OSS_CONTEXT_WINDOW) : configured;
         if (model.startsWith('gpt-oss'))
-            return GPT_OSS_CONTEXT_WINDOW;
+            return Math.min(configured || GPT_OSS_CONTEXT_WINDOW, GPT_OSS_CONTEXT_WINDOW);
         const discovered = this.catalog.maxTokensFor(model);
-        const ceiling = this.primaryPreflight()?.unlock.status === 'unlocked' ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW;
-        return discovered !== undefined && discovered > 0 ? Math.min(discovered, ceiling) : ceiling;
+        const declared = configured || (this.primaryPreflight() ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW);
+        return Math.min(declared, UNLOCKED_CONTEXT_WINDOW, discovered && discovered > 0 ? discovered : UNLOCKED_CONTEXT_WINDOW);
     }
-    /**
-     * Safe real-token compaction guard strictly below `agy`'s silent internal
-     * `STEP_TYPE_CHECKPOINT` trigger (`786,432` unlocked / `204,800` locked).
-     * Keeps DSH's visible `compaction/summary` ahead of `agy`'s invisible checkpoint.
-     */
-    agySafeCompactionTokensFor(model) {
-        if (model !== undefined && model.startsWith('gpt-oss'))
+    slotWindow(slot, model) {
+        const observed = model ? slot.observedWindows.get(model) : undefined;
+        if (observed !== undefined)
+            return observed;
+        if (!slot.preflight)
+            return UNLOCKED_CONTEXT_WINDOW; // cold: no evidence for this account yet
+        return slot.preflight.unlock.status === 'unlocked' ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW;
+    }
+    /** The active account's measured capacity wins over settings or a sibling's probe.
+     * Leave room for one more generation. This is a hint, never proof of a safe replay. */
+    agySafeCompactionTokensFor(model, sessionId) {
+        if (model?.startsWith('gpt-oss'))
             return undefined;
-        const preflight = this.primaryPreflight();
-        if (preflight === undefined)
+        const bound = sessionId ? this.conversations.get(`${sessionId}|${MAIN_PURPOSE}`)?.accountId
+            ?? this.sessionAccountPins.get(sessionId)?.accountId ?? this.sessions.get(sessionId)?.accountId : undefined;
+        const candidates = [...this.slots.values()].filter(s => s.layout.enabled && (!model || this.servesModel(s.layout.id, model)));
+        const selected = candidates.find(s => s.layout.id === bound);
+        const slots = selected ? [selected] : candidates;
+        if (!slots.some(s => s.preflight !== undefined))
             return undefined;
-        const declared = model !== undefined && model.length > 0 ? this.contextWindowFor(model) : this.contextWindow();
-        const dsh80 = Math.floor(declared * 0.8);
-        // Unlocked `agy` silently checkpoints at 80% of 983,040 = 786,432; guard at 740,000 (~46K headroom).
-        // Locked `agy` silently checkpoints at 80% of 256,000 = 204,800; guard at 200,000.
-        const agySafe = preflight.unlock.status === 'unlocked' ? 740_000 : 200_000;
-        return Math.min(agySafe, dsh80);
+        const declared = model ? this.contextWindowFor(model) : this.contextWindow();
+        return Math.min(Math.floor(declared * 0.8), ...slots.map(s => {
+            const observed = model ? s.observedWindows.get(model) : undefined;
+            if (observed !== undefined)
+                return Math.floor(observed * 0.8);
+            return s.preflight?.unlock.status === 'unlocked' ? 740_000 : 200_000;
+        }));
     }
     /**
      * Effort one family will actually run at: the nearest offered effort, or the
@@ -504,17 +528,15 @@ export class AntigravityRuntime {
         if (next.visibleModels !== undefined)
             this.catalog.applyVisibility(this.providerVisible());
         if (next.contextWindow !== undefined || next.accounts !== undefined) {
-            const primaryPreflight = this.primaryPreflight();
-            const primaryUnlocked = primaryPreflight !== undefined ? primaryPreflight.unlock.status === 'unlocked' : undefined;
             for (const slot of this.slots.values()) {
-                if (!existsSync(slot.layout.geminiDir))
+                if (!slot.layout.enabled || !existsSync(slot.layout.geminiDir))
                     continue;
-                const slotUnlocked = slot.preflight !== undefined ? slot.preflight.unlock.status === 'unlocked' : primaryUnlocked;
+                const slotUnlocked = slot.preflight !== undefined ? slot.preflight.unlock.status === 'unlocked' : undefined;
                 const preset = this.effectiveSlotContextPreset(slot, slotUnlocked);
                 if (preset === undefined)
                     continue;
                 try {
-                    prepareHome(slot.layout.geminiDir, slot.layout.homeDir, nextEngineMode, { contextWindow: preset });
+                    updateWindowPreset(slot.layout.geminiDir, preset);
                 }
                 catch {
                     // Best-effort sync; preflight will re-apply on next spawn.
@@ -896,10 +918,34 @@ export class AntigravityRuntime {
         }));
     }
     primaryPreflight() {
-        for (const slot of this.slots.values())
-            if (slot.preflight !== undefined)
-                return slot.preflight;
-        return undefined;
+        const active = this.lastAccount ?? this.activeAccountId;
+        return (active ? this.slots.get(active)?.preflight : undefined)
+            ?? [...this.slots.values()].find(s => s.layout.enabled && s.preflight !== undefined)?.preflight;
+    }
+    contextPolicy() {
+        const id = this.lastAccount ?? this.activeAccountId;
+        const slot = id ? this.slots.get(id) : undefined;
+        const build = slot?.process ? this.builds.get(slot.process) : undefined;
+        const observed = this.lastTurn?.model ? slot?.observedWindows.get(this.lastTurn.model) : undefined;
+        const version = build?.version ?? this.primaryPreflight()?.version;
+        const current = build && binarySignature(build.binary) === build.signature && !this.demotedBuilds.has(build.id);
+        return {
+            mode: current ? build.mode : 'unverified',
+            replayBytes: current ? build.replayBytes : LOCKED_REPLAY_BUDGET_BYTES,
+            ...(version ? { version } : {}), ...(observed ? { observedWindow: observed } : {}),
+        };
+    }
+    notice(conv, notice) {
+        this.journal.add(conv.dshSessionId, notice);
+        const message = `antigravity-acp: ${conv.key} context ${JSON.stringify(notice)}`;
+        if (notice.kind === 'version' || notice.reason === 'resume')
+            this.host.log.info(message);
+        else
+            this.host.log.warn(message);
+    }
+    forgetMain(conv) {
+        if (conv.purpose === MAIN_PURPOSE)
+            this.sessions.forget(conv.dshSessionId);
     }
     overallState() {
         const states = [...this.slots.values()].map(slot => slot.state);
@@ -918,6 +964,22 @@ export class AntigravityRuntime {
     status() {
         const preflight = this.primaryPreflight();
         const sessionHealth = this.collectSessionHealth();
+        const sessionContextPolicies = Object.create(null);
+        for (const conv of this.conversations.values()) {
+            if (conv.purpose !== MAIN_PURPOSE || !conv.dshSessionId || !conv.process || !conv.sessionId || !conv.model)
+                continue;
+            const build = this.builds.get(conv.process);
+            if (!build)
+                continue;
+            const observedWindow = conv.accountId ? this.slots.get(conv.accountId)?.observedWindows.get(conv.model) : undefined;
+            const current = build.signature === binarySignature(build.binary) && !this.demotedBuilds.has(build.id);
+            sessionContextPolicies[conv.dshSessionId] = {
+                model: conv.model, contextWindow: this.contextWindowFor(conv.model),
+                mode: !current ? 'unverified' : conv.engineMode === 'native' && build.mode === 'verified' ? 'standard' : build.mode,
+                replayBytes: current ? this.promptBudget(conv, conv.process) : LOCKED_REPLAY_BUDGET_BYTES,
+                ...(build.version ? { version: build.version } : {}), ...(observedWindow ? { observedWindow } : {}),
+            };
+        }
         const sessionAccounts = this.collectSessionAccounts();
         const pinnedSessions = this.collectPinnedSessions();
         return {
@@ -957,6 +1019,7 @@ export class AntigravityRuntime {
             ...this.lastAccount !== undefined ? { lastAccount: this.lastAccount } : {},
             ...this.lastTurn !== undefined ? { lastTurn: this.lastTurn } : {},
             ...Object.keys(sessionHealth).length > 0 ? { sessionHealth } : {},
+            contextPolicy: this.contextPolicy(), contextNotices: this.journal.snapshot(), sessionContextPolicies,
         };
     }
     collectSessionAccounts() {
@@ -1319,16 +1382,16 @@ export class AntigravityRuntime {
                     verificationRequired: true,
                     ...(slot.verificationUrl !== undefined ? { verificationUrl: slot.verificationUrl } : {}),
                 } : {}),
-                ...(healthRec?.tosSuspended === true ? {
+                ...(sameHealthIdentity && healthRec?.tosSuspended === true ? {
                     tosSuspended: true,
                     ...(healthRec.tosSuspendedAt !== undefined ? { tosSuspendedAt: healthRec.tosSuspendedAt } : {}),
                     tosAppealUrl: healthRec.tosAppealUrl ?? DEFAULT_TOS_APPEAL_URL,
                     ...(healthRec.tosError !== undefined ? { tosError: healthRec.tosError } : {}),
                 } : {}),
-                ...(healthRec?.downgradeAlert !== undefined && healthRec.downgradeAlert.acknowledged !== true
+                ...(sameHealthIdentity && healthRec?.downgradeAlert !== undefined && healthRec.downgradeAlert.acknowledged !== true
                     ? { downgradeAlert: healthRec.downgradeAlert }
                     : {}),
-                ...(healthRec !== undefined && healthRec.tierHistory.length > 0
+                ...(sameHealthIdentity && healthRec !== undefined && healthRec.tierHistory.length > 0
                     ? { tierHistory: healthRec.tierHistory }
                     : {}),
                 ...(subscriptionTier !== undefined ? { subscriptionTier } : {}),
@@ -1393,9 +1456,33 @@ export class AntigravityRuntime {
         slot.starting = tracked;
         return tracked;
     }
-    async ensureSlotReady(slot, preferredCwd) {
+    async ensureSlotReady(slot, preferredCwd, currentConv) {
         if (this.disposed)
             throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT');
+        const front = slot.process;
+        const build = front && this.builds.get(front);
+        if (front?.alive && build && (binarySignature(build.binary) !== build.signature || build.binary !== resolveAgyBinary(this.host.config.command))) {
+            // A front spawns workers by path. A replacement binary must not inherit the
+            // old front's capability. Do not kill any other in-flight conversation.
+            if (currentConv?.process === front && currentConv.turn?.pendingCalls.size)
+                return front;
+            const bound = [...this.conversations.values()].filter(c => c.process === front || c.accountId === slot.layout.id);
+            if (bound.some(c => c !== currentConv && (c.opening || c.turn !== undefined))) {
+                throw new LlmError(labeled('TRANSPORT', 'CLI 更新中，正在等待当前账号的任务完成，请稍后重试。'), 'TRANSPORT');
+            }
+            for (const c of bound) {
+                if (c.process !== front)
+                    continue;
+                this.persistConversation(c);
+                void this.resetSession(c, true);
+            }
+            slot.process = undefined;
+            slot.preflight = undefined;
+            slot.observedWindows.clear();
+            void front.stop();
+            if (currentConv)
+                this.notice(currentConv, { kind: 'version', reason: 'changed' });
+        }
         const activeMode = this.engineMode();
         if (slot.engineMode !== undefined && slot.engineMode !== activeMode) {
             this.stopSlotProcess(slot, 'Antigravity engine mode changed; restarting ACP front.');
@@ -1650,6 +1737,13 @@ export class AntigravityRuntime {
                     return;
                 }
                 catch (error) {
+                    if (error instanceof ReplayIntegrityError || failureCode(error) === 'CONTEXT_INTEGRITY') {
+                        const blocked = error instanceof ReplayIntegrityError
+                            ? this.blockContext(conv, conv.purpose === 'compaction' ? 'incomplete-summary' : 'too-large') : error;
+                        this.dropTurn(conv, 'Context integrity could not be confirmed; no new tool was authorized.');
+                        await this.resetSession(conv);
+                        throw blocked;
+                    }
                     if (emitted || attempted.has(layout.id))
                         throw error;
                     if (isUnknownModelFailure(error)) {
@@ -1780,7 +1874,7 @@ export class AntigravityRuntime {
             this.dropTurn(conv, 'Session engine mode, prompt cloaking, or working directory changed; rebuilding ACP session.');
             await this.resetSession(conv);
         }
-        const proc = await this.ensureSlotReady(slot, desiredMode === 'native' ? preferredNativeCwd : undefined);
+        const proc = await this.ensureSlotReady(slot, desiredMode === 'native' ? preferredNativeCwd : undefined, conv);
         const engineMode = slot.engineMode ?? desiredMode;
         const activeCloak = this.effectivePromptCloak(engineMode);
         if (engineMode !== desiredMode || activeCloak !== promptCloak) {
@@ -1826,12 +1920,37 @@ export class AntigravityRuntime {
         const turnKey = userTurnKey(options, preparedMessages);
         if (this.turnBudgets.get(conv)?.turnKey !== turnKey)
             this.turnBudgets.set(conv, { turnKey, granted: 0 });
+        if (conv.resumeTransportKey !== undefined) {
+            const resume = conv.resumeTransportKey === key && conv.sessionId !== undefined && proc === conv.process
+                && conv.model === options.model && (conv.requestedEffort ?? conv.effort) === effort && !conv.dirty
+                && historyPrefixIntact(conv, systemText, preparedMessages);
+            conv.resumeTransportKey = undefined;
+            if (resume) {
+                // A terminal network notice ended the prompt cleanly, not the worker.
+                // Do not repeat a tool call or pretend it was never executed.
+                const task = preparedMessages.findLast(isHumanInput);
+                const taskText = task ? textOf(task.content) : '';
+                const blocks = [{ type: 'text', text: [
+                            '[HARNESS_NOTICE] The last generation was interrupted by the network. Continue with completed tool results. Do not duplicate actions.',
+                            ...conv.pendingNextPromptText, taskText,
+                        ].filter(Boolean).join('\n\n') }];
+                conv.pendingNextPromptText = [];
+                conv.turn = new AcpTurn(this.nextTurnTag(preparedMessages), engineMode === 'native');
+                this.transportRetries.add(conv.turn);
+                conv.health.beginTurn();
+                this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId));
+                this.startPrompt(conv, proc, blocks);
+                yield* this.pump(conv, slot, proc, options, effort, { messages: preparedMessages });
+                return;
+            }
+            conv.dirty = true;
+        }
         if (conv.reanswer.key !== key) {
+            if (conv.reanswer.awaiting && (conv.reanswer.freshSession || conv.pendingVerification))
+                conv.dirty = true;
             // A different request: a pending re-answer is stale, this one starts fresh.
             conv.reanswer.key = key;
             conv.reanswer.granted = 0;
-            conv.reanswer.blocks = [];
-            conv.reanswer.blocksAreReplay = false;
             conv.reanswer.awaiting = false;
             conv.reanswer.freshSession = false;
         }
@@ -1840,13 +1959,18 @@ export class AntigravityRuntime {
             return;
         }
         if (conv.turn !== undefined && conv.turn.pendingCalls.size > 0) {
-            if (!historyPrefixIntact(conv, systemText, preparedMessages)) {
+            if (conv.model !== options.model || (conv.requestedEffort ?? conv.effort) !== effort) {
+                // A parked MCP response continues the OLD model's still-running prompt.
+                // Do not call set_config_option in the middle of it or mislabel its output.
+                this.dropTurn(conv, 'Model or effort changed during tool execution; replaying the completed tool results.');
+            }
+            else if (!historyPrefixIntact(conv, systemText, preparedMessages)) {
                 this.dropTurn(conv, 'The conversation history was compacted or rewritten; rebuilding the session from the harness history.');
             }
             else {
                 const resumed = await this.deliverResults(conv, slot, preparedMessages, proc, tools, promptCloak, systemText);
                 if (resumed) {
-                    yield* this.pump(conv, slot, proc, options, effort, { nextKnownIds: messageIds(preparedMessages) });
+                    yield* this.pump(conv, slot, proc, options, effort, { messages: preparedMessages });
                     return;
                 }
                 this.dropTurn(conv, 'The conversation history changed; the harness restarted this turn.');
@@ -1876,44 +2000,24 @@ export class AntigravityRuntime {
         if ((freshSession || resumedFromDisk) && switched && settleMs > 0) {
             await new Promise(resolve => setTimeout(resolve, settleMs));
         }
-        const unlockStatus = slot.preflight?.unlock.status ?? 'unknown';
-        const replayBudget = unlockStatus === 'unlocked'
-            ? UNLOCKED_REPLAY_BUDGET_BYTES
-            : LOCKED_REPLAY_BUDGET_BYTES;
         let blocks;
         if (plan.rebuild) {
-            for (const m of [...plan.history, ...plan.input]) {
-                if (m.role === 'system') {
-                    const raw = textOf(m.content);
-                    conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(raw) : raw;
-                }
-            }
-            const replayed = await replayPromptWithStats(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak);
-            blocks = replayed.blocks;
-            if (replayed.droppedMessages > 0) {
-                conv.health.noteReplayTruncation(replayed.droppedMessages, replayed.budgetBytes, unlockStatus);
-                this.host.log.warn(`antigravity-acp: [${slot.layout.id}] replay omitted ${replayed.droppedMessages} earlier message(s) to fit ${replayed.budgetBytes}B budget (unlock=${unlockStatus})`);
-            }
+            blocks = await this.renderBounded(conv, slot, proc, plan.history, plan.input, promptCloak);
         }
         else {
             const leadingSysNotice = this.consumeLeadingSystemDelta(conv, systemText, promptCloak);
-            const compactInput = this.diffSystemMessages(conv, plan.input, promptCloak);
-            blocks = await inputPrompt(compactInput, this.host.readImage, { omitPureToolUpdates: true, cloak: promptCloak });
-            const deferred = conv.pendingNextPromptText.splice(0);
-            const toolDelta = consumeToolDelta(conv, tools);
-            const prefix = [...deferred, leadingSysNotice, toolDelta].filter(Boolean).join('\n\n');
-            if (prefix.length > 0)
-                blocks.unshift({ type: 'text', text: `${prefix}\n\n` });
+            const compactInput = this.diffSystemMessages(conv, plan.input, promptCloak).filter(m => !(m.role === 'developer'
+                && m.content.length > 0 && m.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')));
+            const prefix = [...conv.pendingNextPromptText, leadingSysNotice, consumeToolDelta(conv, tools)].filter(Boolean).join('\n\n');
+            blocks = await this.renderBounded(conv, slot, proc, [], compactInput, promptCloak, prefix);
+            conv.pendingNextPromptText = [];
         }
-        const nextKnownIds = messageIds(preparedMessages);
         conv.reportedToolCalls.clear();
         conv.turn = new AcpTurn(this.nextTurnTag(preparedMessages), engineMode === 'native');
         conv.health.beginTurn();
         // Record the request this prompt belongs to; a rebuild above (which
         // replaced the whole bookkeeping object) already cleared it.
         conv.reanswer.key = key;
-        conv.reanswer.blocks = blocks;
-        conv.reanswer.blocksAreReplay = plan.rebuild;
         conv.reanswer.awaiting = false;
         conv.reanswer.freshSession = false;
         if (conv.sessionId !== undefined)
@@ -1921,7 +2025,7 @@ export class AntigravityRuntime {
         this.lastAccount = slot.layout.id;
         this.pool.touch(slot.layout.id);
         this.startPrompt(conv, proc, blocks);
-        yield* this.pump(conv, slot, proc, options, effort, { nextKnownIds });
+        yield* this.pump(conv, slot, proc, options, effort, { messages: preparedMessages });
     }
     /**
      * Re-send one request that DSH retried after a degraded attempt: continue the
@@ -1947,28 +2051,19 @@ export class AntigravityRuntime {
      */
     async *reanswer(conv, slot, proc, options, effort, system, messages, activeSchemas, tools, engineMode, promptCloak, effectiveCwd, sandboxMode, writableRoots) {
         const state = conv.reanswer;
-        const reanswerMessages = engineMode === 'native' ? messages : options.messages;
-        const fresh = state.freshSession || conv.sessionId === undefined;
-        const original = state.blocks;
+        const fresh = state.freshSession || conv.sessionId === undefined || conv.dirty;
         state.awaiting = false;
         state.freshSession = false;
         conv.reportedToolCalls.clear();
         conv.health.beginTurn();
         let blocks;
         if (fresh) {
-            // A cold session that never finished a round is replaced with its own prompt
-            // replayed verbatim; a session whose recorded blocks were incremental gets a
-            // full history replay instead, so escaping the poisoned session never loses
-            // the conversation that session was already carrying.
-            const replayEscaped = state.blocksAreReplay !== true && original.length > 0;
+            // A tool-result retry often has no cached prompt at all. Always derive a
+            // fresh replay from the exact same prepared surface used by normal turns.
             await this.resetSession(conv);
-            const plan = replayEscaped
-                ? planPrompt(conv, system, reanswerMessages, this.host.config.provider)
-                : undefined;
+            const plan = planPrompt(conv, system, messages, this.host.config.provider);
             conv.reanswer.key = state.key;
             conv.reanswer.granted = state.granted;
-            conv.reanswer.blocks = original;
-            conv.reanswer.blocksAreReplay = state.blocksAreReplay;
             conv.systemHash = digest(system);
             conv.leadingSystemText = system;
             conv.lastSystemText = system;
@@ -1978,39 +2073,7 @@ export class AntigravityRuntime {
             const freshDb = sessionDbPath(slot.layout.geminiDir, conv.sessionId);
             this.pinUsageCursors(conv, freshDb);
             await this.select(conv, proc, options.model, effort);
-            if (plan !== undefined) {
-                for (const m of [...plan.history, ...plan.input]) {
-                    if (m.role === 'system') {
-                        const raw = textOf(m.content);
-                        conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(raw) : raw;
-                    }
-                }
-                const unlockStatus = slot.preflight?.unlock.status ?? 'unknown';
-                const replayBudget = unlockStatus === 'unlocked'
-                    ? UNLOCKED_REPLAY_BUDGET_BYTES
-                    : LOCKED_REPLAY_BUDGET_BYTES;
-                const replayed = await replayPromptWithStats(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak);
-                blocks = replayed.blocks;
-                if (replayed.droppedMessages > 0) {
-                    conv.health.noteReplayTruncation(replayed.droppedMessages, replayed.budgetBytes, unlockStatus);
-                    this.host.log.warn(`antigravity-acp: [${slot.layout.id}] reanswer replay omitted ${replayed.droppedMessages} earlier message(s) to fit ${replayed.budgetBytes}B budget (unlock=${unlockStatus})`);
-                }
-                // A later replacement of this session must re-send the full replay, not the
-                // stale incremental input the replaced session was originally sent.
-                conv.reanswer.blocks = blocks;
-                conv.reanswer.blocksAreReplay = true;
-            }
-            else {
-                if (original.length > 0) {
-                    for (const m of reanswerMessages) {
-                        if (m.role === 'system') {
-                            const raw = textOf(m.content);
-                            conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(raw) : raw;
-                        }
-                    }
-                }
-                blocks = original.length > 0 ? original : [{ type: 'text', text: REROLL_CONTINUATION_PROMPT }];
-            }
+            blocks = await this.renderBounded(conv, slot, proc, plan.history, plan.input, promptCloak);
         }
         else {
             conv.promptGen++;
@@ -2021,11 +2084,11 @@ export class AntigravityRuntime {
         }
         conv.sandboxMode = sandboxMode;
         conv.writableRoots = writableRoots;
-        conv.turn = new AcpTurn(this.nextTurnTag(reanswerMessages), engineMode === 'native');
+        conv.turn = new AcpTurn(this.nextTurnTag(messages), engineMode === 'native');
         this.lastAccount = slot.layout.id;
         this.pool.touch(slot.layout.id);
         this.startPrompt(conv, proc, blocks);
-        yield* this.pump(conv, slot, proc, options, effort, { nextKnownIds: messageIds(reanswerMessages) });
+        yield* this.pump(conv, slot, proc, options, effort, { messages });
     }
     async tryResumePersistedSession(conv, slot, engineMode, promptCloak, effectiveCwd, system, messages, activeSchemas, proc) {
         const dshId = conv.dshSessionId;
@@ -2046,7 +2109,21 @@ export class AntigravityRuntime {
             this.sessions.forget(dshId);
             return false;
         }
-        const persistedLeading = persisted.leadingSystemText ?? persisted.lastSystemText;
+        const current = this.builds.get(proc);
+        const dbPath = sessionDbPath(slot.layout.geminiDir, persisted.acpSessionId);
+        // Native built-ins can run without the MCP callback. Never restore a
+        // high-risk native trajectory that requires a post-generation decision.
+        if (engineMode === 'native' && Math.max(persisted.lastContextTokens ?? 0, readContextProbe(dbPath)?.lastContextTokens ?? 0) >= 100_000)
+            return false;
+        // Pre-0.6.12 bindings did not record which serializer wrote the trajectory.
+        // An old, real DB must not silently be reopened by an unverified new CLI.
+        if (!persisted.buildId || persisted.buildId !== current?.id || !persisted.userPrefixHash) {
+            this.notice(conv, { kind: 'version', reason: 'changed', ...(current?.version ? { version: current.version } : {}) });
+            this.sessions.forget(dshId);
+            return false;
+        }
+        const persistedLeading = persisted.leadingSystemText ?? (persisted.lastSystemText !== undefined && digest(persisted.lastSystemText) === persisted.systemHash
+            ? persisted.lastSystemText : undefined);
         const systemIntact = persisted.systemHash === digest(system)
             || canIncrementallyUpdateSystem(persistedLeading, system);
         if (!systemIntact) {
@@ -2054,7 +2131,8 @@ export class AntigravityRuntime {
             return false;
         }
         if (persisted.knownIds.length > messages.length
-            || !persisted.knownIds.every((id, idx) => messages[idx]?.id === id)) {
+            || !persisted.knownIds.every((id, idx) => messages[idx]?.id === id)
+            || (persisted.userPrefixHash !== undefined && persisted.userPrefixHash !== userPrefixHash(messages, persisted.knownIds.length))) {
             this.sessions.forget(dshId);
             return false;
         }
@@ -2126,6 +2204,15 @@ export class AntigravityRuntime {
             conv.lastSystemText = persisted.lastSystemText ?? persistedLeading ?? system;
             conv.pendingNextPromptText = persisted.pendingNextPromptText !== undefined ? [...persisted.pendingNextPromptText] : [];
             conv.knownIds = [...persisted.knownIds];
+            conv.userPrefixHash = persisted.userPrefixHash;
+            conv.buildId = current?.id;
+            conv.replayReduced = persisted.replayReduced === true;
+            conv.checkpointCursor = persisted.checkpointCursor;
+            const restored = readContextProbe(dbPath, conv.checkpointCursor);
+            conv.lastReportedContextTokens = persisted.lastContextTokens ?? restored?.lastContextTokens ?? 0;
+            if (conv.lastReportedContextTokens >= 100_000) {
+                conv.pendingVerification = { previousTokens: conv.lastReportedContextTokens, textBytes: 0 };
+            }
             conv.issuedIds = new Set(persisted.issuedIds);
             conv.model = undefined;
             conv.effort = undefined;
@@ -2262,7 +2349,13 @@ export class AntigravityRuntime {
             genMetaCursor: -1,
             usageCursor: -1,
             backfilledSteps: 0,
-            checkpointCount: 0,
+            checkpointCursor: undefined,
+            buildId: undefined,
+            userPrefixHash: undefined,
+            replayReduced: false,
+            resumeTransportKey: undefined,
+            pendingVerification: undefined,
+            contextFailure: undefined,
             lastReportedContextTokens: 0,
             health: new RouteHealth(purpose === MAIN_PURPOSE, () => this.fastDecodeWallTps()),
             reanswer: freshReanswer(),
@@ -2333,11 +2426,12 @@ export class AntigravityRuntime {
                 await proc.stop();
                 throw staleError();
             }
-            void this.fingerprints.binaryDigest(preflight.binary).then((agyDigest) => {
-                if (this.disposed)
-                    return;
-                this.host.log.info(`antigravity-acp: [${slot.layout.id}] run plugin=${this.fingerprints.pluginDigest()} agy=${preflight.version} sha256:${agyDigest ?? 'unknown'} engineMode=${engineMode} degradeAction=${this.degradeAction()} promptCloak=${String(this.effectivePromptCloak(engineMode))} cliOnlyQuota=${String(this.cliOnlyQuota())} argv=${JSON.stringify(argv.slice(1))}`);
-            });
+            if (!preflight.signature || binarySignature(preflight.binary) !== preflight.signature) {
+                throw new LlmError(labeled('TRANSPORT', 'Antigravity CLI changed during initialize; retry on the new build.'), 'TRANSPORT');
+            }
+            const build = runningBuild(preflight, preflight.signature, preflight.sha256, proc.initializeResult, this.host.config.verifiedReplayProfiles);
+            this.builds.set(proc, build);
+            this.host.log.info(`antigravity-acp: [${slot.layout.id}] run plugin=${this.fingerprints.pluginDigest()} agy=${preflight.version} sha256:${preflight.sha256?.slice(0, 12) ?? 'unknown'} engineMode=${engineMode} degradeAction=${this.degradeAction()} promptCloak=${String(this.effectivePromptCloak(engineMode))} cliOnlyQuota=${String(this.cliOnlyQuota())} argv=${JSON.stringify(argv.slice(1))} replay=${build.mode}`);
             if (slot.startingProcess === proc)
                 slot.startingProcess = undefined;
             slot.process = proc;
@@ -2370,13 +2464,36 @@ export class AntigravityRuntime {
             throw mapError(error);
         }
     }
-    binaryStatSignature(binary) {
+    async inspectBuild(binary) {
+        const release = await this.preflightMutex.acquire(binary);
         try {
-            const st = statSync(binary);
-            return `${st.size}:${Math.trunc(st.mtimeMs)}`;
+            const before = binarySignature(binary);
+            if (!before)
+                throw new Error('Cannot identify the Antigravity CLI build');
+            const config = this.host.config;
+            const version = await readVersion(binary, this.host.runCommand);
+            assertSupportedAgyVersion(version, binary);
+            const script = config.patchScript || defaultPatchScript();
+            const unlock = await checkUnlock(binary, script, config.autoPatch === true, this.host.runCommand)
+                .catch(() => ({ status: 'unknown', applied: false, detail: 'CLI capacity check unavailable' }));
+            const signature = binarySignature(binary);
+            if (!signature || (before !== signature && !unlock.applied))
+                throw new Error('Antigravity CLI changed during preflight; retry');
+            const sha256 = await computeBinaryDigest(binary, true);
+            if (signature !== binarySignature(binary))
+                throw new Error('Antigravity CLI changed during fingerprinting; retry');
+            for (const s of this.slots.values()) {
+                if (s.preflight && (s.preflight.binary !== binary || s.preflightBinarySig !== signature
+                    || s.preflight.version !== version || s.preflight.sha256 !== sha256)) {
+                    s.preflight = undefined;
+                    s.preflightBinarySig = undefined;
+                    s.observedWindows.clear();
+                }
+            }
+            return { version, unlock, signature, ...(sha256 ? { sha256 } : {}) };
         }
-        catch {
-            return undefined;
+        finally {
+            release();
         }
     }
     /**
@@ -2397,16 +2514,12 @@ export class AntigravityRuntime {
         return presetContextWindowFor(0, unlocked);
     }
     runPreflightSlot(slot, engineMode = this.engineMode()) {
-        if (slot.preflight !== undefined)
-            return Promise.resolve(slot.preflight);
+        // Coalesce only concurrent starts. A prior account probe is never a launch certificate.
         slot.preflightPromise ??= (async () => {
-            const config = this.host.config;
-            const binary = resolveAgyBinary(config.command);
+            const binary = resolveAgyBinary(this.host.config.command);
             this.binary = binary;
-            const version = await readVersion(binary, this.host.runCommand);
-            assertSupportedAgyVersion(version, binary);
-            const script = config.patchScript.length > 0 ? config.patchScript : defaultPatchScript();
-            const unlock = await checkUnlock(binary, script, config.autoPatch, this.host.runCommand);
+            const facts = await this.inspectBuild(binary);
+            const { unlock } = facts;
             this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`);
             const desiredPreset = this.effectiveSlotContextPreset(slot, unlock.status === 'unlocked');
             await ensureLayout(slot.layout, this.host.runCommand, this.platform, engineMode, desiredPreset);
@@ -2417,44 +2530,28 @@ export class AntigravityRuntime {
             }));
             slot.email = identity.email;
             slot.hasRefreshToken = identity.hasRefreshToken;
+            if (facts.signature !== binarySignature(binary))
+                throw new Error('Antigravity CLI changed before launch; retry');
             const result = {
-                binary,
-                version,
-                home: slot.layout.geminiDir,
-                workspace: slot.layout.workspace,
-                logFile: slot.layout.logFile,
-                unlock,
+                ...facts, binary, home: slot.layout.geminiDir,
+                workspace: slot.layout.workspace, logFile: slot.layout.logFile,
             };
             slot.preflight = result;
-            slot.preflightBinarySig = this.binaryStatSignature(binary);
+            slot.preflightBinarySig = facts.signature;
             this.notifyModelsChanged();
             return result;
         })().finally(() => { slot.preflightPromise = undefined; });
         return slot.preflightPromise;
     }
     async refreshPreflightUnlock(slot) {
-        if (slot.preflight === undefined) {
-            await this.runPreflightSlot(slot).catch(() => undefined);
+        // A quota refresh is not a launch. A changed executable is rechecked by
+        // ensureSlotReady, after the current worker has yielded the account.
+        if (slot.process?.alive || slot.starting)
             return;
-        }
-        const currentSig = this.binaryStatSignature(slot.preflight.binary);
-        const binaryChanged = currentSig !== undefined && currentSig !== slot.preflightBinarySig;
-        if (slot.preflight.unlock.status === 'unlocked' && !binaryChanged)
+        if (slot.preflight?.unlock.status === 'unlocked' && slot.preflightBinarySig !== undefined
+            && binarySignature(slot.preflight.binary) === slot.preflightBinarySig)
             return;
-        const config = this.host.config;
-        const script = config.patchScript.length > 0 ? config.patchScript : defaultPatchScript();
-        const unlock = await checkUnlock(slot.preflight.binary, script, config.autoPatch, this.host.runCommand).catch(() => undefined);
-        if (unlock === undefined)
-            return;
-        const version = binaryChanged
-            ? await readVersion(slot.preflight.binary, this.host.runCommand).catch(() => slot.preflight.version)
-            : slot.preflight.version;
-        const prev = slot.preflight.unlock.status;
-        slot.preflight = { ...slot.preflight, version, unlock };
-        slot.preflightBinarySig = this.binaryStatSignature(slot.preflight.binary);
-        this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`);
-        if (prev !== unlock.status)
-            this.notifyModelsChanged();
+        await this.runPreflightSlot(slot).catch(() => undefined);
     }
     onProcessExit(proc, error) {
         for (const slot of this.slots.values()) {
@@ -2475,7 +2572,7 @@ export class AntigravityRuntime {
                 continue;
             const crashedMidTurn = conv.turn !== undefined && !conv.turn.finished;
             if (crashedMidTurn) {
-                this.sessions.forget(conv.dshSessionId);
+                this.forgetMain(conv);
                 conv.turn?.events.push({ kind: 'error', error: new LlmError(labeled('TRANSPORT', `Antigravity ACP process exited: ${error.message}`), 'TRANSPORT') });
             }
             else {
@@ -2572,6 +2669,7 @@ export class AntigravityRuntime {
             conv.model = undefined;
             conv.effort = undefined;
             this.resetUsageReading(conv);
+            conv.buildId = this.builds.get(proc)?.id;
             conv.dirty = false;
             conv.issuedIds.clear();
             this.observeSlotCatalog(slot, result.configOptions, result.models?.availableModels, result._meta);
@@ -2665,7 +2763,7 @@ export class AntigravityRuntime {
     }
     async resetSession(conv, keepPersisted = false) {
         if (!keepPersisted)
-            this.sessions.forget(conv.dshSessionId);
+            this.forgetMain(conv);
         this.closeAndDrainTenant(conv.process, conv.sessionId, conv.tenantKey, conv.tenantSecret);
         conv.sessionId = undefined;
         conv.tenantKey = undefined;
@@ -2687,9 +2785,95 @@ export class AntigravityRuntime {
         conv.health = conv.health.reset();
         conv.reanswer = freshReanswer();
         conv.knownIds = undefined;
+        conv.userPrefixHash = undefined;
+        conv.buildId = undefined;
+        conv.replayReduced = false;
+        conv.resumeTransportKey = undefined;
+        conv.contextFailure = undefined;
+        conv.pendingVerification = undefined;
         conv.dirty = false;
     }
+    blockContext(conv, reason, fromTokens = 0, toTokens = 0) {
+        if (conv.contextFailure)
+            return conv.contextFailure;
+        const message = reason === 'too-large' ? '当前任务、必要指令或摘要超出单次安全输入预算。请缩短本次输入或先分段整理上下文。'
+            : reason === 'incomplete-summary' ? '无法完整提交待摘要范围，已阻止用残缺摘要替换历史。请缩小范围或使用可处理该范围的摘要模型。'
+                : reason === 'version-change' ? 'CLI 在准备请求时发生变化，请在升级完成后重试。'
+                    : reason === 'checkpoint' ? '检测到 Antigravity 内部压缩，已暂停。请确认最近工具结果和任务后重试。'
+                        : reason === 'no-usage' ? '无法核验长输入或恢复后的实际用量，已暂停。请重试以使用保守回放。'
+                            : '实际输入用量异常下降，已暂停。请检查最近操作后重试，插件将从 DSH 记录重新构建。';
+        this.notice(conv, { kind: 'blocked', reason, ...(fromTokens > 0 ? { fromTokens } : {}), ...(toTokens > 0 ? { toTokens } : {}) });
+        conv.dirty = true;
+        conv.contextFailure = LlmError.fromFailure({ code: 'CONTEXT_INTEGRITY', message: labeled('CONTEXT_INTEGRITY', message) });
+        if (conv.buildId && (reason === 'no-usage' || reason === 'context-loss'))
+            this.demotedBuilds.add(conv.buildId);
+        return conv.contextFailure;
+    }
+    promptBudget(conv, proc) {
+        const build = this.builds.get(proc);
+        const ceiling = build?.mode === 'verified' && !this.demotedBuilds.has(build.id) && conv.engineMode !== 'native'
+            ? build.replayBytes : LOCKED_REPLAY_BUDGET_BYTES;
+        // Never treat the entire declared token window as one legal USER_INPUT.
+        const window = conv.model ? this.contextWindowFor(conv.model) : this.contextWindow();
+        return Math.min(ceiling, Math.max(1, Math.floor(window * 2)));
+    }
+    async renderBounded(conv, slot, proc, history, input, cloak, prefix = '') {
+        const budgetBytes = this.promptBudget(conv, proc);
+        const summary = conv.purpose === 'compaction';
+        // In DSH's summarizer only the final source-less user message is live.
+        // Keep all preceding messages in order; the completion must cover every
+        // non-offloaded image, including tool results, or fail the transaction.
+        if (summary) {
+            const all = [...history, ...input];
+            if (all.at(-1)?.role !== 'user')
+                throw new ReplayIntegrityError();
+            history = all.slice(0, -1);
+            input = all.slice(-1);
+        }
+        const before = prefix ? `${prefix}\n\n` : '';
+        const result = await replayPromptWithStats(history, input, this.host.readImage, budgetBytes - Buffer.byteLength(before), cloak, { protectTask: true, includeHistoryImages: summary, requireComplete: summary });
+        if (before)
+            result.blocks.unshift({ type: 'text', text: before });
+        const { droppedMessages, truncatedToolResults, reducedNotices, omittedHistoryImages } = result;
+        if (history.length) {
+            for (const m of [...history, ...input]) {
+                if (m.role !== 'system')
+                    continue;
+                const raw = textOf(m.content);
+                conv.lastSystemText = cloak ? sanitizeSystemPrompt(raw) : raw;
+            }
+        }
+        if (droppedMessages || truncatedToolResults || reducedNotices || omittedHistoryImages) {
+            conv.replayReduced = true;
+            const status = slot.preflight?.unlock.status ?? 'unknown';
+            conv.health.noteReplayTruncation(droppedMessages, budgetBytes, status);
+            this.notice(conv, { kind: 'replay', reason: (droppedMessages || truncatedToolResults || reducedNotices) ? 'budget' : 'history-media',
+                budgetBytes, droppedMessages, truncatedToolResults, reducedNotices, omittedHistoryImages });
+            if (droppedMessages)
+                this.host.log.warn(`antigravity-acp: [${slot.layout.id}] replay omitted ${droppedMessages} earlier message(s) to fit ${budgetBytes}B`);
+        }
+        return result.blocks;
+    }
+    checkWireInput(conv, proc, blocks) {
+        if (conv.contextFailure)
+            throw conv.contextFailure;
+        const build = this.builds.get(proc);
+        if (build && (build.signature !== binarySignature(build.binary) || (conv.buildId && conv.buildId !== build.id))) {
+            throw this.blockContext(conv, 'version-change');
+        }
+        return assertPromptBudget(blocks, this.promptBudget(conv, proc));
+    }
     startPrompt(conv, proc, blocks) {
+        const textBytes = this.checkWireInput(conv, proc, blocks);
+        const build = this.builds.get(proc);
+        if (build && conv.purpose === MAIN_PURPOSE && (build.mode === 'unverified' || this.demotedBuilds.has(build.id))
+            && !this.journal.hasVersion(conv.dshSessionId, build.version)) {
+            this.notice(conv, { kind: 'version', reason: 'unverified', budgetBytes: this.promptBudget(conv, proc),
+                ...(build.version ? { version: build.version } : {}) });
+        }
+        if (textBytes > LOCKED_REPLAY_BUDGET_BYTES || conv.pendingVerification) {
+            conv.pendingVerification = { textBytes, previousTokens: conv.lastReportedContextTokens };
+        }
         const turn = conv.turn;
         const generation = ++conv.promptGen;
         const p = proc.prompt(conv.sessionId, blocks).then((result) => {
@@ -2709,9 +2893,17 @@ export class AntigravityRuntime {
      * @param dbPath - path to its session DB.
      */
     pinUsageCursors(conv, dbPath) {
-        conv.genMetaCursor = peekMaxGenMetadataIdx(dbPath);
-        conv.usageCursor = peekMaxModelStepIdx(dbPath);
-        conv.checkpointCount = countCheckpointSteps(dbPath);
+        const cursors = usageWatermark(dbPath);
+        if (!cursors && (conv.pendingVerification || (existsSync(dbPath) && conv.lastReportedContextTokens > 0))) {
+            throw this.blockContext(conv, 'no-usage');
+        }
+        conv.genMetaCursor = Math.max(conv.genMetaCursor, cursors?.gen ?? -1);
+        conv.usageCursor = Math.max(conv.usageCursor, cursors?.steps ?? -1);
+        // Keep a durable checkpoint watermark across prompts. A late commit after
+        // the previous bill must still be seen when the next request begins.
+        const slot = conv.accountId ? this.slots.get(conv.accountId) : undefined;
+        if (slot)
+            this.detectAgyCheckpoint(conv, slot, dbPath, conv.lastReportedContextTokens, 0);
     }
     /**
      * Forget everything known about one ACP session's usage reading: its cursors, the
@@ -2723,18 +2915,52 @@ export class AntigravityRuntime {
         conv.genMetaCursor = -1;
         conv.usageCursor = -1;
         conv.backfilledSteps = 0;
-        conv.checkpointCount = 0;
+        conv.checkpointCursor = undefined;
         conv.lastReportedContextTokens = 0;
     }
     detectAgyCheckpoint(conv, slot, dbPath, prevContextTokens, nextContextTokens) {
-        if (!existsSync(dbPath))
+        const probe = readContextProbe(dbPath, conv.checkpointCursor, false);
+        if (!probe)
+            return; // never reset a valid watermark because a DB was locked
+        conv.checkpointCursor = probe.checkpointMaxIdx;
+        if (!probe.newCheckpoints)
             return;
-        const nextCount = countCheckpointSteps(dbPath);
-        if (nextCount <= conv.checkpointCount)
-            return;
-        conv.checkpointCount = nextCount;
-        conv.health.noteAgyCompaction(prevContextTokens, nextContextTokens);
-        this.host.log.warn(`antigravity-acp: [${slot.layout.id}] agy internally compacted session ${conv.sessionId ?? '?'} via STEP_TYPE_CHECKPOINT (${prevContextTokens} -> ${nextContextTokens} tokens); DSH message history was not compacted.`);
+        conv.health.noteAgyCompaction(prevContextTokens, nextContextTokens, probe.newCheckpoints);
+        this.notice(conv, { kind: 'checkpoint', reason: 'internal', count: probe.newCheckpoints,
+            fromTokens: prevContextTokens, toTokens: nextContextTokens });
+        this.host.log.warn(`antigravity-acp: [${slot.layout.id}] STEP_TYPE_CHECKPOINT +${probe.newCheckpoints}, idx=${probe.checkpointMaxIdx}`);
+        // A checkpoint can discard the original task without an obvious token cliff.
+        // Stop the affected step, never synthesize a DSH compaction event.
+        throw this.blockContext(conv, 'checkpoint', prevContextTokens, nextContextTokens);
+    }
+    inspectContext(conv, slot, dbPath, model, sample) {
+        if (conv.contextFailure)
+            throw conv.contextFailure;
+        const steps = sample?.steps ?? [];
+        const last = steps.at(-1);
+        const total = (step) => step.inputTokens + step.cachedReadTokens + step.cachedWriteTokens;
+        this.detectAgyCheckpoint(conv, slot, dbPath, conv.lastReportedContextTokens, last ? total(last) : 0);
+        for (const step of steps) {
+            const actual = total(step);
+            if (!(actual > 0))
+                continue;
+            const limit = step.cwmMaxTokens;
+            if (limit && slot.process === conv.process && slot.observedWindows.get(model) !== limit) {
+                const previous = slot.observedWindows.get(model) ?? (this.configuredContextWindow() || this.slotWindow(slot, model));
+                slot.observedWindows.set(model, limit);
+                if (limit < previous)
+                    this.notice(conv, { kind: 'capacity', reason: 'observed-window', fromTokens: previous, toTokens: limit });
+                this.notifyModelsChanged();
+            }
+            const pending = conv.pendingVerification;
+            const previous = pending?.previousTokens ?? conv.lastReportedContextTokens;
+            if (contextLoss(previous, pending?.textBytes ?? 0, actual, step.cwmEstTokens)) {
+                throw this.blockContext(conv, 'context-loss', previous, actual);
+            }
+            conv.lastReportedContextTokens = actual;
+            conv.health.lastContextTokens = actual;
+            conv.pendingVerification = undefined;
+        }
     }
     /**
      * Which table reports this ACP session's per-step usage. Decided once per session,
@@ -2769,9 +2995,12 @@ export class AntigravityRuntime {
      * @returns the verdict of the last billed generation, when any.
      */
     async readGenStepSample(conv, dbPath, model, effort, options) {
+        const owner = conv.turn;
         let batch = readGenUsageAfter(dbPath, conv.genMetaCursor);
         for (let attempt = 0; batch === undefined && attempt < (options.polls ?? 3); attempt++) {
             await delay(15);
+            if (conv.turn !== owner)
+                return undefined;
             batch = readGenUsageAfter(dbPath, conv.genMetaCursor);
         }
         if (batch === undefined)
@@ -2781,8 +3010,19 @@ export class AntigravityRuntime {
         conv.genMetaCursor = batch.maxIdx;
         if (batch.calls === 0)
             return undefined;
+        const slot = conv.accountId ? this.slots.get(conv.accountId) : undefined;
+        const verdict = conv.health.observeGenBatchHealth(model, effort, batch, options.isToolStep, options.isInterceptable ?? options.isToolStep);
+        // Keep the dedicated reroll path for a flagged generation that WILL be
+        // rejected. It is not a new delivery anchor. Never suppress verification
+        // for a large replay or resume, or when the reroll budget is exhausted.
+        const mayRefuse = !conv.pendingVerification && verdict?.degraded === true && this.intervenes(verdict)
+            && conv.reanswer.granted < MAX_REANSWERS_PER_REQUEST
+            && (this.turnBudgets.get(conv)?.granted ?? 0) < MAX_REANSWERS_PER_USER_TURN
+            && (options.isToolStep || (conv.purpose === MAIN_PURPOSE && conv.turn?.finished !== true));
+        if (slot)
+            this.inspectContext(conv, slot, dbPath, model, mayRefuse && conv.lastReportedContextTokens > 0 ? undefined : batch);
         conv.turn?.stageStepUsage(batch);
-        return conv.health.observeGenBatchHealth(model, effort, batch, options.isToolStep, options.isInterceptable ?? options.isToolStep);
+        return verdict;
     }
     /**
      * Reconcile one finished ACP turn: when the session DB holds more completed model
@@ -2815,13 +3055,23 @@ export class AntigravityRuntime {
         const holdZeroThoughtText = conv.purpose === MAIN_PURPOSE && isGemini4Flagship(options.model) && isHighReasoningEffort(effort)
             && this.degradeAction() !== 'observe';
         let finishKind;
+        const held = [];
+        const continueWith = async (text) => {
+            const blocks = [{ type: 'text', text }];
+            this.checkWireInput(conv, proc, blocks);
+            const dbPath = sessionDbPath(slot.layout.geminiDir, conv.sessionId);
+            this.detectAgyCheckpoint(conv, slot, dbPath, conv.lastReportedContextTokens, 0);
+            if (conv.pendingVerification)
+                throw this.blockContext(conv, 'no-usage');
+            return proc.prompt(conv.sessionId, blocks);
+        };
         try {
             for await (const chunk of pumpStep(turn, {
                 parkSettleMs: this.host.config.parkSettleMs,
                 maxContinuations: this.longDecodeContinuations(),
                 holdZeroThoughtText,
-                continuePrompt: () => proc.prompt(conv.sessionId, [{ type: 'text', text: CONTINUE_PROMPT }]),
-                continueAfterPermissionDenial: denials => proc.prompt(conv.sessionId, [{ type: 'text', text: formatPermissionDenialContinuation(denials, conv.sessionCwd) }]),
+                continuePrompt: () => continueWith(CONTINUE_PROMPT),
+                continueAfterPermissionDenial: denials => continueWith(formatPermissionDenialContinuation(denials, conv.sessionCwd)),
                 cancel: () => {
                     if (conv.sessionId !== undefined)
                         proc.cancel(conv.sessionId);
@@ -2870,30 +3120,20 @@ export class AntigravityRuntime {
                     const dbPath = sessionDbPath(slot.layout.geminiDir, currentSessionId);
                     if (!existsSync(dbPath))
                         return undefined;
-                    const prevContextTokens = conv.lastReportedContextTokens;
                     const source = this.usageSource(conv, dbPath);
                     if (source === 'steps') {
-                        // Legacy fallback for an old `agy` without `gen_metadata`: completed steps
-                        // stay the only usage and health source, exactly as before the merge.
                         let batch = readModelStepsAfter(dbPath, conv.usageCursor);
                         for (let attempt = 0; batch === undefined && attempt < 3; attempt++) {
                             await delay(25);
                             batch = readModelStepsAfter(dbPath, conv.usageCursor);
                         }
+                        this.inspectContext(conv, slot, dbPath, options.model, batch);
                         if (batch === undefined)
                             return undefined;
                         conv.usageCursor = batch.maxIdx;
                         conv.health.observeStepBatchHealth(options.model, effort, batch);
                         turn.recordStepBatch(batch);
-                        const summary = summarizeStepBatchUsage(batch);
-                        const peakBefore = Math.max(prevContextTokens, ...batch.steps.slice(0, -1).map(s => Math.max(0, s.inputTokens) + Math.max(0, s.cachedReadTokens)));
-                        const nextCtx = Math.max(0, summary.usage.inputTokens ?? 0) + Math.max(0, summary.usage.cachedReadTokens ?? 0);
-                        this.detectAgyCheckpoint(conv, slot, dbPath, peakBefore, nextCtx);
-                        if (nextCtx > 0) {
-                            conv.lastReportedContextTokens = nextCtx;
-                            conv.health.lastContextTokens = nextCtx;
-                        }
-                        return summary;
+                        return summarizeStepBatchUsage(batch);
                     }
                     if (source !== 'gen')
                         return undefined;
@@ -2908,22 +3148,45 @@ export class AntigravityRuntime {
                         this.reconcileTurnUsage(conv, dbPath, options.model, effort);
                     }
                     const staged = turn.takeStepUsage();
-                    if (staged === undefined) {
-                        this.detectAgyCheckpoint(conv, slot, dbPath, prevContextTokens, conv.health.lastContextTokens);
+                    if (!staged || sampleOptions.final)
+                        this.inspectContext(conv, slot, dbPath, options.model);
+                    if (!staged)
                         return undefined;
-                    }
                     turn.recordStepBatch(staged);
-                    const summary = summarizeStepBatchUsage(staged);
-                    const peakBefore = Math.max(prevContextTokens, ...staged.steps.slice(0, -1).map(s => Math.max(0, s.inputTokens) + Math.max(0, s.cachedReadTokens)));
-                    const nextCtx = Math.max(0, summary.usage.inputTokens ?? 0) + Math.max(0, summary.usage.cachedReadTokens ?? 0);
-                    this.detectAgyCheckpoint(conv, slot, dbPath, peakBefore, nextCtx);
-                    if (nextCtx > 0) {
-                        conv.lastReportedContextTokens = nextCtx;
-                        conv.health.lastContextTokens = nextCtx;
-                    }
-                    return summary;
+                    return summarizeStepBatchUsage(staged);
                 },
             }, options.signal)) {
+                if (conv.contextFailure)
+                    throw conv.contextFailure;
+                // Withhold high-risk output (including tool blocks) until an actual
+                // generation, not a cumulative bill from a previous turn, corroborates it.
+                if (conv.pendingVerification) {
+                    if (chunk.type === 'finish' && (chunk.reason.kind === 'aborted' || chunk.reason.kind === 'error')) {
+                        held.length = 0;
+                    }
+                    else if (chunk.type === 'finish' || (chunk.type === 'block-start' && chunk.blockType === 'tool-call')) {
+                        throw this.blockContext(conv, 'no-usage');
+                    }
+                    else {
+                        held.push(chunk);
+                        continue;
+                    }
+                }
+                if (conv.purpose === 'compaction') {
+                    // Host summarization accepts any non-empty text; do not expose one
+                    // fragment until we know the worker completed the whole response.
+                    if (chunk.type !== 'finish') {
+                        held.push(chunk);
+                        continue;
+                    }
+                    if (chunk.reason.kind === 'max-tokens' || chunk.reason.kind === 'tool-calls') {
+                        throw this.blockContext(conv, 'incomplete-summary');
+                    }
+                    if (chunk.reason.kind !== 'stop')
+                        held.length = 0;
+                }
+                if (held.length > 0)
+                    yield* held.splice(0);
                 if (chunk.type === 'block-end' && chunk.block.type === 'tool-call')
                     conv.issuedIds.add(chunk.block.id);
                 if (chunk.type === 'usage')
@@ -2934,6 +3197,10 @@ export class AntigravityRuntime {
             }
         }
         catch (error) {
+            if (conv.contextFailure)
+                throw conv.contextFailure;
+            if (error instanceof ReplayIntegrityError)
+                throw error;
             if (isReanswerFailure(error)) {
                 // A degraded step keeps its ACP session: only the answer was refused.
                 // Nothing is persisted or forgotten, so the harness retry re-asks the
@@ -2942,8 +3209,11 @@ export class AntigravityRuntime {
                 conv.reportedToolCalls.clear();
                 if (conv.turn === turn)
                     conv.turn = undefined;
-                if (failureCode(error) === 'DEGRADED_ROUTE')
-                    conv.knownIds = ctx.nextKnownIds;
+                // Only a checked, still-live prefix may be extended with a different task.
+                if (!conv.pendingVerification && !conv.reanswer.freshSession && conv.lastReportedContextTokens > 0) {
+                    conv.knownIds = messageIds(ctx.messages);
+                    conv.userPrefixHash = userPrefixHash(ctx.messages);
+                }
                 await Promise.race([conv.promptSettled, delay(3_000)]);
                 throw error;
             }
@@ -2960,30 +3230,45 @@ export class AntigravityRuntime {
                 conv.model = undefined;
                 conv.effort = undefined;
                 conv.dirty = true;
-                this.sessions.forget(conv.dshSessionId);
+                this.forgetMain(conv);
                 await this.resetSession(conv);
                 throw new LlmError(labeled('TRANSPORT', 'Antigravity refreshed its model list and this session was pinned to a model it no longer offers; the ACP session was rebuilt, retrying with the current catalog.'), 'TRANSPORT');
             }
             conv.reportedToolCalls.clear();
             if (conv.turn === turn)
                 conv.turn = undefined;
+            if (failureCode(error) === 'TRANSPORT' && conv.purpose === MAIN_PURPOSE) {
+                const safe = turn.agentFailure === error && turn.finished && !turn.pendingCalls.size && !turn.relaying
+                    && (conv.reanswer.rounds > 0 || turn.toolSteps > 0) && !this.transportRetries.has(turn)
+                    && !conv.pendingVerification && !conv.dirty && conv.process === proc && proc.alive && conv.engineMode === 'bridge'
+                    && conv.reanswer.key !== undefined && !options.signal?.aborted;
+                this.notice(conv, { kind: 'transport', reason: safe ? 'resume' : 'rebuild' });
+                if (safe) {
+                    conv.resumeTransportKey = conv.reanswer.key;
+                    await conv.promptSettled;
+                    throw error;
+                }
+            }
             conv.dirty = true;
-            this.sessions.forget(conv.dshSessionId);
+            this.forgetMain(conv);
             this.observeRuntimeFailure(slot, error);
             throw mapError(error);
         }
         this.observeRuntimeSuccess(slot);
         if (finishKind === 'tool-calls') {
-            conv.knownIds = ctx.nextKnownIds;
+            conv.knownIds = messageIds(ctx.messages);
+            conv.userPrefixHash = userPrefixHash(ctx.messages);
             return;
         }
-        if (finishKind === 'aborted') {
-            await turnSettled(turn, 5_000);
+        if (finishKind !== 'stop' && finishKind !== 'max-tokens') {
+            if (finishKind === 'aborted')
+                await turnSettled(turn, 5_000);
             conv.dirty = true;
-            this.sessions.forget(conv.dshSessionId);
+            this.forgetMain(conv);
         }
         else {
-            conv.knownIds = ctx.nextKnownIds;
+            conv.knownIds = messageIds(ctx.messages);
+            conv.userPrefixHash = userPrefixHash(ctx.messages);
             conv.reanswer.rounds += 1;
             conv.health.finalizeTurnHealth(options.model);
             this.persistConversation(conv);
@@ -3041,7 +3326,7 @@ export class AntigravityRuntime {
                 }
                 continue;
             }
-            if (message.role === 'user') {
+            if (isHumanInput(message)) {
                 userMessages.push(message);
             }
             else {
@@ -3068,6 +3353,11 @@ export class AntigravityRuntime {
             return false;
         const extras = messages.slice(last + 1);
         if (extras.some(m => m.role === 'assistant' || m.role === 'tool'))
+            return false;
+        // An interleaved human instruction cannot disappear between tool results.
+        if (messages.slice(conv.knownIds?.length ?? 0, last).some(isHumanInput))
+            return false;
+        if (extras.some(m => isHumanInput(m) && m.content.some(b => b.type === 'image')))
             return false;
         const leadingSystemNotice = systemText.length > 0
             ? this.consumeLeadingSystemDelta(conv, systemText, promptCloak)
@@ -3125,35 +3415,12 @@ export class AntigravityRuntime {
         if (userText.length > 0) {
             const sep = inlineParts.length > 0 ? 2 : 0;
             const remaining = suffixBudget - usedSuffixBytes - sep;
-            if (userBytes <= remaining) {
-                inlineParts.push(userText);
-                usedSuffixBytes += sep + userBytes;
-            }
-            else {
-                const truncMarker = '\n[user steering message truncated for inline MCP limit; remainder queued]';
-                const markerBytes = Buffer.byteLength(truncMarker, 'utf8');
-                const prefixBudget = remaining - markerBytes;
-                if (prefixBudget >= 64) {
-                    const { head, tail } = splitUtf8Prefix(userText, prefixBudget);
-                    if (head.length > 0) {
-                        const inlineUser = `${head}${truncMarker}`;
-                        inlineParts.push(inlineUser);
-                        usedSuffixBytes += sep + Buffer.byteLength(inlineUser, 'utf8');
-                        if (tail.length > 0) {
-                            const continued = tail.trimStart().startsWith('<user>')
-                                ? tail
-                                : `<user>\n[continued from truncated mid-turn steering]\n${tail}${tail.trimEnd().endsWith('</user>') ? '' : '\n</user>'}`;
-                            conv.pendingNextPromptText.unshift(continued);
-                        }
-                    }
-                    else {
-                        conv.pendingNextPromptText.unshift(userText);
-                    }
-                }
-                else {
-                    conv.pendingNextPromptText.unshift(userText);
-                }
-            }
+            // Do not hand a worker half an instruction and let it act before it
+            // receives the rest. No parked result has been released at this point.
+            if (userBytes > remaining)
+                return false;
+            inlineParts.push(userText);
+            usedSuffixBytes += sep + userBytes;
         }
         // Drain deferred notices (including any newly queued mid-turn noticeText) in FIFO
         // order whenever the current live tool step has spare inline budget.
@@ -3231,7 +3498,7 @@ export class AntigravityRuntime {
         conv.turn = undefined;
         conv.dirty = true;
         conv.reportedToolCalls.clear();
-        this.sessions.forget(conv.dshSessionId);
+        this.forgetMain(conv);
     }
     isIdle(conv) {
         return conv.turn === undefined && !conv.opening;
@@ -3267,28 +3534,49 @@ export class AntigravityRuntime {
      * @returns an error result that refuses the call, or undefined to allow it.
      */
     async evaluateToolGate(conv, turn, signal) {
-        if (conv.purpose !== MAIN_PURPOSE
-            || conv.sessionId === undefined
-            || conv.accountId === undefined
-            || !isGemini4Flagship(conv.model ?? '')) {
+        if (conv.purpose !== MAIN_PURPOSE || conv.sessionId === undefined || conv.accountId === undefined)
             return undefined;
-        }
         const slot = this.slots.get(conv.accountId);
         if (slot === undefined)
             return undefined;
         const dbPath = sessionDbPath(slot.layout.geminiDir, conv.sessionId);
-        if (!existsSync(dbPath))
-            return undefined;
-        if (this.usageSource(conv, dbPath) !== 'gen')
-            return undefined;
         const model = conv.model ?? 'gemini-4-hydrogen';
         const effort = conv.effort ?? this.defaultEffort();
+        const refused = { isError: true, content: [{ type: 'text', text: 'Context verification failed. Tool NOT executed.' }] };
         let verdict;
         const unlock = await this.gateMutex.acquire(conv.key);
         try {
-            // The merged read judges the generation that is about to run this tool call and
-            // stages its usage for the step that ends when the call is handed over.
-            verdict = await this.readGenStepSample(conv, dbPath, model, effort, { isToolStep: true });
+            if (turn !== conv.turn || turn.finished || conv.reanswer.awaiting || signal.aborted || conv.contextFailure)
+                return refused;
+            const source = this.usageSource(conv, dbPath);
+            if (source === 'gen') {
+                // Every model needs continuity checks, even when it has no route fingerprint.
+                verdict = await this.readGenStepSample(conv, dbPath, model, effort, { isToolStep: true, polls: conv.pendingVerification ? 8 : 3 });
+                if (conv.turn !== turn || turn.finished || signal.aborted)
+                    return refused;
+                if (!verdict)
+                    this.inspectContext(conv, slot, dbPath, model);
+            }
+            else {
+                const legacy = source === 'steps' ? readModelStepsAfter(dbPath, conv.usageCursor) : undefined;
+                // Do not advance the legacy billing cursor: consumeStepUsage owns it.
+                this.inspectContext(conv, slot, dbPath, model, legacy);
+                if (!legacy?.calls && conv.lastReportedContextTokens >= 100_000)
+                    throw this.blockContext(conv, 'no-usage');
+            }
+            if (conv.pendingVerification || (source === 'gen' && !turn.hasStagedUsage() && conv.lastReportedContextTokens >= 100_000)) {
+                throw this.blockContext(conv, 'no-usage');
+            }
+            if (turn !== conv.turn || turn.finished || conv.reanswer.awaiting || signal.aborted || conv.contextFailure)
+                return refused;
+        }
+        catch (error) {
+            if (!conv.contextFailure)
+                throw error;
+            turn.discardStagedUsage();
+            turn.events.push({ kind: 'error', error: conv.contextFailure });
+            conv.process?.cancel(conv.sessionId);
+            return refused;
         }
         finally {
             unlock();
@@ -3379,7 +3667,7 @@ export class AntigravityRuntime {
             return { content: [{ type: 'text', text: 'Tenant session mismatch.' }], isError: true };
         }
         const turn = conv.turn;
-        if (turn === undefined || turn.finished) {
+        if (conv.purpose === 'compaction' || conv.contextFailure || conv.reanswer.awaiting || turn === undefined || turn.finished) {
             return { content: [{ type: 'text', text: 'No harness turn is waiting for this tool call.' }], isError: true };
         }
         if (request.name === AWAIT_TOOL_NAME) {
@@ -3390,6 +3678,8 @@ export class AntigravityRuntime {
             turn.relaying = false;
             return this.awaitCall(turn, call, request.signal);
         }
+        let name = request.name;
+        let args = request.arguments;
         if (request.name === CALL_TOOL_NAME) {
             const rawTarget = typeof request.arguments.name === 'string' ? request.arguments.name.trim() : '';
             const targetName = rawTarget.startsWith(AGENT_TOOL_PREFIX) ? rawTarget.slice(AGENT_TOOL_PREFIX.length) : rawTarget;
@@ -3408,22 +3698,18 @@ export class AntigravityRuntime {
             const targetArgs = rawArgs !== null && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
                 ? rawArgs
                 : {};
-            if (!conv.toolNames.has(targetName)) {
-                return this.unknownToolError(targetName, conv.toolNames);
-            }
-            const gated = await this.evaluateToolGate(conv, turn, request.signal);
-            if (gated !== undefined)
-                return gated;
-            const call = turn.park(targetName, targetArgs);
-            return this.awaitCall(turn, call, request.signal);
+            name = targetName;
+            args = targetArgs;
         }
-        if (!conv.toolNames.has(request.name)) {
-            return this.unknownToolError(request.name, conv.toolNames);
-        }
+        if (!conv.toolNames.has(name))
+            return this.unknownToolError(name, conv.toolNames);
         const gated = await this.evaluateToolGate(conv, turn, request.signal);
         if (gated !== undefined)
             return gated;
-        const call = turn.park(request.name, request.arguments);
+        if (conv.turn !== turn || request.signal.aborted || conv.contextFailure || conv.reanswer.awaiting || turn.finished) {
+            return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true };
+        }
+        const call = turn.park(name, args);
         return this.awaitCall(turn, call, request.signal);
     }
     unknownToolError(name, available) {
@@ -4470,8 +4756,8 @@ function userTurnKey(options, messages) {
     let lastUser = '';
     for (let index = messages.length - 1; index >= 0; index--) {
         const message = messages[index];
-        if (message.role === 'user') {
-            lastUser = String(message.id ?? '');
+        if (isHumanInput(message)) {
+            lastUser = String(message.id ?? digest(message.content));
             break;
         }
     }
@@ -4489,8 +4775,11 @@ export function acpClientVersion(version) {
 function describeVerdict(verdict) {
     return `score ${verdict.score}: ${verdict.signals.map(signal => `${signal.kind}+${signal.points}`).join(', ') || 'no signals'}`;
 }
+function isHumanInput(message) {
+    return message.role === 'user' && (message.source?.kind === 'user' || message.source?.kind === undefined);
+}
 function reanswerKey(options, system) {
-    return `${String(options.purpose ?? '')}|${options.model}|${digest(system)}|${messageIds(options.messages).join(',')}`;
+    return digest([options.purpose, options.model, options.reasoningEffort, digest(system), userPrefixHash(options.messages), messageIds(options.messages)]);
 }
 /**
  * Stable failure code of an error. Errors raised inside the plugin already

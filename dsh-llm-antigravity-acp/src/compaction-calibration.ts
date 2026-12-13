@@ -9,15 +9,13 @@
  * (80% threshold) to fire when real Gemini billed occupancy is only ~44%.
  *
  * This module wraps `tokenMeter.measure()` with a strictly scoped, fail-safe
- * calibrator that activates ONLY for this provider's sessions and ONLY when
- * DSH's own baseline fell back to `'estimated'` despite a valid real usage
- * report on the latest `assistant/message`. Every safety invariant of
- * `dsh-compaction-basic` and `dsh-token-meter` is preserved:
+ * calibrator that activates only for this provider when enabled. The
+ * observation is a pressure hint, not a guarantee of a compaction event:
  *
  * 1. `raw.nodes` and `raw.surfaceTokens` are NEVER mutated (preserving
  *    `selectCompactableRange`, `assertStable`, and `shadowedTokenCount`).
- * 2. When `raw.baseline.kind === 'usage'` (e.g. image-heavy sessions where
- *    real usage >= heuristic), `raw` is returned untouched.
+ * 2. A usage baseline is never reduced; near a measured trajectory limit,
+ *    compaction pressure can be increased even after a host-side prune.
  * 3. Any provider or model switch between the last assistant message, the
  *    session's committed header, and the proposed `requestHeader` returns `raw`
  *    untouched so a smaller target window (e.g. 128K `gpt-oss`) is never
@@ -127,6 +125,7 @@ export interface SessionEventLike {
 
 /** Minimal DSH session interface read during calibration. */
 export interface SessionLike {
+  readonly id?: string
   readonly seq?: number
   eventAt?(seq: number): SessionEventLike | undefined
   requestHeader?(): RequestHeaderLike | undefined
@@ -144,12 +143,10 @@ export interface CompactionCalibrationOptions {
   /** Live toggle read on every `measure()` call. */
   enabled(): boolean
   /**
-   * Optional real-token safety ceiling strictly below `agy`'s silent internal
-   * `STEP_TYPE_CHECKPOINT` threshold (`~786K` unlocked, `~204K` locked). When
-   * live unpruned `agy` usage reaches this ceiling, DSH compaction pressure is
-   * raised so visible `compaction/summary` triggers before `agy` silently compacts.
+   * Per-session advisory limit for the unpruned CLI trajectory. Actual
+   * compaction timing is owned by DSH and can differ by configuration.
    */
-  agySafeCompactionTokens?(model: string | undefined): number | undefined
+  agySafeCompactionTokens?(model: string | undefined, sessionId?: string): number | undefined
   /** Declared model context window used to compute DSH's 80% compaction threshold. */
   contextWindowFor?(model: string | undefined): number | undefined
 }
@@ -246,9 +243,8 @@ export function calibrateTokenMeterMeasurement(
   options: CompactionCalibrationOptions,
 ): TokenMeterMeasurement {
   try {
-    const calibrationEnabled = options.enabled()
+    if (!options.enabled()) return raw
     const hasAgyCeilingGuard = typeof options.agySafeCompactionTokens === 'function'
-    if (!calibrationEnabled && !hasAgyCeilingGuard) return raw
     if (raw === null || typeof raw !== 'object') return raw
     const isEstimated = raw.baseline?.kind === 'estimated'
     const isUsage = raw.baseline?.kind === 'usage'
@@ -380,20 +376,19 @@ export function calibrateTokenMeterMeasurement(
       }
     }
 
-    // `agy` silent-checkpoint guard: `agy`'s live ACP trajectory never receives
-    // DSH's `compaction/prune` replacements and triggers an invisible internal
-    // `STEP_TYPE_CHECKPOINT` at ~786K tokens (unlocked 1M) or ~204K–510K (locked).
-    // When live unpruned `agy` usage reaches the safe ceiling, elevate pressure
-    // to DSH's 80% compaction threshold so visible `compaction/summary` runs first.
+    // A host-side prune is not proof of reclaimed space in a live ACP worker.
+    // Raise pressure to at least the stock ratio. DSH owns the actual threshold
+    // (including headroom and output reservations) and summary transaction.
     const toolsGrowth = estimateToolsGrowthTokens(sessionHeader, requestHeader)
     const agyLiveUsage = usageTotal + postAnchorTokens + toolsGrowth
-    const safeLimit = options.agySafeCompactionTokens?.(targetModel)
+    const safeLimit = options.agySafeCompactionTokens?.(targetModel, session.id)
     if (safeLimit !== undefined && Number.isFinite(safeLimit) && safeLimit > 0 && agyLiveUsage >= safeLimit) {
       const declaredWindow = options.contextWindowFor?.(targetModel)
       const dshThreshold = declaredWindow !== undefined && Number.isFinite(declaredWindow) && declaredWindow > 0
         ? Math.ceil(declaredWindow * 0.8)
         : Math.ceil(safeLimit / 0.75)
-      if (raw.totalTokens >= dshThreshold) return raw
+      const pressure = Math.max(agyLiveUsage, dshThreshold)
+      if (raw.totalTokens >= pressure) return raw
       const frozenUsage = Object.freeze({ ...anchorUsage })
       return Object.freeze({
         ...raw,
@@ -402,12 +397,12 @@ export function calibrateTokenMeterMeasurement(
           tokens: usageTotal,
           usage: frozenUsage,
         }),
-        surfaceDeltaTokens: Math.max(0, dshThreshold - usageTotal),
-        totalTokens: dshThreshold,
+        surfaceDeltaTokens: pressure - usageTotal,
+        totalTokens: pressure,
       })
     }
 
-    if (!calibrationEnabled || !isEstimated) return raw
+    if (!isEstimated) return raw
 
     let estimatedAnchor: number
     if (skippedUnbilledSeqs.size > 0) {

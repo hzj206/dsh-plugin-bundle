@@ -18,7 +18,7 @@ import type { AcpConfigOption, AcpPermissionOutcome, AcpPermissionRequest, AcpPr
 import { nearestEffort } from './catalog.ts'
 import { EFFORTS, type Effort, type EngineMode } from './config.ts'
 import type { AcpTurn } from './conversation.ts'
-import { bridgeSystemPrompt, canIncrementallyUpdateSystem, MCP_SERVER_NAME, nativeBridgeSystemPrompt, type AcpPromptBlock, type NativeSandboxMode } from './history.ts'
+import { bridgeSystemPrompt, canIncrementallyUpdateSystem, MCP_SERVER_NAME, nativeBridgeSystemPrompt, type NativeSandboxMode } from './history.ts'
 import { labeled } from './labels.ts'
 import type { BridgeTool } from './mcp-bridge.ts'
 import type { RouteHealth } from './route-health.ts'
@@ -81,8 +81,17 @@ export interface Conversation {
   usageCursor: number
   /** Completed steps already back-filled from `steps` because `gen_metadata` never billed them. */
   backfilledSteps: number
-  /** Completed `STEP_TYPE_CHECKPOINT` (23) rows observed in this ACP session's DB. */
-  checkpointCount: number
+  /** Last completed checkpoint idx; pinned once per ACP identity, not once per prompt. */
+  checkpointCursor: number | undefined
+  /** Durable generation and ordered human-message digest; ids alone cannot detect edited text. */
+  buildId: string | undefined
+  userPrefixHash: string | undefined
+  replayReduced: boolean
+  /** Only set after a cleanly settled, recoverable upstream network notice. */
+  resumeTransportKey: string | undefined
+  /** Keep the first generation of a large replay or resume under observation before tool execution. */
+  pendingVerification: { textBytes: number; previousTokens: number } | undefined
+  contextFailure: Error | undefined
   /** Latest billed prompt+cache context tokens reported by `consumeStepUsage` (before any new step overwrites `health.lastContextTokens`). */
   lastReportedContextTokens: number
   /** Degradation fingerprint state and the numbers the quota pill reads. */
@@ -97,6 +106,8 @@ export interface Conversation {
   dirty: boolean
   lastUsed: number
   model: string | undefined
+  /** Requested effort before the current account folds to an available level. */
+  requestedEffort?: Effort
   effort: Effort | undefined
 }
 
@@ -118,10 +129,6 @@ export interface ReanswerState {
   rounds: number
   /** Identity of the request the conversation is serving: message ids, system digest, model, purpose. */
   key: string | undefined
-  /** Prompt blocks of that request, replayed verbatim when a cold session is replaced. */
-  blocks: AcpPromptBlock[]
-  /** Whether {@link blocks} replay the full harness history (a rebuild request) or carry only incremental input. */
-  blocksAreReplay: boolean
   /** Automatic re-answers already granted for this key. */
   granted: number
   /** The last attempt degraded; the next request with the same key re-answers instead of answering. */
@@ -132,7 +139,7 @@ export interface ReanswerState {
 
 /** Fresh bookkeeping for one ACP session. */
 export function freshReanswer(): ReanswerState {
-  return { rounds: 0, key: undefined, blocks: [], blocksAreReplay: false, granted: 0, awaiting: false, freshSession: false }
+  return { rounds: 0, key: undefined, granted: 0, awaiting: false, freshSession: false }
 }
 
 /** Snapshot the conflict, identity, and liveness facts the permission gate reads. */
@@ -196,6 +203,19 @@ export function historyPrefixIntact(conv: Conversation, system: string, messages
   const known = conv.knownIds
   return known.length <= messages.length
     && known.every((id, index) => messages[index]?.id === id)
+    && (conv.userPrefixHash === undefined || conv.userPrefixHash === userPrefixHash(messages, known.length))
+}
+
+/** User and checkpoint edits matter even when ids stay fixed; host-only tool pruning does not. */
+export function userPrefixHash(messages: readonly RequestMessage[], length = messages.length): string {
+  const inputs = []
+  for (let i = 0; i < length; i++) {
+    const m = messages[i]
+    if (m?.role !== 'user') continue
+    const kind: string | undefined = m.source?.kind
+    if (kind === 'user' || kind === undefined || kind === 'compact-checkpoint') inputs.push([m.id, kind, m.content])
+  }
+  return digest(inputs)
 }
 
 /**
@@ -422,6 +442,7 @@ export async function applyModelAndEffort(
     levelSwitched = await confirmConfigOption(conv, proc, sessionId, 'thought_level', effectiveEffort, conv.effort, levelOption.id, port)
   }
   conv.model = model
+  conv.requestedEffort = effort
   conv.effort = effectiveEffort
   return modelSwitched || levelSwitched
 }

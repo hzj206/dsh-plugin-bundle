@@ -144,7 +144,7 @@ test('parallel tool calls arrive as one DSH step', async () => {
   const step1 = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'PCALL bash {"command":"pwd"} ;; read_file {"path":"a.txt"}')] }))
   const calls = callsOf(step1)
   assert.deepEqual(calls.map(c => c.name).sort(), ['bash', 'read_file'])
-  const history = [sys, user('u1', 'x'), assistantFrom('a1', step1), ...calls.map((c, i) => tool(`t${i}`, c.id, `out-${c.name}`))]
+  const history = [sys, user('u1', 'PCALL bash {"command":"pwd"} ;; read_file {"path":"a.txt"}'), assistantFrom('a1', step1), ...calls.map((c, i) => tool(`t${i}`, c.id, `out-${c.name}`))]
   const step2 = await collect(adapter.stream({ ...base, messages: history }))
   assert.match(textOf(step2), /RESULT\(bash\)=out-bash/)
   assert.match(textOf(step2), /RESULT\(read_file\)=out-read_file/)
@@ -251,7 +251,7 @@ test('a tool that outlives the MCP deadline is relayed through dsh_await_result'
   const step1 = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'CALL bash {"command":"long"}')] }))
   const [call] = callsOf(step1)
   await new Promise(r => setTimeout(r, 700))
-  const step2 = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'x'), assistantFrom('a1', step1), tool('t1', call.id, 'done-late')] }))
+  const step2 = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'CALL bash {"command":"long"}'), assistantFrom('a1', step1), tool('t1', call.id, 'done-late')] }))
   assert.equal(textOf(step2), 'RESULT(bash)=done-late')
 })
 
@@ -260,7 +260,7 @@ test('steering input after tool results reaches the agent with the last result',
   const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S6', tools: [bash] }
   const step1 = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'CALL bash {"command":"ls"}')] }))
   const [call] = callsOf(step1)
-  const step2 = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'x'), assistantFrom('a1', step1), tool('t1', call.id, 'r'), user('u2', 'also check tests')] }))
+  const step2 = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'CALL bash {"command":"ls"}'), assistantFrom('a1', step1), tool('t1', call.id, 'r'), user('u2', 'also check tests')] }))
   assert.match(textOf(step2), /RESULT\(bash\)=r[\s\S]*also check tests/)
 })
 
@@ -662,7 +662,7 @@ test('oversized tool schemas compact below agy eager cutoff and dsh_call_tool di
   const [call] = callsOf(step1)
   assert.equal(call.name, 'bash')
   assert.deepEqual(JSON.parse(call.arguments), { command: 'pwd' })
-  const history = [sys, user('u1', 'x'), assistantFrom('a1', step1), tool('t1', call.id, '/workspace')]
+  const history = [sys, user('u1', 'CALL dsh_call_tool {"name":"mcp_dsh_bash","arguments":{"command":"pwd"}}'), assistantFrom('a1', step1), tool('t1', call.id, '/workspace')]
   const step2 = await collect(adapter.stream({ ...base, messages: history }))
   assert.equal(textOf(step2), 'RESULT(dsh_call_tool)=/workspace')
 })
@@ -1276,7 +1276,7 @@ test('Config defaults relayAfterMs to 85_000ms and config.relayAfterMs overrides
   const step1 = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'CALL bash {"command":"slow"}')] }))
   const [call] = callsOf(step1)
   await new Promise(r => setTimeout(r, 450))
-  const step2 = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'x'), assistantFrom('a1', step1), tool('t1', call.id, 'relayed-by-config')] }))
+  const step2 = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'CALL bash {"command":"slow"}'), assistantFrom('a1', step1), tool('t1', call.id, 'relayed-by-config')] }))
   assert.equal(textOf(step2), 'RESULT(bash)=relayed-by-config')
 })
 

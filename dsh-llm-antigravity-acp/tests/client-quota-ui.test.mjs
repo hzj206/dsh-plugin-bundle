@@ -188,7 +188,7 @@ const flush = async () => {
   await new Promise((resolve) => setTimeout(resolve, 0))
 }
 
-function loadClientPlugin({ language = 'zh-CN', remoteService, sessions, uiWorkspace, clipboard, now } = {}) {
+function loadClientPlugin({ language = 'zh-CN', initialModel, remoteService, sessions, uiWorkspace, uiConversation, locale, clipboard, now } = {}) {
   const { React, mount } = createMiniReact()
   const listeners = new Map()
   const document = {
@@ -293,7 +293,7 @@ function loadClientPlugin({ language = 'zh-CN', remoteService, sessions, uiWorks
   })
 
   const registered = new Map()
-  let currentModel = { provider: 'antigravity', model: 'gemini-4-argon' }
+  let currentModel = initialModel ?? { provider: 'antigravity', model: 'gemini-4-argon' }
   const storeSubscribers = new Set()
   const store = {
     getSnapshot: () => ({ current: currentModel }),
@@ -353,6 +353,8 @@ function loadClientPlugin({ language = 'zh-CN', remoteService, sessions, uiWorks
     },
     get(key) {
       if (key === 'remote.antigravityAcp') return service
+      if (key === 'uiConversation') return uiConversation
+      if (key === 'locale') return locale
       return undefined
     },
     inject(_deps, cb) {
@@ -461,7 +463,7 @@ test('QuotaPill (en-US) matches weekly by id/name regex, renders Wk prefix, and 
 
   const dialog = findOne(view.tree, (n) => n.props && n.props.role === 'dialog')
   assert.ok(dialog, 'clicking QuotaPill should open role="dialog" popover')
-  assert.match(dialog.props.style.background, /var\(--dsw-alias-surface-overlay/)
+  assert.match(dialog.props.style.background, /var\(--dsw-alias-bg-layer-2/)
   assert.match(dialog.props.style.border, /color-mix\(in srgb/)
 
   // Verify bucket order: weekly primary card first, 5h secondary row second
@@ -3956,7 +3958,7 @@ test('Bug #12 (cold-boot race): QuotaPill and ModelParameterRows still discover 
   paramsView.unmount()
 })
 
-test('QuotaPill popover surfaces silent agy internal compaction and replay truncation notices across all models', async () => {
+test('Context history: legacy health on Claude shows a persistent warning and the actual 160,000 byte replay cap', async () => {
   const { registered, mount } = loadClientPlugin({
     language: 'zh-CN',
     initialModel: { provider: 'antigravity', model: 'claude-opus-5-5' },
@@ -3988,7 +3990,7 @@ test('QuotaPill popover surfaces silent agy internal compaction and replay trunc
             hasHealthyArgonCache: false,
             agyCompactions: 1,
             lastAgyCompaction: { fromTokens: 786_500, toTokens: 64_200, at: new Date(FIXED_NOW).toISOString() },
-            lastReplayTruncation: { droppedMessages: 18, budgetBytes: 163_840, unlockStatus: 'locked', at: new Date(FIXED_NOW).toISOString() },
+            lastReplayTruncation: { droppedMessages: 18, budgetBytes: 160_000, unlockStatus: 'unknown', at: new Date(FIXED_NOW).toISOString() },
             updatedAt: new Date(FIXED_NOW).toISOString(),
           },
         },
@@ -4009,18 +4011,253 @@ test('QuotaPill popover surfaces silent agy internal compaction and replay trunc
   const slot = registered.get('conversation.input.right')
   const view = mount(slot.Component, slot.meta.inject('sess-ctx-notice'))
   await flush()
-  const btn = findOne(view.tree, (n) => n.tag === 'button')
+  const btn = findOne(view.tree, n => n.props['data-agy-context-alert'] === 'checkpoint')
+  assert.match(textOf(btn), /上下文 787K→64\.2K/)
+  assert.equal(btn.props['aria-expanded'], false)
+  assert.equal(findOne(view.tree, n => n.props.role === 'dialog'), null)
+  assert.equal(findOne(view.tree, n => n.props['data-agy-quota-model'])?.props['data-agy-quota-model'], 'claude-opus-5-5')
   btn.props.onClick()
   await flush()
 
-  const cpNotice = findOne(view.tree, (n) => n.props && n.props['data-agy-internal-compaction'] === '1')
-  assert.ok(cpNotice, 'popover must surface silent agy internal compaction even on non-flagship models')
-  assert.match(textOf(cpNotice), /Antigravity 内部已静默压缩上下文 1 次 \(787K → 64K\)/)
+  const cpNotice = findOne(view.tree, n => n.props['data-agy-internal-compaction'] === '1')
+  assert.match(textOf(cpNotice), /Antigravity 内部压缩了上下文.*787K → 64\.2K tokens.*压缩 1 次/)
+  const truncNotice = findOne(view.tree, n => n.props['data-agy-replay-truncation'] === '18')
+  assert.match(textOf(truncNotice), /省略较早消息 18 条.*回放上限 160 KB/)
+  assert.doesNotMatch(textOf(view.tree), /未解锁|156 KB|已锁定/)
+  assert.match(textOf(view.tree), /不代表 DSH 已生成摘要/)
+  assert.equal(findOne(view.tree, n => n.props['data-agy-degrade-card'] === 'true'), null)
+  findOne(view.tree, n => n.props.role === 'dialog').props.onCancel({ preventDefault() {} })
+  assert.equal(findOne(view.tree, n => n.props.role === 'dialog'), null)
+  assert.ok(findOne(view.tree, n => n.props['data-agy-context-alert'] === 'checkpoint'))
+  view.unmount()
+})
 
-  const truncNotice = findOne(view.tree, (n) => n.props && n.props['data-agy-replay-truncation'] === '18')
-  assert.ok(truncNotice, 'popover must surface replay truncation notice')
-  assert.match(textOf(truncNotice), /会话重建因 160 KB 回放上限省略了较早的 18 条消息（当前 256K 未解锁）/)
+const contextButton = view => findOne(view.tree, n => n.props['data-agy-context-alert'])
+const contextDialog = view => findOne(view.tree, n => n.props.className === 'dsh-agy-ctx-dialog')
 
-  assert.equal(findOne(view.tree, (n) => n.props && n.props['data-agy-degrade-card'] === 'true'), null, 'flagship degradation card must stay hidden on Claude')
+function turnSource() {
+  let turn
+  const listeners = new Set()
+  return {
+    getSnapshot: () => turn,
+    subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn) },
+    change(value) { turn = value; for (const fn of [...listeners]) fn() },
+    get size() { return listeners.size },
+  }
+}
+
+test('Context history: serious events survive later reconnects; details are localized, newest first, never duplicated by legacy health', async () => {
+  let quotaCalls = 0
+  const records = [
+    { kind: 'blocked', reason: 'context-loss', fromTokens: 512000, toTokens: 64000 },
+    { kind: 'checkpoint', reason: 'internal', count: 2, fromTokens: 480000, toTokens: 60000 },
+    { kind: 'replay', reason: 'budget', droppedMessages: 18, budgetBytes: 160000, truncatedToolResults: 3, reducedNotices: 4 },
+    { kind: 'capacity', reason: 'observed-window', fromTokens: 1048576, toTokens: 256000 },
+    { kind: 'version', reason: 'changed', version: '1.6.0' },
+    { kind: 'replay', reason: 'history-media', omittedHistoryImages: 2 },
+    { kind: 'transport', reason: 'resume' },
+  ].map((item, i) => ({ ...item, at: isoAfterHours(i - 6) }))
+  const status = {
+    provider: 'agy-work', contextWindow: 1048576,
+    contextPolicy: { version: '1.6.0', mode: 'verified', observedWindow: 256000, replayBytes: 640000 },
+    contextNotices: { main: records, other: [{ kind: 'replay', reason: 'budget', droppedMessages: 999, at: isoAfterHours(0) }] },
+    sessionHealth: { main: { agyCompactions: 9, lastReplayTruncation: { droppedMessages: 18, budgetBytes: 160000 } } },
+  }
+  const { registered, mount } = loadClientPlugin({
+    language: 'zh-CN', locale: { resolveText: copy => copy.en },
+    initialModel: { provider: 'agy-work', model: 'gemini-3.8-flash' },
+    remoteService: {
+      status: () => status,
+      quota: () => { quotaCalls++; return new Promise(() => {}) },
+    },
+  })
+  const slot = registered.get('conversation.input.right')
+  const view = mount(slot.Component, slot.meta.inject('main'))
+  await flush()
+  assert.equal(textOf(contextButton(view)), 'Previous request blocked', 'visible even while quota is pending')
+  const label = contextButton(view).props['aria-label']
+  assert.match(label, /unexpected drop.*512K → 64K.*View details/)
+  const eventTime = at => new Date(at).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' })
+  assert.ok(label.includes(eventTime(records[0].at)), 'timestamp belongs to the highlighted event')
+  assert.ok(!label.includes(eventTime(records.at(-1).at)), 'a reconnect must not date a previous block')
+  assert.equal(contextButton(view).props['aria-haspopup'], 'dialog')
+  assert.ok(findOne(view.tree, n => n.props.role === 'status' && n.props['aria-live'] === 'polite'))
+  contextButton(view).props.onClick()
+  await flush()
+  assert.equal(quotaCalls, 1, 'opening history must not call quota')
+  const details = contextDialog(view)
+  assert.equal(details.props['aria-label'], 'Session context history')
+  const events = findAll(details, n => n.props['data-agy-context-kind'])
+  assert.deepEqual(events.map(n => n.props['data-agy-context-kind']), records.map(n => n.kind).reverse())
+  assert.equal(findOne(events[0], n => n.tag === 'time').props.dateTime, isoAfterHours(0))
+  const copy = textOf(details)
+  assert.match(copy, /Connection interrupted; session kept/)
+  assert.match(copy, /Historical images omitted: 2/)
+  assert.match(copy, /Earlier messages omitted: 18.*Tool results shortened: 3.*Background notices shortened: 4.*160 KB/)
+  assert.match(copy, /Version verified for extended replay.*640 KB/)
+  assert.match(copy, /Declared window: 1M tokens.*CLI observed: 256K tokens/)
+  assert.match(copy, /Reattach only the images needed now/)
+  assert.doesNotMatch(copy, /999|context-loss|observed-window|history-media|Compactions: 9/)
+  findOne(details, n => n.tag === 'button' && textOf(n) === 'Close').props.onClick()
+  assert.equal(contextDialog(view), null)
+  assert.ok(contextButton(view), 'closing details never dismisses the warning')
+  view.unmount()
+})
+
+test('Context history: session/turn/wake refresh uses status only, drops stale responses and detaches on provider switch', async () => {
+  const turns = { a: turnSource(), b: turnSource() }
+  let reads = 0, quotaCalls = 0, pending
+  let notices = {}
+  const status = () => ({ provider: 'antigravity', contextNotices: notices })
+  const { registered, mount, document, store, intervals } = loadClientPlugin({
+    initialModel: { provider: 'antigravity', model: 'claude-opus-5-5' },
+    uiConversation: { binding: id => ({ openTurn: turns[id] }) },
+    remoteService: {
+      status: () => { reads++; return pending ?? status() },
+      quota: async () => { quotaCalls++; return { status: 'ok', groups: [] } },
+    },
+  })
+  const slot = registered.get('conversation.input.right')
+  const view = mount(slot.Component, slot.meta.inject('a'))
+  await flush()
+  const baseline = reads
+  assert.equal(contextButton(view), null)
+  assert.equal(turns.a.size, 1)
+  turns.a.change(1)
+  turns.a.change(1)
+  notices = { a: [{ kind: 'replay', reason: 'budget', droppedMessages: 21, at: isoAfterHours(0) }] }
+  turns.a.change(undefined)
+  await flush()
+  assert.equal(textOf(contextButton(view)), '回放少 21 条')
+  assert.equal(reads, baseline + 1)
+  assert.equal(quotaCalls, 1)
+  assert.equal(intervals.size, 1, 'no background context polling')
+  document.visibilityState = 'hidden'
+  turns.a.change(2); turns.a.change(undefined)
+  assert.equal(reads, baseline + 1)
+  document.visibilityState = 'visible'
+  notices = { a: [{ kind: 'replay', reason: 'history-media', omittedHistoryImages: 1, at: isoAfterHours(0) }] }
+  document.dispatch('visibilitychange')
+  await flush()
+  assert.equal(textOf(contextButton(view)), '历史图未重发')
+  assert.equal(quotaCalls, 1)
+  let resolveStale
+  pending = new Promise(resolve => { resolveStale = resolve })
+  turns.a.change(3); turns.a.change(undefined)
+  pending = null
+  view.rerender(slot.meta.inject('b'))
+  assert.equal(contextButton(view), null, 'A is not shown during the switch to B')
+  await flush()
+  assert.equal(turns.a.size, 0)
+  assert.equal(turns.b.size, 1)
+  notices = { b: [{ kind: 'capacity', reason: 'observed-window', toTokens: 256000, at: isoAfterHours(0) }] }
+  turns.b.change(1); turns.b.change(undefined)
+  await flush()
+  resolveStale({ provider: 'old-provider', contextNotices: {} })
+  await flush()
+  assert.equal(textOf(contextButton(view)), 'CLI 窗口缩水')
+  store.setCurrent({ provider: 'another', model: 'claude-opus-5-5' })
+  assert.equal(view.tree, null)
+  assert.equal(turns.b.size, 0)
+  assert.equal(intervals.size, 0)
+  const before = reads
+  turns.b.change(2); turns.b.change(undefined); document.dispatch('visibilitychange')
+  assert.equal(reads, before)
+  store.setCurrent({ provider: 'antigravity', model: 'gemini-3.8-flash' })
+  await flush()
+  assert.equal(textOf(contextButton(view)), 'CLI 窗口缩水')
+  view.unmount()
+  assert.equal(turns.b.size, 0)
+})
+
+test('Context history: a new account binding invalidates the old quota alerts without erasing session history', async () => {
+  const openTurn = turnSource()
+  let bound = 'old'
+  let quotaCalls = 0
+  const { registered, mount } = loadClientPlugin({
+    uiConversation: { binding: () => ({ openTurn }) },
+    remoteService: {
+      status: () => ({
+        provider: 'antigravity', sessionAccounts: { s: bound },
+        accounts: [{ id: 'old', label: 'Old', verificationRequired: true }, { id: 'new', label: 'New' }],
+        contextNotices: { s: [{ kind: 'version', reason: 'unverified', at: isoAfterHours(-1) }] },
+      }),
+      quota: async () => { quotaCalls++; return { status: 'error', accountId: 'old', accountLabel: 'Old', verificationRequired: true, error: 'stale quota error', groups: [] } },
+    },
+  })
+  const slot = registered.get('conversation.input.right')
+  const view = mount(slot.Component, slot.meta.inject('s'))
+  await flush()
+  const trigger = () => findOne(view.tree, n => n.props['data-agy-quota-model'])
+  assert.match(textOf(trigger()), /Old.*需验证/)
+  bound = 'new'
+  openTurn.change(1); openTurn.change(undefined)
+  await flush()
+  assert.match(textOf(trigger()), /New/)
+  assert.doesNotMatch(textOf(trigger()) + trigger().props.title, /Old|需验证|stale quota error/)
+  assert.equal(quotaCalls, 1)
+  assert.equal(textOf(contextButton(view)), 'CLI 未核验')
+  view.unmount()
+})
+
+test('Context policy: details never use another session, model or global policy when session policies are supported', async () => {
+  const model = 'gemini-4-argon'
+  const at = isoAfterHours(-2)
+  const status = {
+    contextWindow: 1048576,
+    contextPolicy: { mode: 'verified', version: '9.9.9', replayBytes: 640000 },
+    sessionContextPolicies: {
+      active: { model, contextWindow: 512000, observedWindow: 256000, version: '1.6.3', mode: 'standard', replayBytes: 160000 },
+      other: { model, contextWindow: 900000, observedWindow: 800000, version: '2.2.2', mode: 'verified', replayBytes: 480000 },
+    },
+    contextNotices: {
+      active: [{ kind: 'transport', reason: 'resume', at }],
+      absent: [{ kind: 'version', reason: 'unverified', at }],
+      planned: [{ kind: 'transport', reason: 'rebuild', at }, { kind: 'blocked', reason: 'checkpoint', at }],
+    },
+  }
+  const { registered, mount, store } = loadClientPlugin({ remoteService: { status: () => status } })
+  const slot = registered.get('conversation.input.right')
+  const show = async id => {
+    const view = mount(slot.Component, slot.meta.inject(id))
+    await flush()
+    contextButton(view).props.onClick()
+    await flush()
+    return view
+  }
+  const policy = view => findOne(contextDialog(view), n => n.props['data-agy-context-policy'])
+  const active = await show('active')
+  assert.match(textOf(policy(active)), /声明窗口 512K tokens.*CLI 观测 256K tokens.*v1\.6\.3.*标准安全回放.*160 KB/)
+  assert.doesNotMatch(textOf(contextDialog(active)), /9\.9\.9|2\.2\.2|重述|重新附上|看不到|丢失/)
+  assert.equal(contextButton(active).props['data-info'], 'true')
+  store.setCurrent({ provider: 'antigravity', model: 'claude-opus-5-5' })
+  await flush()
+  assert.ok(contextDialog(active), 'session history remains available')
+  assert.equal(policy(active), null, 'model mismatch never falls back to the provider policy')
+  active.unmount()
+  store.setCurrent({ provider: 'antigravity', model })
+  const absent = await show('absent')
+  assert.equal(policy(absent), null, 'missing session never falls back to the provider policy')
+  assert.match(textOf(contextDialog(absent)), /仅供参考.*CLI 未核验/)
+  assert.doesNotMatch(textOf(contextDialog(absent)), /重述|重新附上|看不到|丢失/)
+  absent.unmount()
+  const planned = await show('planned')
+  assert.match(textOf(contextDialog(planned)), /已拦截：Antigravity 内部压缩了上下文.*断线后计划重建会话/)
+  assert.doesNotMatch(textOf(contextDialog(planned)), /调用工具前|已重建/)
+  planned.unmount()
+})
+
+test('Context policy: unknown is not locked; a configured window does not prove effective capacity', async () => {
+  const { registered, mount } = loadClientPlugin({ remoteService: {
+    status: () => ({ state: 'ready', unlock: { status: 'unknown', detail: 'internal-check-failure' }, contextWindow: 1048576,
+      contextPolicy: { version: '1.6.2', mode: 'unverified', replayBytes: 160000, observedWindow: 256000 } }),
+  } })
+  const slot = registered.get('settings.section')
+  const view = mount(slot.Component, slot.meta.inject())
+  await flush()
+  const policy = findOne(view.tree, n => n.props['data-agy-context-policy'] === 'unverified')
+  assert.match(textOf(policy), /声明窗口 1M tokens.*CLI 观测 256K tokens.*v1\.6\.2.*未核验.*160 KB.*不等于实际可用容量/)
+  assert.match(textOf(view.tree), /自动 \(未核验\)/)
+  assert.doesNotMatch(textOf(view.tree), /未解锁|已锁定|internal-check-failure/)
   view.unmount()
 })

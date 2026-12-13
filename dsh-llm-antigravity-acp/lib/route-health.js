@@ -49,8 +49,8 @@ export class RouteHealth {
         this.turnSawExactPrefixCache = false;
     }
     /** Record a silent internal `agy` `STEP_TYPE_CHECKPOINT` context compaction. */
-    noteAgyCompaction(fromTokens, toTokens) {
-        this.agyCompactions += 1;
+    noteAgyCompaction(fromTokens, toTokens, completed = 1) {
+        this.agyCompactions += completed;
         this.lastAgyCompaction = {
             fromTokens: Math.max(0, Math.round(fromTokens)),
             toTokens: Math.max(0, Math.round(toTokens)),

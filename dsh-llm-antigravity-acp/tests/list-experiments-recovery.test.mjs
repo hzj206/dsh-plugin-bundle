@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync, appendFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, createHash } from 'node:crypto'
 import { PassThrough } from 'node:stream'
 import { AntigravityRuntime } from '../lib/runtime.js'
 import { SessionStore } from '../lib/session-store.js'
@@ -128,6 +128,8 @@ test('session/load detects ListExperiments EOF in worker log, closes poisoned wo
         promptCloak: false,
         sessionCwd: join(geminiDir, 'workspace'),
         systemHash: digest('Base system.'),
+        buildId: `1.5.27:?:${createHash('sha256').update('fake').digest('hex')}`,
+        userPrefixHash: digest([['u-1', 'user', [{ type: 'text', text: 'turn 1' }]]]),
         knownIds: ['u-1', 'a-1'],
         advertisedTools: [{ name: 'glob', description: 'Find files', inputSchema: { type: 'object', properties: {} } }],
         knownTools: [],
@@ -341,6 +343,8 @@ test('persistent ListExperiments outage during session/load fails closed with TR
         promptCloak: false,
         sessionCwd: join(geminiDir, 'workspace'),
         systemHash: digest('Base system.'),
+        buildId: `1.5.27:?:${createHash('sha256').update('fake').digest('hex')}`,
+        userPrefixHash: digest([['u-1', 'user', [{ type: 'text', text: 'turn 1' }]]]),
         knownIds: ['u-1', 'a-1'],
         advertisedTools: [],
         knownTools: [],

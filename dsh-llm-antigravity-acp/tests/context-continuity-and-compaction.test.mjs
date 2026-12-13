@@ -13,7 +13,9 @@ import { canIncrementallyUpdateSystem, LOCKED_REPLAY_BUDGET_BYTES, replayPromptW
 import { DEFAULT_SEEDED_CONTEXT_WINDOW, prepareHome, presetContextWindowFor } from '../lib/preflight.js'
 import { RouteHealth } from '../lib/route-health.js'
 import { AntigravityRuntime } from '../lib/runtime.js'
-import { countCheckpointSteps } from '../lib/usage-db.js'
+import { countCheckpointSteps, usageWatermark } from '../lib/usage-db.js'
+import { contextLoss, runningBuild, ContextJournal } from '../lib/context-policy.js'
+import { computeBinaryDigest } from '../lib/run-fingerprint.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fakeAgy = join(here, 'fake-agy.mjs')
@@ -84,7 +86,8 @@ function makeHarness(opts = {}) {
       return { stdin: child.stdin, stdout: child.stdout, exited, terminate: () => child.kill(), stderrTail: () => stderr }
     },
     runCommand: async (argv) => {
-      if (argv.includes('--version')) return { code: 0, stdout: 'fake-agy 1.5.27', stderr: '' }
+      if (opts.runCommand) return opts.runCommand(argv)
+      if (argv.includes('--version')) return { code: 0, stdout: 'antigravity 1.5.27', stderr: '' }
       return { code: 0, stdout: '{}', stderr: '' }
     },
     readImage: async () => undefined,
@@ -324,6 +327,17 @@ test('Unit 3A: compaction guard fires visible DSH compaction before agy 786K sil
     agySafeCompactionTokens: () => 740_000,
     contextWindowFor: () => 1_048_576,
   })
+  let seen = null
+  const disabled = calibrateTokenMeterMeasurement(raw500, session500, session500.requestHeader(), {
+    provider: 'antigravity', enabled: () => false, agySafeCompactionTokens: () => { seen = true; return 1 },
+  })
+  assert.equal(seen, null)
+  assert.equal(disabled, raw500)
+  const sessionWithId = { ...session500, id: 'calibration-session' }
+  calibrateTokenMeterMeasurement(raw500, sessionWithId, session500.requestHeader(), {
+    provider: 'antigravity', enabled: () => true, agySafeCompactionTokens: (_, id) => { seen = id; return 1 },
+  })
+  assert.equal(seen, 'calibration-session')
   assert.equal(normal500.totalTokens, 502_000)
   assert.ok(normal500.totalTokens < threshold1M)
 })
@@ -470,4 +484,232 @@ test('Unit 3D: replay truncation surfaces in sessionHealth + warnings, RouteHeal
   const snap2 = reset.snapshot('claude-opus-5-5')
   assert.equal(snap2?.agyCompactions, 1)
   assert.equal(snap2?.lastReplayTruncation?.droppedMessages, 12)
+})
+
+const step = (h, id, messages, opts = {}) => collect(h.adapter.stream({ provider: 'antigravity', model: 'gemini-4-argon', sessionId: id, messages, ...opts }))
+const failedIntegrity = e => e.code === 'CONTEXT_INTEGRITY' && e.message.includes('上下文保护')
+const withPlan = entries => ({ FAKE_AGY_PLAN: JSON.stringify(entries), FAKE_AGY_VERSION: '1.5.27' })
+const receiptTool = { name: 'echo', description: 'Echo a string', parameters: { type: 'object', properties: {} } }
+const incident = () => [
+  { ...userMsg('checkpoint', 'PRIOR_SUMMARY_97'), source: { kind: 'compact-checkpoint' } },
+  { ...userMsg('u0', 'historical image'), content: [{ type: 'image', attachment: { attachmentId: 'old-img' } }] },
+  ...Array.from({ length: 150 }, (_, i) => ({ id: `a${i}`, role: 'assistant', content: [{ type: 'text', text: 'h'.repeat(7700) }], source: { kind: 'model', provider: 'other', model: 'other' } })),
+  userMsg('latest', 'TASK_927_请检查附件接口'),
+  { ...userMsg('switch', 'now on another model'), source: { kind: 'model-selection' } },
+]
+
+test('version + exact digest + handshake required; never interpret unlock as a step budget', () => {
+  const pre = { binary: 'fake', version: '1.5.30', unlock: { status: 'unlocked' } }
+  const sha = 'b'.repeat(64), profiles = [{ version: '1.5.30', sha256: sha, maxInputBytes: 500000 }]
+  const policy = (hash, version, entries = profiles) => runningBuild(pre, 'stable', hash, { agentInfo: { version } }, entries)
+  assert.equal(policy(sha, '1.5.30').replayBytes, 500000)
+  for (const p of [policy(sha, '1.5.31'), policy(undefined, '1.5.30'), policy(sha, undefined), policy('a'.repeat(64), '1.5.30'), policy(sha, '1.5.30', [])]) {
+    assert.equal(p.replayBytes, 160000)
+    assert.notEqual(p.mode, 'verified')
+  }
+  assert.equal(Config({}).autoPatch, false)
+  assert.equal(contextLoss(0, 1159639, 68283, 84387), true)
+  assert.equal(contextLoss(449152, 1670, 104695, 111700), true)
+  assert.equal(contextLoss(0, 160000, 68283, 84387), false)
+})
+
+test('old capability on disk or cached in a live front cannot restore a stale worker after CLI replacement', async () => {
+  const home = mkTemp('agy-build-'), binary = join(home, 'cli.mjs')
+  // A synthetic CLI shim, replaced at an unchanged path while the front is live.
+  const fakeURL = new URL('./fake-agy.mjs', import.meta.url).href
+  writeFileSync(binary, `import ${JSON.stringify(fakeURL)}; // old`)
+  const oldHash = await computeBinaryDigest(binary, true)
+  let version = '1.5.27', checks = 0
+  const env = withPlan([{ text: 'done' }])
+  const h = makeHarness({ home, env, contextWindow: 1048576, config: { command: binary,
+    verifiedReplayProfiles: [{ version, sha256: oldHash, maxInputBytes: 420000 }] },
+    runCommand: async argv => {
+      if (argv.includes('--version')) checks++
+      return { code: 0, stdout: argv.includes('--version') ? version : '{}', stderr: '' }
+    } })
+  const first = await step(h, 'build', [userMsg('a', 'hello')])
+  assert.equal(h.runtime.status().sessionContextPolicies.build.replayBytes, 420000)
+  const n = checks
+  version = env.FAKE_AGY_VERSION = '1.5.30'
+  writeFileSync(binary, `import ${JSON.stringify(fakeURL)}; // new`)
+  await step(h, 'build', [userMsg('a', 'hello'), asstMsg('b', first), userMsg('c', 'new question')])
+  assert.ok(checks > n)
+  assert.equal(h.runtime.status().sessionContextPolicies.build.replayBytes, 160000)
+  assert.equal(h.runtime.status().sessionContextPolicies.build.version, version)
+  assert.ok(h.runtime.status().contextNotices.build.some(e => e.reason === 'changed'))
+  assert.equal(h.mcps().filter(x => x.op === 'load').length, 0)
+  assert.match(h.prompts().at(-1).text, /hello[\s\S]*new question$/)
+})
+
+test('incident reconstruction stays bounded and observable, guard refuses incomplete auxiliary snapshots without erasing the main binding', async () => {
+  const h = makeHarness({ env: withPlan([{ text: 'ok' }]) })
+  const msgs = incident()
+  const first = await step(h, 'incident', msgs)
+  const sent = h.prompts()[0]
+  assert.ok(sent.text.endsWith('TASK_927_请检查附件接口'))
+  assert.match(sent.text, /PRIOR_SUMMARY_97/)
+  assert.equal(sent.images, 0)
+  assert.ok(Buffer.byteLength(sent.text) <= 160000)
+  const index = () => JSON.parse(readFileSync(join(h.home, 'session-index.json'), 'utf8')).incident
+  assert.equal(index().replayReduced, true)
+  for (const original of [msgs, [userMsg('u', 'x'.repeat(161000))], [toolMsg('t', 'a', 'x'.repeat(161000))], [{ ...toolMsg('t', 'a', ''), content: [{ type: 'image', attachment: { attachmentId: 'only-image' } }] }]]) {
+    await assert.rejects(step(h, 'incident', [...original, { role: 'user', content: [{ type: 'text', text: 'summarize' }] }], { purpose: 'compaction' }), failedIntegrity)
+    assert.equal(index().acpSessionId, sent.session)
+  }
+  assert.equal(h.prompts().length, 1)
+  await step(h, 'incident', [...msgs, asstMsg('ans', first), userMsg('next', 'one more')])
+  assert.equal(h.prompts().at(-1).session, sent.session)
+  assert.equal(h.prompts().at(-1).text, 'one more')
+  await h.runtime.dispose()
+  const notices = makeHarness({ home: h.home }).runtime.status().contextNotices.incident
+  assert.ok(notices.some(n => n.droppedMessages > 0 && n.omittedHistoryImages === 1))
+  assert.ok(notices.some(n => n.reason === 'incomplete-summary'))
+  assert.doesNotMatch(JSON.stringify(notices), /TASK_927|old-img/)
+})
+
+test('unverifiable extended input never hands a proposed tool to DSH, and the next retry is demoted', async () => {
+  const h = makeHarness({ contextWindow: 1048576,
+    config: { verifiedReplayProfiles: [{ version: '1.5.27', sha256: await computeBinaryDigest(fakeAgy, true), maxInputBytes: 500000 }] },
+    env: withPlan([{ tool: { name: 'echo', args: {} } }, { text: 'safe retry' }]) })
+  const output = []
+  await assert.rejects(async () => {
+    for await (const c of h.adapter.stream({ sessionId: 'risky', provider: 'antigravity', model: 'gemini-3.8-flash', tools: [receiptTool], messages: incident() })) output.push(c)
+  }, failedIntegrity)
+  assert.deepEqual(callsOf(output), [])
+  assert.equal(h.runtime.status().contextNotices.risky.at(-1).reason, 'no-usage')
+  assert.equal(h.runtime.sessions.get('risky'), undefined)
+  await step(h, 'risky', incident(), { model: 'gemini-3.8-flash' })
+  assert.ok(Buffer.byteLength(h.prompts()[0].text) > 160000)
+  assert.ok(Buffer.byteLength(h.prompts()[1].text) <= 160000)
+})
+
+test('real 512K observation is scoped to its model and a same-session input cliff blocks before dispatch', async () => {
+  const h = makeHarness({ contextWindow: 1048576, env: withPlan([
+    { gen: { inputTokens: 2152, cachedReadTokens: 447000, cwmEstTokens: 453291, cwmMaxTokens: 512000 }, text: 'start' },
+    { gen: { inputTokens: 104695, cwmEstTokens: 111700, cwmMaxTokens: 512000 }, tool: { name: 'echo' } },
+  ]) })
+  const id = 'loss', m = userMsg('u', 'question'), model = 'claude-sonnet-5-5'
+  const t = await step(h, id, [m], { model })
+  assert.equal(h.runtime.status().sessionContextPolicies.loss.observedWindow, 512000)
+  assert.equal(h.runtime.contextWindowFor(model), 512000)
+  assert.notEqual(h.runtime.contextWindowFor('gemini-4-argon'), 512000)
+  await assert.rejects(step(h, id, [m, asstMsg('a', t), userMsg('u2', 'continue')], { model, tools: [receiptTool] }), failedIntegrity)
+  const n = h.runtime.status().contextNotices.loss.at(-1)
+  assert.deepEqual([n.reason, n.fromTokens, n.toTokens], ['context-loss', 449152, 104695])
+})
+
+test('late and batched checkpoints block the next prompt; an unreadable cursor never looks like -1', async () => {
+  const h = makeHarness(), u = userMsg('u','before')
+  const t = await step(h, 'cp', [u])
+  const path = join(h.home, 'agy', 'conversations', `${h.prompts()[0].session}.db`)
+  const db = new DatabaseSync(path)
+  try {
+    db.exec('CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER); INSERT INTO steps VALUES (10,23,3),(11,23,3); BEGIN EXCLUSIVE')
+    assert.equal(usageWatermark(path), undefined)
+    db.exec('ROLLBACK')
+  } finally { db.close() }
+  await assert.rejects(step(h, 'cp', [u, asstMsg('a',t), userMsg('new','continue')]), failedIntegrity)
+  assert.equal(h.prompts().length, 1)
+  assert.equal(h.runtime.status().contextNotices.cp.find(n => n.kind === 'checkpoint').count, 2)
+  assert.equal(h.runtime.sessions.get('cp'), undefined)
+})
+
+test('never publish a partial compaction response when output hits the generation cap', async () => {
+  const h = makeHarness({ config: { longDecodeContinuations: 0 }, env: withPlan([{ text: 'not a complete checkpoint', stop:'max_tokens' }]) })
+  const chunks = []
+  await assert.rejects(async () => {
+    for await (const c of h.adapter.stream({ provider: 'antigravity', sessionId:'partial', model:'gemini-4-argon', purpose:'compaction',
+      messages:[userMsg('u','question'),{role:'user',content:[{type:'text',text:'summarize'}]}] })) chunks.push(c)
+  }, failedIntegrity)
+  assert.deepEqual(chunks, [])
+  assert.equal(h.runtime.status().contextNotices.partial.at(-1).reason,'incomplete-summary')
+})
+
+test('network interruption after a healthy generation keeps the warm worker exactly once', async () => {
+  const network = { chunks: ['There was a network issue connecting to the server, please try again.'] }
+  const h = makeHarness({ env: withPlan([{ text: 'ready' }, network, network, { text: 'recovered' }]) })
+  const u = userMsg('u1', 'bootstrap'), t = await step(h, 'transport', [u])
+  const msgs = [u, asstMsg('a',t), userMsg('u2', 'TASK_X')]
+  for (let i = 0; i < 2; i++) await assert.rejects(step(h,'transport',msgs), { code: 'TRANSPORT' })
+  await step(h,'transport',msgs)
+  const p = h.prompts()
+  assert.equal(p[2].session,p[1].session)
+  assert.match(p[2].text,/TASK_X/)
+  assert.notEqual(p[3].session,p[2].session)
+  assert.match(p[3].text, /bootstrap[\s\S]*TASK_X/)
+  assert.deepEqual(h.runtime.status().contextNotices.transport.filter(n => n.kind === 'transport').map(n=>n.reason), ['resume','rebuild'])
+})
+
+test('parked result + model switch selects the real target, and same-id text edits force a rebuild', async () => {
+  const h = makeHarness({ env: withPlan([{ tool: { name: 'echo' } }, { text: 'confirmed' }, { text: 'edited' }]) })
+  const model = 'claude-sonnet-5-5', u = userMsg('initial', 'TASK')
+  const c = await step(h,'park',[u],{ tools: [receiptTool] })
+  const result = toolMsg('result', callsOf(c)[0].id, 'COMPLETED')
+  const a = asstMsg('a',c)
+  const d = await step(h,'park',[u,a,result],{model, tools:[receiptTool]})
+  assert.equal(h.prompts()[1].model,model)
+  assert.match(h.prompts()[1].text,/TASK[\s\S]*COMPLETED/)
+  await step(h,'park',[userMsg('initial','CORRECTED'),a,result,asstMsg('d',d),userMsg('new','follow')],{model})
+  assert.notEqual(h.prompts()[2].session,h.prompts()[1].session)
+  assert.match(h.prompts()[2].text,/CORRECTED/)
+})
+
+test('resume cannot reuse a previous high bill as proof of a new generation, or leak unverified text', async () => {
+  for (const [entry, reason] of [[{ text:'NO_USAGE' }, 'no-usage'], [{ gen: { inputTokens: 104695 }, text:'LOSS' }, 'context-loss']]) {
+    const h = makeHarness({ env: withPlan([{gen: {inputTokens: 449152},text:'one'}]) })
+    const u = userMsg('first','hello')
+    const one = await step(h,'persist-check',[u])
+    await h.runtime.dispose()
+    const second = makeHarness({ home:h.home, env:withPlan([entry]) }), chunks = []
+    await assert.rejects(async () => {
+      for await (const c of second.adapter.stream({sessionId:'persist-check', model:'gemini-4-argon', provider:'antigravity',
+        messages:[u,asstMsg('a',one),userMsg('next','continue')]})) chunks.push(c)
+    }, failedIntegrity)
+    assert.equal(second.mcps().filter(m=>m.op==='load').length,1)
+    assert.equal(second.runtime.status().contextNotices['persist-check'].at(-1).reason,reason)
+    assert.equal(chunks.length,0)
+  }
+})
+
+test('verified build with the incident-sized input and a collapsed first bill stops before tools', async () => {
+  const h = makeHarness({contextWindow:1048576,
+    config:{verifiedReplayProfiles:[{version:'1.5.27',sha256:await computeBinaryDigest(fakeAgy,true),maxInputBytes:1500000}]},
+    env:withPlan([{ gen:{inputTokens:68283,cwmEstTokens:84387,cwmMaxTokens:512000},tool:{name:'echo'} }])})
+  // Independently observed trajectory capacity does not determine the step limit.
+  const original = h.runtime.select.bind(h.runtime)
+  h.runtime.select = async (...args) => {
+    const changed = await original(...args)
+    h.runtime.slots.get('default').observedWindows.set('gemini-4-argon',786432)
+    return changed
+  }
+  await assert.rejects(step(h,'cliff',incident(),{tools:[receiptTool]}),failedIntegrity)
+  assert.ok(Buffer.byteLength(h.prompts()[0].text)>1150000)
+  assert.equal(h.runtime.status().contextNotices.cliff.at(-1).reason,'context-loss')
+})
+
+test('a same-id edit or unknown generation after restart never session/loads the unsafe binding', async () => {
+  for (const edit of [true,false]) {
+    const h = makeHarness(), u = userMsg('u','old')
+    const a = await step(h,'restore',[u])
+    await h.runtime.dispose()
+    if (!edit) {
+      const file = join(h.home,'session-index.json'), index = JSON.parse(readFileSync(file,'utf8'))
+      delete index.restore.buildId
+      writeFileSync(file,JSON.stringify(index))
+    }
+    const h2 = makeHarness({home:h.home})
+    await step(h2,'restore',[edit ? userMsg('u','edited') : u, asstMsg('a',a), userMsg('v','continue')])
+    assert.equal(h2.mcps().some(m=>m.op==='load'),false)
+    assert.match(h2.prompts()[1].text, edit ? /edited/ : /old/)
+  }
+})
+
+test('bounded journal only accepts numeric details and safe reasons; it cannot resurrect prompt data', () => {
+  const path = join(mkTemp('agy-journal-'),'journal.json')
+  const j = new ContextJournal(path)
+  for(let n=0;n<12;n++) j.add('s',{kind:'blocked',reason:'context-loss',fromTokens:n,secret:'sensitive'})
+  const h = new ContextJournal(path).snapshot().s
+  assert.equal(h.length,8)
+  assert.equal(h[0].fromTokens,4)
+  assert.doesNotMatch(readFileSync(path,'utf8'),/sensitive/)
 })

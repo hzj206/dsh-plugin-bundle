@@ -80,7 +80,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined
 }
 
-function atomicWriteJson(filePath: string, data: unknown): void {
+export function atomicWriteJson(filePath: string, data: unknown): void {
   let tmp: string | undefined
   try {
     mkdirSync(dirname(filePath), { recursive: true })

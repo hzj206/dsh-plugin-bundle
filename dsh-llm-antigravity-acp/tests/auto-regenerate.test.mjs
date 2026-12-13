@@ -287,6 +287,23 @@ test('C4b a degraded gate after a completed tool step re-answers without replayi
   assert.equal(lifecycle().filter(e => e.op === 'new').length, 1, 'the tool-result retry opens no session/new')
 })
 
+test('a second refused tool-result step cannot send only the reroll notice to a replacement session', async () => {
+  const { adapter, prompts } = makeRuntime({ plan: [
+    { gen: HEALTHY_TOOL, tool: { name: 'bash', args: { command: 'ls' } }, text: '', afterTool: { gen: DEGRADED_TOOL, tool: { name: 'read_file', args: { path: 'a' } } } },
+    { gen: DEGRADED_NO_THOUGHT, text: 'bad retry' }, { gen: HEALTHY_TEXT, text: 'completed' },
+  ] })
+  const base = [sys,user('human','TASK_CLEAR')], opts = {sessionId:'C4fresh', tools:[bash,readFile]}
+  const first = await collect(adapter.stream(argonStep(base,opts)))
+  const history = [...base, assistantFrom('a',first),tool('result',callsOf(first)[0].id,'RECEIPT_41')]
+  for (let i=0;i<2;i++) assert.equal((await failedStep(adapter.stream(argonStep(history,opts)))).error?.code,'DEGRADED_ROUTE')
+  const last = await collect(adapter.stream(argonStep(history,opts)))
+  assert.equal(textOf(last),'completed')
+  assert.match(prompts()[1].text,/HARNESS_NOTICE/)
+  assert.notEqual(prompts()[1].session,prompts()[2].session)
+  assert.match(prompts()[2].text,/TASK_CLEAR[\s\S]*RECEIPT_41/)
+  assert.doesNotMatch(prompts()[2].text,/HARNESS_NOTICE|You are DSH\./)
+})
+
 test('C5 after four automatic re-answers a degraded text answer is delivered and the session is marked degraded', { timeout: 120_000 }, async () => {
   const { adapter, prompts, runtime } = makeRuntime({
     plan: [

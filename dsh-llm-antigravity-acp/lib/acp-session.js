@@ -22,7 +22,7 @@ import { digest } from './util.js';
 export const MAIN_PURPOSE = 'main';
 /** Fresh bookkeeping for one ACP session. */
 export function freshReanswer() {
-    return { rounds: 0, key: undefined, blocks: [], blocksAreReplay: false, granted: 0, awaiting: false, freshSession: false };
+    return { rounds: 0, key: undefined, granted: 0, awaiting: false, freshSession: false };
 }
 /** Snapshot the conflict, identity, and liveness facts the permission gate reads. */
 export function permissionState(conv) {
@@ -83,7 +83,21 @@ export function historyPrefixIntact(conv, system, messages) {
         return false;
     const known = conv.knownIds;
     return known.length <= messages.length
-        && known.every((id, index) => messages[index]?.id === id);
+        && known.every((id, index) => messages[index]?.id === id)
+        && (conv.userPrefixHash === undefined || conv.userPrefixHash === userPrefixHash(messages, known.length));
+}
+/** User and checkpoint edits matter even when ids stay fixed; host-only tool pruning does not. */
+export function userPrefixHash(messages, length = messages.length) {
+    const inputs = [];
+    for (let i = 0; i < length; i++) {
+        const m = messages[i];
+        if (m?.role !== 'user')
+            continue;
+        const kind = m.source?.kind;
+        if (kind === 'user' || kind === undefined || kind === 'compact-checkpoint')
+            inputs.push([m.id, kind, m.content]);
+    }
+    return digest(inputs);
 }
 /**
  * Decide whether the request continues the live ACP session with fresh input or
@@ -239,6 +253,7 @@ export async function applyModelAndEffort(conv, proc, model, effort, port) {
         levelSwitched = await confirmConfigOption(conv, proc, sessionId, 'thought_level', effectiveEffort, conv.effort, levelOption.id, port);
     }
     conv.model = model;
+    conv.requestedEffort = effort;
     conv.effort = effectiveEffort;
     return modelSwitched || levelSwitched;
 }

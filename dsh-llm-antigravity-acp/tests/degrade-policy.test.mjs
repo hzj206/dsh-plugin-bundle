@@ -212,10 +212,10 @@ test('P6 one user turn shares one re-answer budget across its tool steps', { tim
     plan: [
       { gen: DEGRADED_NO_THOUGHT, text: '第一次。' },
       { gen: DEGRADED_NO_THOUGHT, text: '第二次。' },
-      // The tool step runs in the session the second re-answer escaped into; that
-      // turn ended on its tool call, so the result is delivered as a new prompt.
-      { gen: HEALTHY_TOOL, thought: 'Inspecting.', tool: { name: 'bash', args: { command: 'ls' } }, text: '' },
-      { gen: DEGRADED_NO_THOUGHT, text: '第三次。' },
+      // The prepared prefix now matches after a fresh reroll. The result resumes
+      // the parked prompt, so the third rejection occurs inside that prompt.
+      { gen: HEALTHY_TOOL, thought: 'Inspecting.', tool: { name: 'bash', args: { command: 'ls' } }, text: '',
+        afterTool: { gen: DEGRADED_NO_THOUGHT, text: '第三次。' } },
       { gen: DEGRADED_NO_THOUGHT, text: '第四次。' },
       { gen: DEGRADED_NO_THOUGHT, text: '第五次照样交付。' },
     ],
@@ -235,7 +235,8 @@ test('P6 one user turn shares one re-answer budget across its tool steps', { tim
   const delivered = await failedStep(stepB())
   assert.equal(delivered.error, undefined, `the fifth flagged attempt of the same user turn is delivered: ${delivered.error?.message}`)
   assert.equal(textOf(delivered.chunks), '第五次照样交付。')
-  assert.equal(prompts().length, 6, 'one prompt per attempt')
+  assert.equal(prompts().length, 5, 'a parked result does not start a duplicate prompt')
+  assert.match(prompts().at(-1).text, /inspect and report[\s\S]*two files/, 'a fresh retry includes the task and completed result')
 })
 
 const carbonStep = (messages, extra = {}) => ({

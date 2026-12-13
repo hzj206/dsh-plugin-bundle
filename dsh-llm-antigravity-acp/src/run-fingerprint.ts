@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /** Fallback plugin version when `package.json` cannot be read. */
-export const FALLBACK_PLUGIN_VERSION = '0.6.11'
+export const FALLBACK_PLUGIN_VERSION = '0.6.12'
 
 /**
  * Read the declared semver string from `<pluginRoot>/package.json`.
@@ -51,14 +51,15 @@ export function computePluginBuildDigest(): string {
 /**
  * Digest of one executable on disk without global caching.
  * @param path - absolute path of the binary.
- * @returns the first 12 hex characters of the SHA-256, or undefined when unreadable.
+ * @param full - use the complete digest for build identity; logs only use the short form.
+ * @returns SHA-256 (12 hex characters for diagnostics), or undefined when unreadable.
  */
-export function computeBinaryDigest(path: string): Promise<string | undefined> {
+export function computeBinaryDigest(path: string, full = false): Promise<string | undefined> {
   return new Promise(resolve => {
     const hash = createHash('sha256')
     const stream = createReadStream(path)
     stream.on('data', chunk => hash.update(chunk))
-    stream.on('end', () => resolve(hash.digest('hex').slice(0, 12)))
+    stream.on('end', () => resolve(hash.digest('hex').slice(0, full ? 64 : 12)))
     stream.on('error', () => resolve(undefined))
   })
 }

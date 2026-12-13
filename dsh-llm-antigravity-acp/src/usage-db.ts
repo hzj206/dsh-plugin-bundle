@@ -1,5 +1,5 @@
 /**
- * Read per-step model token usage, timing, and pre-send context estimates
+ * Read per-step model token usage, timing, context windows and checkpoints
  * written by `agy` into its local SQLite conversation store
  * (`$home/agy/conversations/<sessionId>.db`, tables `steps` and `gen_metadata`),
  * and evaluate the 5-dimensional shadow-degradation fingerprint.
@@ -15,9 +15,11 @@ type DatabaseSync = new (
   path: string,
   options?: { readOnly?: boolean; timeout?: number },
 ) => {
+  exec(sql: string): void
   prepare(sql: string): {
     get(...params: unknown[]): Record<string, unknown> | undefined
     all(...params: unknown[]): Record<string, unknown>[]
+    iterate(...params: unknown[]): Iterable<Record<string, unknown>>
   }
   close(): void
 }
@@ -61,8 +63,8 @@ export interface StepUsageSample {
   calls: number
   /** Summed usage, `totalTokens = input + cachedRead + cachedWrite + output`. */
   usage: NonNullable<AcpPromptResult['usage']>
-  /** Per-model-step billed counters (with optional provider stream duration), oldest first. */
-  steps: Array<DecodedModelUsage & { streamSeconds?: number }>
+  /** Per-step billed counters with optional stream duration and context metadata, oldest first. */
+  steps: Array<DecodedModelUsage & CwmTokens & { streamSeconds?: number }>
 }
 
 /** Aggregated model-step usage and per-step records read after a step cursor. */
@@ -81,10 +83,24 @@ export interface GenUsageBatch extends StepUsageSample {
   steps: DecodedGenMetadataRecord[]
 }
 
-/** Real-time generation billing and pre-send context estimate decoded from one `gen_metadata` row. */
+/** Real-time billing and context information decoded from one `gen_metadata` row. */
 export interface DecodedGenMetadataRecord extends DecodedStepRecord {
   /** Pre-send local context token estimate (`f1.9.10.1`). */
   cwmEstTokens?: number
+  /** Context window reported by `agy` (`f1.9.10.4`), not a configured preset. */
+  cwmMaxTokens?: number
+}
+
+type CwmTokens = Pick<DecodedGenMetadataRecord, 'cwmEstTokens' | 'cwmMaxTokens'>
+
+/** Read-only checkpoint cursor and optional observations from the session's billing history. */
+export interface ContextProbe extends CwmTokens {
+  /** Highest completed checkpoint index seen, never lower than the supplied cursor. */
+  checkpointMaxIdx: number
+  /** Completed checkpoints strictly after the supplied cursor. */
+  newCheckpoints: number
+  /** Latest billed input, including cache reads and writes, excluding output and thoughts. */
+  lastContextTokens?: number
 }
 
 /** Batch of `gen_metadata` rows read after a cursor. */
@@ -309,24 +325,23 @@ function parseSecondsAndNanos(buf: Uint8Array, requirePositiveSeconds: boolean):
   return sawAny ? seconds + nanos / 1_000_000_000 : 0
 }
 
-function parseFirstField1Varint(buf: Uint8Array): number | undefined {
-  let found: number | undefined
-  const ok = walkProtoFields(buf, (entry) => {
-    if (entry.wire !== 0 || entry.field !== 1) return 'next'
-    found = toNonNegativeCount(entry.value)
-    return 'stop'
-  })
-  return ok ? found : undefined
-}
-
-function parseChatStartCwmTokens(buf: Uint8Array): number | undefined {
-  let cwm: number | undefined
+/** Read both CWM fields in any order, without inferring a limit from the estimate. */
+function parseChatStartCwmTokens(buf: Uint8Array): CwmTokens | undefined {
+  const cwm: CwmTokens = {}
   const ok = walkProtoFields(buf, (entry) => {
     if (entry.wire !== 2 || entry.field !== 10) return 'next'
-    const first = parseFirstField1Varint(entry.bytes)
-    if (first === undefined) return 'next'
-    cwm = first
-    return 'stop'
+    const valid = walkProtoFields(entry.bytes, (token) => {
+      if (token.wire !== 0) return 'next'
+      if (token.field === 1) {
+        const estimate = toNonNegativeCount(token.value)
+        if (estimate > 0) cwm.cwmEstTokens = estimate
+      } else if (token.field === 4 && token.value >= 16_384n && token.value <= 2_097_152n) {
+        // Sanity check before conversion: accept non-preset limits (e.g. 786432), never clamp.
+        cwm.cwmMaxTokens = Number(token.value)
+      }
+      return 'next'
+    })
+    return valid ? 'next' : 'invalid'
   })
   return ok ? cwm : undefined
 }
@@ -334,7 +349,7 @@ function parseChatStartCwmTokens(buf: Uint8Array): number | undefined {
 function parseGenChatSubmessage(buf: Uint8Array): Omit<DecodedGenMetadataRecord, 'idx'> | undefined {
   let sawUsage = false
   let chatModelEnum: number | undefined
-  let cwmEstTokens: number | undefined
+  const cwm: CwmTokens = {}
   let ttftSeconds = 0
   let streamSeconds = 0
   const stats: InternalUsageDecode = {
@@ -356,8 +371,7 @@ function parseGenChatSubmessage(buf: Uint8Array): Omit<DecodedGenMetadataRecord,
       if (!parseModelUsageSubmessage(bytes, stats)) return 'invalid'
       sawUsage = true
     } else if (field === 9) {
-      const est = parseChatStartCwmTokens(bytes)
-      if (est !== undefined && est > 0) cwmEstTokens = est
+      Object.assign(cwm, parseChatStartCwmTokens(bytes))
     } else if (field === 11) {
       const dur = parseSecondsAndNanos(bytes, false)
       if (dur !== undefined) ttftSeconds = dur
@@ -368,7 +382,7 @@ function parseGenChatSubmessage(buf: Uint8Array): Omit<DecodedGenMetadataRecord,
     return 'next'
   })
   if (!ok) return undefined
-  if (!sawUsage && cwmEstTokens === undefined) return undefined
+  if (!sawUsage && cwm.cwmEstTokens === undefined && cwm.cwmMaxTokens === undefined) return undefined
   const modelEnum = stats.modelEnum ?? chatModelEnum
   return {
     inputTokens: stats.inputTokens,
@@ -378,7 +392,7 @@ function parseGenChatSubmessage(buf: Uint8Array): Omit<DecodedGenMetadataRecord,
     thoughtTokens: stats.thoughtTokens,
     textOutTokens: stats.textOutTokens,
     ...(modelEnum !== undefined ? { modelEnum } : {}),
-    ...(cwmEstTokens !== undefined ? { cwmEstTokens } : {}),
+    ...cwm,
     ttftSeconds,
     streamSeconds,
     wallSeconds: ttftSeconds + streamSeconds,
@@ -434,8 +448,8 @@ export function decodeStepMetadata(metadata: Uint8Array): Omit<DecodedStepRecord
 }
 
 /**
- * Decode real-time generation billing (`f1.4`), pre-send context estimate (`f1.9.10.1`),
- * and streaming durations (`f1.11`, `f1.12`) from a `gen_metadata.data` Protobuf blob.
+ * Decode real-time generation billing (`f1.4`), the optional context estimate and limit
+ * (`f1.9.10.1`, `f1.9.10.4`), and streaming durations (`f1.11`, `f1.12`) from `gen_metadata.data`.
  * Committed by `agy` immediately when model generation finishes, before MCP tool execution.
  * @param data - raw Protobuf bytes from `gen_metadata.data`.
  * @returns decoded generation record, or `undefined` when `f1` is absent or malformed.
@@ -606,6 +620,34 @@ export function hasGenMetadata(dbPath: string): boolean {
   return detectUsageTableSource(dbPath) === 'gen'
 }
 
+// On a resumed trajectory, a busy DB is not an empty one. Never use -1 on
+// a failed snapshot: that would mistake old bills for this prompt's first bill.
+export function usageWatermark(dbPath: string): { gen: number; steps: number } | undefined {
+  const Database = loadDatabaseSync()
+  if (!Database || !existsSync(dbPath)) return undefined
+  try {
+    const db = new Database(dbPath, { readOnly: true, timeout: 80 })
+    try {
+      db.exec('BEGIN')
+      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('gen_metadata','steps')").all().map(row => row.name)
+      if (!tables.length) return undefined
+      const gen = tables.includes('gen_metadata') ? asIndex(db.prepare('SELECT COALESCE(MAX(idx),-1) n FROM gen_metadata').get()?.n) : -1
+      const steps = tables.includes('steps') ? asIndex(db.prepare('SELECT COALESCE(MAX(idx),-1) n FROM steps WHERE step_type=15 AND status=3').get()?.n) : -1
+      db.exec('END')
+      if (gen === undefined || steps === undefined || !Number.isSafeInteger(gen) || !Number.isSafeInteger(steps)) return undefined
+      return { gen, steps }
+    } finally { db.close() }
+  } catch { return undefined }
+}
+
+function usageTableSource(db: InstanceType<DatabaseSync>): 'gen' | 'steps' | undefined {
+  const rows = db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gen_metadata', 'steps')",
+  ).all()
+  if (rows.some(row => row['name'] === 'gen_metadata')) return 'gen'
+  return rows.some(row => row['name'] === 'steps') ? 'steps' : undefined
+}
+
 /**
  * Inspect `<sessionId>.db`'s schema to decide whether per-step usage comes from
  * `gen_metadata` (`'gen'`) or legacy `steps` (`'steps'`), returning `undefined`
@@ -613,30 +655,6 @@ export function hasGenMetadata(dbPath: string): boolean {
  * @param dbPath - path to `<sessionId>.db`.
  * @returns `'gen'`, `'steps'`, or `undefined`.
  */
-/**
- * Count completed internal `STEP_TYPE_CHECKPOINT` (23, status 3) steps inside
- * one `agy` conversation DB. Used to detect silent `agy`-side context compaction
- * that never emits a DSH `compaction/summary` event.
- * @param dbPath - path to `<sessionId>.db`.
- * @returns number of completed checkpoint steps, or `0` when unavailable.
- */
-export function countCheckpointSteps(dbPath: string): number {
-  if (!existsSync(dbPath)) return 0
-  const Database = loadDatabaseSync()
-  if (Database === undefined) return 0
-  try {
-    const db = new Database(dbPath, { readOnly: true, timeout: 100 })
-    try {
-      const row = db.prepare('SELECT COUNT(*) AS count FROM steps WHERE step_type = 23 AND status = 3').get() as { count?: unknown } | undefined
-      return typeof row?.count === 'number' && Number.isFinite(row.count) && row.count >= 0 ? row.count : 0
-    } finally {
-      db.close()
-    }
-  } catch {
-    return 0
-  }
-}
-
 export function detectUsageTableSource(dbPath: string): 'gen' | 'steps' | undefined {
   if (!existsSync(dbPath)) return undefined
   const Database = loadDatabaseSync()
@@ -644,21 +662,109 @@ export function detectUsageTableSource(dbPath: string): 'gen' | 'steps' | undefi
   try {
     const db = new Database(dbPath, { readOnly: true, timeout: 100 })
     try {
-      const rows = db.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gen_metadata', 'steps')",
-      ).all() as { name?: unknown }[]
-      let hasSteps = false
-      for (const row of rows) {
-        if (row.name === 'gen_metadata') return 'gen'
-        if (row.name === 'steps') hasSteps = true
-      }
-      return hasSteps ? 'steps' : undefined
+      return usageTableSource(db)
     } finally {
       db.close()
     }
   } catch {
     return undefined
   }
+}
+
+// Cap each blob inside SQLite, before it is copied to JS. CASE (rather than WHERE)
+// keeps oversized rows inside the row budget so they cannot force an unbounded scan.
+const PROBE_BLOB_BYTES = 1_048_576
+const PROBE_GEN_ROWS = `SELECT idx, CASE WHEN typeof(data) = 'blob' AND length(data) <= ? THEN data END AS bytes
+  FROM gen_metadata`
+const PROBE_STEP_ROWS = `SELECT idx, CASE WHEN typeof(metadata) = 'blob' AND length(metadata) <= ? THEN metadata END AS bytes
+  FROM steps WHERE step_type = 15 AND status = 3`
+
+/** Restore only the latest bill's context and estimate. An older bill can supply the window, never the context. */
+function readProbeUsage(db: InstanceType<DatabaseSync>, probe: ContextProbe): void {
+  const gen = usageTableSource(db) === 'gen'
+  // Some checkpoint-only schemas have no usage column at all.
+  if (!gen && !db.prepare("SELECT 1 FROM pragma_table_info('steps') WHERE name = 'metadata'").get()) return
+  const source = gen ? PROBE_GEN_ROWS : PROBE_STEP_ROWS
+  const decode: typeof decodeGenMetadata = gen ? decodeGenMetadata : decodeStepMetadata
+  const tail = db.prepare(`${source} ORDER BY idx DESC LIMIT 8`).iterate(PROBE_BLOB_BYTES)
+  let oldestIdx: number | undefined
+  let canRestoreContext = true
+  for (const row of tail) {
+    oldestIdx = asIndex(row['idx'])
+    const bytes = asBytes(row['bytes'])
+    const bill = bytes === undefined ? undefined : decode(bytes)
+    if (bill !== undefined && billedTokenTotal(bill) === 0) continue
+    if (canRestoreContext && bill !== undefined) {
+      const context = bill.inputTokens + bill.cachedReadTokens + bill.cachedWriteTokens
+      if (context > 0 && Number.isSafeInteger(context)) probe.lastContextTokens = context
+      if (bill.cwmEstTokens !== undefined) probe.cwmEstTokens = bill.cwmEstTokens
+    }
+    // An unreadable row may itself be billed. Only a confirmed zero is safe to skip.
+    canRestoreContext = false
+    if (!gen) return
+    if (bill?.cwmMaxTokens !== undefined) {
+      probe.cwmMaxTokens = bill.cwmMaxTokens
+      return
+    }
+  }
+  // Some sessions report the limit only on startup. Do not decode the same rows twice.
+  if (!gen || oldestIdx === undefined || oldestIdx <= 0) return
+  const head = db.prepare(`${PROBE_GEN_ROWS} WHERE idx < ? ORDER BY idx ASC LIMIT 4`).iterate(PROBE_BLOB_BYTES, oldestIdx)
+  for (const row of head) {
+    const bytes = asBytes(row['bytes'])
+    if (bytes === undefined) continue
+    const bill = decodeGenMetadata(bytes)
+    if (bill?.cwmMaxTokens === undefined || billedTokenTotal(bill) === 0) continue
+    probe.cwmMaxTokens = bill.cwmMaxTokens
+    return
+  }
+}
+
+/**
+ * Observe completed `agy` checkpoints (step type 23, status 3) and optionally the
+ * latest billed context in one read-only snapshot. A pending checkpoint or a later
+ * non-checkpoint step must not advance the cursor past a delayed completion.
+ * @param dbPath - path to `<sessionId>.db`.
+ * @param afterCheckpointIdx - exclusive checkpoint cursor; omitted means start at -1.
+ * @param includeUsage - false for steps whose billing was already decoded by the caller.
+ * @returns observations, or `undefined` when SQLite or the checkpoint table is unavailable or busy.
+ */
+export function readContextProbe(dbPath: string, afterCheckpointIdx?: number, includeUsage = true): ContextProbe | undefined {
+  const cursor = afterCheckpointIdx ?? -1
+  if (!Number.isSafeInteger(cursor) || !existsSync(dbPath)) return undefined
+  const Database = loadDatabaseSync()
+  if (Database === undefined) return undefined
+  try {
+    const db = new Database(dbPath, { readOnly: true, timeout: 0 })
+    try {
+      if (includeUsage) db.exec('BEGIN')
+      const row = db.prepare(`SELECT COALESCE(MAX(idx), ?) AS maxIdx, COUNT(*) AS count
+        FROM steps WHERE step_type = 23 AND status = 3 AND idx > ?`).get(cursor, cursor)
+      const checkpointMaxIdx = asIndex(row?.['maxIdx'])
+      const newCheckpoints = asIndex(row?.['count'])
+      if (checkpointMaxIdx === undefined || newCheckpoints === undefined) return undefined
+      const probe: ContextProbe = { checkpointMaxIdx, newCheckpoints }
+      if (includeUsage) {
+        readProbeUsage(db, probe)
+        db.exec('END')
+      }
+      return probe
+    } finally {
+      db.close()
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Count all completed internal `STEP_TYPE_CHECKPOINT` steps (23, status 3).
+ * @param dbPath - path to `<sessionId>.db`.
+ * @returns the count, or `0` when unavailable for backward compatibility. Use
+ * {@link readContextProbe} for a cursor that distinguishes unavailable from empty.
+ */
+export function countCheckpointSteps(dbPath: string): number {
+  return readContextProbe(dbPath, -1, false)?.newCheckpoints ?? 0
 }
 
 /**

@@ -433,7 +433,7 @@ test('Bug #5C: lastSystemText persists across session/load so already-delivered 
   }
 })
 
-test('Bug #7: oversized mid-turn userText stays within MAX_BRIDGE_RESULT_BYTES, preserves newly added toolDelta, and queues remainder without loss', async () => {
+test('oversized mid-turn steering is delivered whole on this step, not deferred until after the model acts', async () => {
   const home = makeTmpDir('agy-u5-big-user')
   let rt
   try {
@@ -506,15 +506,21 @@ test('Bug #7: oversized mid-turn userText stays within MAX_BRIDGE_RESULT_BYTES, 
     const totalDeliveredBytes = deliveredMcpRes.result.content.reduce((s, b) => s + Buffer.byteLength(b.text ?? '', 'utf8'), 0)
     const inlineAll = deliveredMcpRes.result.content.map(b => b.text ?? '').join('')
     assert.ok(totalDeliveredBytes <= MAX_BRIDGE_RESULT_BYTES, `combined MCP response (${totalDeliveredBytes}B) must stay <= ${MAX_BRIDGE_RESULT_BYTES}B`)
-    assert.equal(inlineAll.includes('brand_new_tool'), true, 'newly added toolDelta must not be starved by large userText')
-    assert.equal(inlineAll.includes('HEAD_MARKER_'), true, 'prefix of oversized user steering must be delivered inline')
+    assert.equal(inlineAll.includes('HEAD_MARKER_'), false, 'the old worker never sees only half the instruction')
+    assert.ok(deliveredMcpRes.result.isError, 'the parked turn was explicitly abandoned')
+    assert.equal(nextPrompts.length, 2)
+    const sameStep = nextPrompts[1].map(b => b.text).join('')
+    assert.ok(sameStep.endsWith(bigUserSteering), 'the full new task must be visible before the next action')
+    assert.ok(sameStep.includes(call1.id), 'completed result survives the rebuild')
+    assert.ok([...rt.conversations.values()][0].advertisedToolNames.has('brand_new_tool'))
 
-    // Next turn receives the exact queued tail so zero user steering bytes are lost!
+    // Nothing should still be queued on the next turn.
     msgs.push({ id: 'a2', role: 'assistant', content: [{ type: 'text', text: 'done' }], source: { kind: 'model', provider: 'antigravity', model: 'gemini-4-neon' } })
     msgs.push({ id: 'u3', role: 'user', content: [{ type: 'text', text: 'next' }], source: { kind: 'user' } })
     for await (const _ of rt.stream({ model: 'gemini-4-neon', sessionId: 'dsh-u5-big', messages: msgs, tools: [echoTool, addedTool] })) {}
-    const nextPromptText = (nextPrompts[1] ?? []).map(b => b.text).join('\n')
-    assert.equal(nextPromptText.includes('_TAIL_MARKER'), true, 'remainder of oversized mid-turn user steering must be delivered on next prompt')
+    assert.equal(nextPrompts.length, 3)
+    const nextPromptText = nextPrompts[2].map(b => b.text).join('\n')
+    assert.equal(nextPromptText.includes('_TAIL_MARKER'), false, 'the previous task was already fully delivered')
   } finally {
     if (rt) await rt.dispose()
     rmSync(home, { recursive: true, force: true })

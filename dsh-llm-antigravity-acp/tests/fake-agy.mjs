@@ -153,7 +153,8 @@ function writeGenMetadataRow(sessionId, idx, meta) {
     ...encodeVarint((3n << 3n) | 0n), ...encodeVarint(meta.modelEnum ?? 1417),
     ...encodeLen(4, usage),
     ...(meta.cwmEstTokens !== undefined
-      ? encodeLen(9, encodeLen(10, [...encodeVarint((1n << 3n) | 0n), ...encodeVarint(meta.cwmEstTokens)]))
+      ? encodeLen(9, encodeLen(10, [...encodeVarint((1n << 3n) | 0n), ...encodeVarint(meta.cwmEstTokens),
+        ...(meta.cwmMaxTokens ? [32, ...encodeVarint(meta.cwmMaxTokens)] : [])]))
       : []),
     ...encodeLen(11, encodeDuration(meta.ttftSeconds ?? 8)),
     ...encodeLen(12, encodeDuration(meta.streamSeconds ?? 2)),
@@ -560,7 +561,7 @@ rl.on('line', async (line) => {
   try {
     if (method === 'initialize') {
       if (initLog) appendFileSync(initLog, `${JSON.stringify({ clientInfo: params?.clientInfo })}\n`)
-      return send({ jsonrpc: '2.0', id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } }, agentInfo: { name: 'fake-agy', version: '0.0.1' } } })
+      return send({ jsonrpc: '2.0', id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } }, agentInfo: { name: 'fake-agy', version: process.env.FAKE_AGY_VERSION || '0.0.1' } } })
     }
     if (method === 'session/new') {
       // A stuck model also opens every new session, so a request for another model must switch.

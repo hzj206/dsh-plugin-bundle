@@ -604,8 +604,8 @@ function createModelSelection(deps) {
 
 /**
  * Minimal browser half of dsh-llm-antigravity-acp:
- * 1. Compact weekly-first quota pill beside the composer model seat (strictly hidden unless
- *    an Antigravity model is active; context occupancy uses DSH's native ContextMeter).
+ * 1. Weekly quota and session-context warnings beside the composer model seat (strictly
+ *    hidden unless an Antigravity model is active; occupancy uses DSH's native ContextMeter).
  * 2. Concise Settings section for tier and connection controls.
  */
 window.__ModuleLoader__.load({
@@ -643,8 +643,10 @@ window.__ModuleLoader__.load({
       ? React.useSyncExternalStore(subscribeProvider, getProviderSnapshot)
       : activeProvider)
 
-    const isZh = () => typeof navigator !== 'undefined' && /^zh/i.test(navigator.language || '')
-    const t = (en, cn) => (isZh() ? cn : en)
+    // Respect the GUI language even when it differs from the browser preference.
+    let locale
+    const t = (en, zh) => locale?.resolveText?.({ en, zh })
+      ?? (typeof navigator !== 'undefined' && /^zh/i.test(navigator.language || '') ? zh : en)
 
     // Shared selection UI (bundle-concatenated ahead of this file by the build).
     const { Modal, Button, Tooltip } = require('@deepseek-ai/dsh-client-ui-primitives')
@@ -782,7 +784,16 @@ window.__ModuleLoader__.load({
           await new Promise((resolve) => setTimeout(resolve, 400))
         }
       }
-      const observeStatus = (promise) => promise.then((s) => { noteProvider(s); return s })
+      // A late cold-start read must not roll back the provider learned by a newer request.
+      let issued = 0
+      let published = 0
+      const observeStatus = (promise) => {
+        const id = ++issued
+        return promise.then((s) => {
+          if (s?.provider && id > published) { published = id; noteProvider(s) }
+          return s
+        })
+      }
       return {
         status: () => observeStatus(call('status')),
         /**
@@ -791,7 +802,7 @@ window.__ModuleLoader__.load({
          * the service yet costs nothing instead of parking a retry loop.
          * @returns the status, or undefined when the service is not mounted.
          */
-        statusNow: () => {
+        statusNow: async () => {
           const service = scope.get(`remote.${SERVICE}`)
           if (!service || typeof service.status !== 'function') return Promise.resolve(undefined)
           return observeStatus(Promise.resolve(service.status()).then(unwrap))
@@ -1141,6 +1152,24 @@ window.__ModuleLoader__.load({
       '.dsh-agy-pill-trigger:active{transform:scale(.97)}',
       '.dsh-agy-pill-trigger:focus-visible{outline:none;box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4f46e5))}',
       '.dsh-agy-pill-acc-chip{max-width:86px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;opacity:.8;padding-left:6px;margin-left:2px;border-left:1px solid color-mix(in srgb,currentColor 18%,transparent)}',
+      '.antigravity-quota-pill[data-agy-has-context]{max-width:100%;min-width:0;gap:4px;flex-wrap:wrap}',
+      '.dsh-agy-ctx{--agy-accent:var(--dsw-alias-state-warn-primary,currentColor)}',
+      '.dsh-agy-ctx[data-danger="true"]{--agy-accent:var(--dsw-alias-state-error-primary,currentColor)}',
+      '.dsh-agy-ctx[data-info="true"]{--agy-accent:var(--dsw-alias-state-business-primary,currentColor)}',
+      '.dsh-agy-ctx-trigger{display:inline-flex;align-items:center;gap:5px;max-width:clamp(108px,26vw,206px);min-height:26px;padding:2px 8px;border-radius:999px;border:1px solid color-mix(in srgb,var(--agy-accent) 58%,transparent);background:color-mix(in srgb,var(--agy-accent) 14%,transparent);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;font-weight:600;line-height:18px;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:pointer}',
+      '.dsh-agy-ctx-trigger>svg{color:var(--agy-accent);flex:none}',
+      '.dsh-agy-ctx-trigger>span{overflow:hidden;text-overflow:ellipsis}',
+      '.dsh-agy-ctx-trigger:hover{background:color-mix(in srgb,var(--agy-accent) 23%,transparent)}',
+      '.dsh-agy-ctx-trigger:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,currentColor);outline-offset:2px}',
+      '@media(max-width:620px){.antigravity-quota-pill[data-agy-has-context] .dsh-agy-pill-acc-chip,.antigravity-quota-pill[data-agy-has-context] .dsh-agy-pill-trigger>span[aria-hidden]{display:none!important}.dsh-agy-ctx-trigger{padding-inline:5px;max-width:clamp(106px,36vw,160px)}}',
+      '.dsh-agy-ctx-dialog{box-sizing:border-box;width:min(448px,calc(100vw - 24px));max-height:84dvh;margin:auto;padding:16px;border-radius:16px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2,Canvas);font:inherit;font-size:13px;line-height:1.55;white-space:normal;overflow-wrap:anywhere;overflow-y:auto;overscroll-behavior:contain;text-align:start}',
+      '.dsh-agy-ctx-dialog::backdrop{background:var(--dsw-alias-bg-mask-1)}',
+      '.dsh-agy-ctx-dialog header{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:15px}',
+      '.dsh-agy-ctx-dialog p{margin:8px 0}',
+      '.dsh-agy-ctx-dialog ol{list-style:none;padding:0;margin:12px 0;display:grid;gap:10px}',
+      '.dsh-agy-ctx-dialog li{border-inline-start:3px solid var(--agy-accent);padding-inline-start:10px;font-variant-numeric:tabular-nums}',
+      '.dsh-agy-ctx-dialog time,.dsh-agy-ctx-policy{font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary);white-space:normal;overflow-wrap:anywhere}',
+      '.dsh-agy-ctx-dialog time{display:block}.dsh-agy-ctx-policy{padding:8px 10px}.dsh-agy-ctx-dialog .dsh-agy-ctx-policy{padding:10px 0 0;border-top:1px solid var(--dsw-alias-border-l2)}',
       '.agy-console-dialog{transform-origin:bottom right;animation:agy-pop-in 210ms cubic-bezier(.22,1,.36,1) both}',
       '@keyframes agy-pop-in{from{opacity:0;transform:translateY(6px) scale(.97)}to{opacity:1;transform:translateY(0) scale(1)}}',
       '.agy-console-panel-in{animation:agy-tab-in 190ms cubic-bezier(.22,1,.36,1) both}',
@@ -1187,7 +1216,7 @@ window.__ModuleLoader__.load({
       '.agy-acc-select-count{flex:0 0 auto;padding:1px 5.5px;border-radius:999px;font-size:9.5px;font-weight:650;line-height:13px;font-variant-numeric:tabular-nums;background:var(--aui-subtle-hover);color:var(--aui-muted);border:.5px solid var(--aui-border)}',
       '.agy-acc-select-chev{flex:0 0 auto;width:11px;height:11px;color:var(--aui-muted);transition:transform 170ms var(--aui-ease),color 140ms ease}',
       '.agy-acc-select-trigger[aria-expanded="true"] .agy-acc-select-chev{transform:rotate(180deg);color:var(--aui-ink)}',
-      '.agy-acc-select-menu{position:absolute;top:calc(100% + 6px);left:0;z-index:25;box-sizing:border-box;min-width:max(100%,236px);max-width:min(344px,calc(100vw - 40px));max-height:224px;overflow-y:auto;padding:4px;border-radius:12px;background:var(--dsw-alias-surface-overlay,var(--dsw-alias-bg-overlay,var(--aui-surface)));border:.5px solid var(--aui-border-strong);box-shadow:0 14px 36px -8px rgba(0,0,0,.36),var(--aui-rim);display:flex;flex-direction:column;gap:2px;scrollbar-width:thin;scrollbar-color:var(--aui-border-strong) transparent;animation:agy-tab-in 140ms var(--aui-ease) both}',
+      '.agy-acc-select-menu{position:absolute;top:calc(100% + 6px);left:0;z-index:25;box-sizing:border-box;min-width:max(100%,236px);max-width:min(344px,calc(100vw - 40px));max-height:224px;overflow-y:auto;padding:4px;border-radius:12px;background:var(--dsw-alias-bg-layer-2,var(--aui-surface));border:.5px solid var(--aui-border-strong);box-shadow:0 14px 36px -8px rgba(0,0,0,.36),var(--aui-rim);display:flex;flex-direction:column;gap:2px;scrollbar-width:thin;scrollbar-color:var(--aui-border-strong) transparent;animation:agy-tab-in 140ms var(--aui-ease) both}',
       '.agy-acc-select-right .agy-acc-select-menu{left:auto;right:0;width:min(344px,calc(100vw - 40px));min-width:240px}',
       ':where(body[data-ds-dark-theme],.dark,[data-theme="dark"]) .agy-acc-select-menu{box-shadow:inset 0 1px 0 rgba(255,255,255,.10),0 16px 40px -8px rgba(0,0,0,.68)}',
       '.agy-acc-select-opt{box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:6.5px 8px;border-radius:8px;border:.5px solid transparent;background:transparent;color:var(--aui-ink);font:inherit;font-size:12px;line-height:1.35;text-align:left;cursor:pointer;transition:background 120ms ease,border-color 120ms ease}',
@@ -3774,6 +3803,165 @@ window.__ModuleLoader__.load({
       return String(sig.detail || '')
     }
 
+    const positive = (n) => Number.isSafeInteger(n) && n > 0
+    // Replay limits count bytes, not tokens or KiB. The standard 160,000 B is 160 KB.
+    const byteLabel = (n) => n % 1000 === 0 ? `${n / 1000} KB` : `${n.toLocaleString('en-US')} B`
+    const versionLabel = (v) => typeof v === 'string' && /^v?\d[\w.+-]{0,48}$/.test(v) ? `v${v.replace(/^v/, '')}` : ''
+    const forSession = (map, id) => id && map && Object.prototype.hasOwnProperty.call(map, id) ? map[id] : undefined
+
+    /** The host ring is authoritative, even when the same events also appear in legacy health. */
+    function contextHistory(status, sessionId, health) {
+      const events = forSession(status?.contextNotices, sessionId)
+      if (Array.isArray(events)) {
+        return events.slice(-8).filter((e) => ['replay', 'checkpoint', 'blocked', 'version', 'transport', 'capacity'].includes(e?.kind)).reverse()
+      }
+      const legacy = []
+      if (positive(health?.agyCompactions)) {
+        legacy.push({ ...health.lastAgyCompaction, kind: 'checkpoint', count: health.agyCompactions })
+      }
+      if (positive(health?.lastReplayTruncation?.droppedMessages)) {
+        legacy.push({ ...health.lastReplayTruncation, kind: 'replay', reason: 'budget' })
+      }
+      return legacy.sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+    }
+
+    // Most consequential first on the badge, newest first in the log. An ordinary
+    // reconnect or a skipped old thumbnail must not hide a blocked request.
+    function contextPriority(e) {
+      if (e.kind === 'blocked') return 5
+      if (e.kind === 'checkpoint') return 4
+      if (e.kind === 'replay' && (positive(e.droppedMessages) || positive(e.truncatedToolResults))) return 3
+      if (e.kind === 'capacity' || e.kind === 'version') return 2
+      return 1
+    }
+
+    function contextLabel(e, brief = false) {
+      switch (e.kind) {
+        case 'blocked': {
+          if (brief) return t('Previous request blocked', '曾拦截请求')
+          switch (e.reason) {
+            case 'too-large': return t('Blocked: the full task exceeded the limit', '已拦截：完整任务超出上限')
+            case 'incomplete-summary': return t('Blocked: a safe summary was unavailable', '已拦截：无法安全生成摘要')
+            case 'context-loss': return t('Blocked: unexpected drop in context usage', '已拦截：上下文用量异常骤降')
+            case 'no-usage': return t('Blocked: no usage data to verify a large replay', '已拦截：缺少用量数据，无法核验大段回放')
+            case 'version-change': return t('Blocked: the CLI version changed', '已拦截：CLI 版本发生变化')
+            case 'checkpoint': return t('Blocked: Antigravity compacted context internally', '已拦截：Antigravity 内部压缩了上下文')
+            default: return t('Request blocked to protect context', '为保护上下文已拦截请求')
+          }
+        }
+        case 'checkpoint':
+          if (brief) return positive(e.fromTokens) && positive(e.toTokens)
+            ? t(`Context ${tokens(e.fromTokens)}→${tokens(e.toTokens)}`, `上下文 ${tokens(e.fromTokens)}→${tokens(e.toTokens)}`)
+            : t('Context compacted', '上下文曾压缩')
+          return t('Antigravity compacted context internally', 'Antigravity 内部压缩了上下文')
+        case 'replay':
+          if (brief && positive(e.droppedMessages)) return t(`${e.droppedMessages} messages skipped`, `回放少 ${e.droppedMessages} 条`)
+          if (brief && positive(e.truncatedToolResults)) return t('Tool output cut', '工具结果截短')
+          if (e.reason === 'history-media') return t('Old images not resent', '历史图未重发')
+          return t('History replay shortened', '历史回放精简')
+        case 'capacity': return t('Smaller CLI window', 'CLI 窗口缩水')
+        case 'version': return e.reason === 'changed' ? t('CLI version changed', 'CLI 版本变更') : t('CLI unverified', 'CLI 未核验')
+        case 'transport': return e.reason === 'resume'
+          ? t('Connection interrupted; session kept', '连接瞬断，保留原会话')
+          : t('Session rebuild planned after disconnect', '断线后计划重建会话')
+      }
+    }
+
+    function contextFacts(e) {
+      const facts = []
+      if (positive(e.fromTokens) && Number.isSafeInteger(e.toTokens) && e.toTokens >= 0) {
+        facts.push(`${tokens(e.fromTokens)} → ${tokens(e.toTokens)} tokens`)
+      } else if (positive(e.toTokens)) facts.push(`${tokens(e.toTokens)} tokens`)
+      if (positive(e.count)) facts.push(t(`Compactions: ${e.count}`, `压缩 ${e.count} 次`))
+      if (positive(e.droppedMessages)) facts.push(t(`Earlier messages omitted: ${e.droppedMessages}`, `省略较早消息 ${e.droppedMessages} 条`))
+      if (positive(e.omittedHistoryImages)) facts.push(t(`Historical images omitted: ${e.omittedHistoryImages}`, `省略历史图片 ${e.omittedHistoryImages} 张`))
+      if (positive(e.truncatedToolResults)) facts.push(t(`Tool results shortened: ${e.truncatedToolResults}`, `截短工具结果 ${e.truncatedToolResults} 条`))
+      if (positive(e.reducedNotices)) facts.push(t(`Background notices shortened: ${e.reducedNotices}`, `精简后台提示 ${e.reducedNotices} 条`))
+      if (positive(e.budgetBytes)) facts.push(t(`Replay budget: ${byteLabel(e.budgetBytes)}`, `回放上限 ${byteLabel(e.budgetBytes)}`))
+      if (versionLabel(e.version)) facts.push(`CLI ${versionLabel(e.version)}`)
+      return facts.join(' · ')
+    }
+
+    // A modern host's global policy may describe a completely different account.
+    // Only old hosts without the per-session map use it in the history dialog.
+    function sessionPolicyStatus(status, sessionId, model) {
+      if (!status || !Object.prototype.hasOwnProperty.call(status, 'sessionContextPolicies')) return status
+      const policy = forSession(status.sessionContextPolicies, sessionId)
+      return model && policy?.model === model ? { contextWindow: policy.contextWindow, contextPolicy: policy } : null
+    }
+
+    function ContextPolicy({ status }) {
+      const policy = status?.contextPolicy
+      const parts = []
+      if (positive(status?.contextWindow)) parts.push(t(`Declared window: ${tokens(status.contextWindow)} tokens`, `声明窗口 ${tokens(status.contextWindow)} tokens`))
+      if (policy) {
+        if (positive(policy.observedWindow)) parts.push(t(`CLI observed: ${tokens(policy.observedWindow)} tokens`, `CLI 观测 ${tokens(policy.observedWindow)} tokens`))
+        if (versionLabel(policy.version)) parts.push(`CLI ${versionLabel(policy.version)}`)
+        parts.push(policy.mode === 'verified' ? t('Version verified for extended replay', '版本指纹已核验，允许扩展回放')
+          : policy.mode === 'standard' ? t('Standard safe replay', '标准安全回放') : t('Unverified · conservative replay', '未核验，采用保守回放'))
+        if (positive(policy.replayBytes)) parts.push(t(`Replay budget: ${byteLabel(policy.replayBytes)}`, `回放预算 ${byteLabel(policy.replayBytes)}`))
+      }
+      if (!parts.length) return null
+      return h('div', { className: 'dsh-agy-ctx-policy', 'data-agy-context-policy': policy?.mode || 'legacy' },
+        h('div', null, parts.join(' · ')),
+        t('The declared window does not guarantee usable capacity. Replay is limited in bytes.', '声明窗口不等于实际可用容量，回放另按字节限制。'))
+    }
+
+    const contextTime = (at) => Number.isFinite(Date.parse(at))
+      ? new Date(at).toLocaleString(t('en-GB', 'zh-CN'), { dateStyle: 'short', timeStyle: 'short' })
+      : t('Time unknown', '时间未知')
+
+    function ContextAlert({ history, status, onOpen }) {
+      const [open, setOpen] = React.useState(false)
+      const dialog = React.useRef(null)
+      const trigger = React.useRef(null)
+      React.useEffect(() => {
+        if (!open) return undefined
+        // A native modal uses the top layer even inside the composer's clipping
+        // context and owns keyboard focus without document-level handlers.
+        const node = dialog.current
+        node?.showModal?.()
+        return () => node?.close?.()
+      }, [open])
+      const close = () => {
+        dialog.current?.close?.()
+        setOpen(false)
+        trigger.current?.focus?.({ preventScroll: true })
+      }
+      const important = history.reduce((best, e) => contextPriority(e) > contextPriority(best) ? e : best)
+      const title = t('Session context history', '本会话上下文记录')
+      const latest = t(`Latest: ${contextTime(history[0].at)}`, `最近：${contextTime(history[0].at)}`)
+      const label = [title, contextLabel(important), contextFacts(important), contextTime(important.at), t('View details', '查看详情')].filter(Boolean).join(' · ')
+      const informational = (e) => (e.kind === 'transport' && e.reason === 'resume') || (e.kind === 'version' && e.reason === 'unverified')
+      const infoOnly = history.every(informational)
+      const needsRecovery = history.some(e => e.kind === 'blocked' || e.kind === 'checkpoint' || e.kind === 'replay')
+      return h('span', { style: { display: 'inline-flex' } },
+        h('span', { role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' },
+          h('button', { type: 'button', ref: trigger, className: 'dsh-agy-ctx dsh-agy-ctx-trigger',
+            'data-agy-context-alert': important.kind, 'data-danger': String(important.kind === 'blocked'), 'data-info': String(infoOnly),
+            title: label, 'aria-label': label, 'aria-haspopup': 'dialog', 'aria-expanded': open,
+            onClick: () => { setOpen(true); onOpen() },
+          },
+            h('svg', { 'aria-hidden': 'true', width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinejoin: 'round', strokeLinecap: 'round' },
+              h('path', { d: infoOnly ? 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 11v5m0-9v.1' : 'M12 3 1.8 21h20.4L12 3ZM12 9v5m0 3v.1' })),
+            h('span', null, contextLabel(important, true)))),
+        open ? h('dialog', { ref: dialog, role: 'dialog', 'aria-label': title, className: 'dsh-agy-ctx-dialog',
+          onCancel: (event) => { event.preventDefault(); close() } },
+          h('header', null, h('strong', null, title), h('button', { type: 'button', className: 'dsh-agy-btn dsh-agy-btn-mini', onClick: close }, t('Close', '关闭'))),
+          needsRecovery ? h('p', null, t('These Antigravity events do not mean DSH created a summary. The model may not see everything in the chat.', '这些 Antigravity 事件不代表 DSH 已生成摘要。聊天记录仍可见，模型却可能看不到全部内容。'))
+            : h('p', null, t('These connection and CLI status updates are for reference.', '以下为连接与 CLI 状态记录，仅供参考。')),
+          needsRecovery ? h('p', null, t('Restate the current task and key constraints. Reattach only the images needed now. If necessary, start a new session with the essentials.', '请重述当前任务与关键约束，只重新附上本轮需要的图片。必要时整理要点后新建会话。')) : null,
+          h('ol', null, history.map((e, i) => h('li', {
+            key: `${e.at}-${i}`, className: 'dsh-agy-ctx', 'data-agy-context-kind': e.kind, 'data-danger': String(e.kind === 'blocked'), 'data-info': String(informational(e)),
+            'data-agy-internal-compaction': e.kind === 'checkpoint' && positive(e.count) ? String(e.count) : undefined,
+            'data-agy-replay-truncation': e.kind === 'replay' && positive(e.droppedMessages) ? String(e.droppedMessages) : undefined,
+          },
+            h('strong', null, contextLabel(e)),
+            h('div', null, contextFacts(e)),
+            h('time', { dateTime: e.at }, i === 0 ? latest : contextTime(e.at))))),
+          h(ContextPolicy, { status })) : null)
+    }
+
     /** Stable id so the dialog can be labelled by its own heading. */
     const CONSOLE_ID = 'dsh-agy-console'
     const CONSOLE_TITLE_ID = `${CONSOLE_ID}-title`
@@ -3786,9 +3974,9 @@ window.__ModuleLoader__.load({
       const rootRef = React.useRef(null)
       // Closing with Escape hands focus back to the trigger instead of the page top.
       const triggerRef = React.useRef(null)
-      const [quota, setQuota] = React.useState(null)
+      const route = active ? JSON.stringify([providerId, props.sessionId, selection.model]) : null
+      const [answer, setAnswer] = React.useState(null)
       const [runtimeStatus, setRuntimeStatus] = React.useState(null)
-      const [error, setError] = React.useState(null)
       const [open, setOpen] = React.useState(false)
       const [busy, setBusy] = React.useState(false)
       const [switchingId, setSwitchingId] = React.useState(null)
@@ -3801,9 +3989,10 @@ window.__ModuleLoader__.load({
       const modelRef = React.useRef(undefined)
       modelRef.current = selection && selection.model
       const seqRef = React.useRef(0)
+      const statusSeq = React.useRef(0)
+      const generation = React.useRef(0)
       const lastActivityAtRef = React.useRef(Date.now())
       const lastRefreshAtRef = React.useRef(0)
-      const quotaCacheRef = React.useRef(Object.create(null))
       const subMenuOpenRef = React.useRef(false)
       const onAccountMenuOpenChange = React.useCallback((isOpen) => {
         subMenuOpenRef.current = isOpen === true
@@ -3815,29 +4004,28 @@ window.__ModuleLoader__.load({
       const statusAccounts = runtimeStatus && Array.isArray(runtimeStatus.accounts)
         ? runtimeStatus.accounts.filter((a) => a && typeof a === 'object')
         : []
-      const pinnedMap = runtimeStatus && runtimeStatus.pinnedSessions && typeof runtimeStatus.pinnedSessions === 'object'
-        ? runtimeStatus.pinnedSessions
-        : null
-      const sessionAccountsMap = runtimeStatus && runtimeStatus.sessionAccounts && typeof runtimeStatus.sessionAccounts === 'object'
-        ? runtimeStatus.sessionAccounts
-        : null
-      const pinnedAccountId = props.sessionId && pinnedMap && typeof pinnedMap[props.sessionId] === 'string'
-        ? pinnedMap[props.sessionId]
-        : null
-      const currentAccountId = (quota && typeof quota.accountId === 'string' && quota.accountId.length > 0)
-        ? quota.accountId
-        : pinnedAccountId
-          || (props.sessionId && sessionAccountsMap && typeof sessionAccountsMap[props.sessionId] === 'string' ? sessionAccountsMap[props.sessionId] : null)
+      const pinnedAccountId = forSession(runtimeStatus?.pinnedSessions, props.sessionId)
+      const boundAccountId = pinnedAccountId || forSession(runtimeStatus?.sessionAccounts, props.sessionId)
+      // A status-only update can move the session before its next quota read.
+      // Never attribute the old account's quota, errors or actions to the new one.
+      const scoped = answer?.route === route ? answer : null
+      const quotaId = scoped?.quota?.accountId
+      const currentAccountId = boundAccountId || quotaId || null
       const currentAccountRow = currentAccountId
         ? statusAccounts.find((a) => a.id === currentAccountId) || null
         : null
+      const staleAccount = (boundAccountId && scoped?.quota && quotaId !== boundAccountId)
+        || (quotaId && statusAccounts.length > 0 && !currentAccountRow)
+        || (scoped?.email && scoped.email !== currentAccountRow?.email)
+      const quota = staleAccount ? null : scoped?.quota
+      const error = staleAccount ? null : scoped?.error
       const isWinRuntime = runtimeStatus && runtimeStatus.platform === 'win32'
 
       const syncStatus = React.useCallback(() => {
-        if (typeof props.client.statusNow !== 'function') return
+        const id = ++statusSeq.current
         props.client.statusNow().then((s) => {
-          if (s && typeof s === 'object') setRuntimeStatus(s)
-        }).catch(() => undefined)
+          if (id === statusSeq.current && s && typeof s === 'object') setRuntimeStatus(s)
+        }).catch(() => { /* retain the last host observation */ })
       }, [props.client])
 
       // Cold-boot provider discovery: if `apply()` ran before remote connected
@@ -3845,12 +4033,7 @@ window.__ModuleLoader__.load({
       // until the host reports its authoritative provider id.
       React.useEffect(() => {
         if (active || providerResolvedFromHost || !selection || !selection.provider) return undefined
-        if (typeof props.client.statusNow !== 'function') return undefined
-        let live = true
-        props.client.statusNow().then((s) => {
-          if (live && s && typeof s === 'object') setRuntimeStatus(s)
-        }).catch(() => undefined)
-        return () => { live = false }
+        void props.client.statusNow().catch(() => undefined)
       }, [active, props.client, selection && selection.provider])
 
       const refresh = React.useCallback(async (force) => {
@@ -3867,11 +4050,8 @@ window.__ModuleLoader__.load({
           // stays stale even when it is the newest response to arrive.
           if (q && typeof q === 'object' && typeof q.model === 'string' && q.model !== model) return
           lastRefreshAtRef.current = Date.now()
-          if (q && typeof q === 'object' && q.status === 'ok' && typeof q.accountId === 'string' && q.accountId.length > 0 && model) {
-            quotaCacheRef.current[`${model}|${q.accountId}`] = q
-          }
-          setQuota(q && typeof q === 'object' ? q : null)
-          setError(q && q.status === 'error' ? q.error || null : null)
+          const email = runtimeStatusRef.current?.accounts?.find?.((a) => a?.id === q?.accountId)?.email
+          setAnswer({ route, email, quota: q, error: q?.status === 'error' ? q.error : null })
           // Re-sync status once the remote service has answered `quota`, so
           // cold-boot mounts where `statusNow()` ran before remote connected
           // still hydrate the account list and per-session pin state.
@@ -3879,65 +4059,50 @@ window.__ModuleLoader__.load({
         } catch (e) {
           if (seq !== seqRef.current || model !== modelRef.current) return
           lastRefreshAtRef.current = Date.now()
-          setError(e instanceof Error ? e.message : String(e))
+          setAnswer({ route, error: e instanceof Error ? e.message : String(e) })
         } finally {
           if (seq === seqRef.current) setBusy(false)
         }
-      }, [props.client, props.sessionId, syncStatus])
+      }, [props.client, props.sessionId, route, syncStatus])
 
       const switchSessionAccount = React.useCallback(async (targetId) => {
-        if (typeof props.client.switchAccount !== 'function' || switchingId !== null) return
-        setSwitchingId(targetId)
+        if (typeof props.client.switchAccount !== 'function' || switchingId !== null || (!targetId && !props.sessionId)) return
+        const source = generation.current
+        setSwitchingId(targetId || '__auto__')
         setSwitchError(null)
         try {
           const nextStatus = await props.client.switchAccount({
-            accountId: targetId,
+            ...(targetId ? { accountId: targetId } : { clear: true }),
             ...(props.sessionId ? { sessionId: props.sessionId } : {}),
           })
-          if (nextStatus && typeof nextStatus === 'object') setRuntimeStatus(nextStatus)
-          // Instant optimistic paint from local per-account cache when available,
-          // then use non-forced refresh so host cache / coalesced fetch answers without double-spawning CLI.
-          const cachedForTarget = modelRef.current ? quotaCacheRef.current[`${modelRef.current}|${targetId}`] : null
-          if (cachedForTarget) {
-            setQuota(cachedForTarget)
-            setError(null)
-          }
-          await refresh(false)
-        } catch (e) {
-          setSwitchError(e instanceof Error ? e.message : String(e))
-        } finally {
-          setSwitchingId(null)
-        }
-      }, [props.client, props.sessionId, switchingId, refresh])
-
-      const unpinSessionAccount = React.useCallback(async () => {
-        if (typeof props.client.switchAccount !== 'function' || !props.sessionId || switchingId !== null) return
-        setSwitchingId('__auto__')
-        setSwitchError(null)
-        try {
-          const nextStatus = await props.client.switchAccount({ sessionId: props.sessionId, clear: true })
+          if (source !== generation.current) return
+          // An account slot may have been signed in again. Never replay cached
+          // verification, suspension, or plan alerts while the new read is pending.
+          setAnswer(null)
           if (nextStatus && typeof nextStatus === 'object') setRuntimeStatus(nextStatus)
           await refresh(false)
         } catch (e) {
-          setSwitchError(e instanceof Error ? e.message : String(e))
+          if (source === generation.current) setSwitchError(e instanceof Error ? e.message : String(e))
         } finally {
-          setSwitchingId(null)
+          if (source === generation.current) setSwitchingId(null)
         }
       }, [props.client, props.sessionId, switchingId, refresh])
 
       const recheckCurrentAccount = React.useCallback(async (targetId) => {
         if (typeof props.client.recheckAccount !== 'function' || !targetId || rechecking) return
+        const source = generation.current
         setRechecking(true)
         setSwitchError(null)
         try {
           const result = await props.client.recheckAccount({ accountId: targetId })
+          if (source !== generation.current) return
           if (result && result.status && typeof result.status === 'object') setRuntimeStatus(result.status)
           // `recheckAccount` already performed a live forced refresh and populated host cache.
           await refresh(false)
         } catch (e) {
-          setSwitchError(e instanceof Error ? e.message : String(e))
+          if (source === generation.current) setSwitchError(e instanceof Error ? e.message : String(e))
         } finally {
-          setRechecking(false)
+          if (source === generation.current) setRechecking(false)
         }
       }, [props.client, rechecking, refresh])
 
@@ -3997,13 +4162,32 @@ window.__ModuleLoader__.load({
       ]
       const showUsageTab = usageSupported && tab === 'usage'
 
+      // Observe only the bound conversation's turn number, never its transcript
+      // or live chunks. A long turn gets a single early check for replay loss;
+      // completion always rechecks, even if another turn starts immediately.
       React.useEffect(() => {
-        if (!active) { setOpen(false); return undefined }
-        // A switch invalidates the previous model's windows immediately, so no
-        // other account's number can stand in for the new model while the read
-        // is in flight.
-        setQuota(null)
-        setError(null)
+        const source = props.openTurn
+        if (!active || !source) return undefined
+        let turn = source.getSnapshot()
+        let timer
+        const check = () => { if (document.visibilityState !== 'hidden') syncStatus() }
+        const unsubscribe = source.subscribe(() => {
+          const next = source.getSnapshot()
+          if (turn === next) return
+          clearTimeout(timer)
+          if (turn !== undefined) check()
+          turn = next
+          if (turn !== undefined) timer = setTimeout(check, 1800)
+        })
+        return () => { clearTimeout(timer); unsubscribe() }
+      }, [active, props.openTurn, props.sessionId, syncStatus])
+
+      React.useEffect(() => {
+        setSwitchingId(null)
+        setSwitchError(null)
+        setRechecking(false)
+        setAnswer(null)
+        if (!active) { setOpen(false); setRuntimeStatus(null); return undefined }
         lastActivityAtRef.current = Date.now()
         void refresh(false)
         // Anti-risk hygiene: never poll on a robotic 3-minute clock overnight.
@@ -4014,13 +4198,16 @@ window.__ModuleLoader__.load({
         const QUOTA_IDLE_PAUSE_MS = 10 * 60_000
         const pollIntervalMs = QUOTA_POLL_MS + Math.floor(Math.random() * 30_000)
         const markActive = () => { lastActivityAtRef.current = Date.now() }
+        let lastWake = 0
         const onWake = () => {
           if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
           const now = Date.now()
           lastActivityAtRef.current = now
+          if (now - lastWake < 1500) return // focus and visibilitychange often arrive together
+          lastWake = now
           if (lastRefreshAtRef.current > 0 && now - lastRefreshAtRef.current >= QUOTA_POLL_MS) {
             void refresh(false)
-          }
+          } else syncStatus()
         }
         const quotaTimer = setInterval(() => {
           if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
@@ -4040,6 +4227,9 @@ window.__ModuleLoader__.load({
           window.addEventListener('focus', onWake)
         }
         return () => {
+          generation.current++
+          statusSeq.current++
+          seqRef.current++
           clearInterval(quotaTimer)
           if (hasDocEvents && typeof document.removeEventListener === 'function') {
             document.removeEventListener('pointerdown', markActive)
@@ -4079,21 +4269,14 @@ window.__ModuleLoader__.load({
       const selectedModelId = String((selection && selection.model) || '')
       const isFlagship = !/orchestrator/i.test(selectedModelId)
         && /(?:argon|carbon|gemini[-\s_]*4[-\s_]*(?:neon|hydrogen))/i.test(selectedModelId)
-      const healthMap = runtimeStatus && runtimeStatus.sessionHealth && typeof runtimeStatus.sessionHealth === 'object'
-        ? runtimeStatus.sessionHealth
-        : null
-      const rawSessionHealth = props.sessionId && healthMap ? healthMap[props.sessionId] || null : null
+      const health = forSession(runtimeStatus?.sessionHealth, props.sessionId)
+      const rawSessionHealth = health?.sessionId && health.sessionId !== props.sessionId ? null : health
+      const history = contextHistory(runtimeStatus, props.sessionId, rawSessionHealth)
       const sessionHealth = isFlagship ? rawSessionHealth : null
       const isDegraded = !!(sessionHealth && sessionHealth.degraded === true)
       const interceptedCount = sessionHealth && Number(sessionHealth.interceptedSteps) > 0
         ? Number(sessionHealth.interceptedSteps)
         : 0
-      const agyCompaction = rawSessionHealth && Number(rawSessionHealth.agyCompactions) > 0
-        ? { count: Number(rawSessionHealth.agyCompactions), last: rawSessionHealth.lastAgyCompaction || null }
-        : null
-      const replayTruncation = rawSessionHealth && rawSessionHealth.lastReplayTruncation && Number(rawSessionHealth.lastReplayTruncation.droppedMessages) > 0
-        ? rawSessionHealth.lastReplayTruncation
-        : null
 
       // Windows that govern the model on screen. `null` means the payload
       // answers a different model and must not be shown at all; an unentitled
@@ -4164,9 +4347,10 @@ window.__ModuleLoader__.load({
         : pillTitle(primary, short, error, family)
       // Name the account behind the number: two signed-in plans must never look
       // like one shared quota.
-      const needsVerify = !!(quota && quota.verificationRequired === true)
-      const isTosSuspended = !!(quota && quota.tosSuspended === true)
-      const downgradeAlert = quota && quota.downgradeAlert && quota.downgradeAlert.acknowledged !== true ? quota.downgradeAlert : null
+      const accountHealth = currentAccountRow || quota
+      const needsVerify = accountHealth?.verificationRequired === true
+      const isTosSuspended = accountHealth?.tosSuspended === true
+      const downgradeAlert = accountHealth?.downgradeAlert?.acknowledged !== true ? accountHealth?.downgradeAlert : null
       const tooltipBase = !unavailable && primary && attribution.length > 0
         ? `${baseTooltip} · ${attribution}`
         : baseTooltip
@@ -4179,7 +4363,7 @@ window.__ModuleLoader__.load({
             : ''
       const tooltip = `${tooltipBase}${healthNote}${isDegraded ? t(' · May be degraded', ' · 可能降智') : ''}`
 
-      return h('span', { ref: rootRef, className: 'antigravity-quota-pill', style: { position: 'relative', display: 'inline-flex', alignItems: 'center' } },
+      return h('span', { ref: rootRef, className: 'antigravity-quota-pill', 'data-agy-has-context': history.length ? 'true' : undefined, style: { position: 'relative', display: 'inline-flex', alignItems: 'center' } },
         h('button', {
           type: 'button',
           className: 'dsh-agy-pill-trigger',
@@ -4243,6 +4427,9 @@ window.__ModuleLoader__.load({
           },
             h('span', { className: 'dsh-agy-degrade-dot', 'aria-hidden': 'true' }),
             t('Degraded', '降智')) : null),
+        history.length ? h(ContextAlert, { key: props.sessionId, history,
+          status: sessionPolicyStatus(runtimeStatus, props.sessionId, selectedModelId),
+          onOpen: () => { setOpen(false); syncStatus() } }) : null,
         open ? h('div', {
           role: 'dialog',
           className: 'agy-console-dialog',
@@ -4263,7 +4450,7 @@ window.__ModuleLoader__.load({
             padding: '13px 14px 14px',
             borderRadius: 16,
             // The host surface is opaque, so a blur pass would cost GPU for nothing.
-            background: 'var(--dsw-alias-surface-overlay, var(--dsw-alias-bg-overlay, var(--dsw-specific-menu, Canvas)))',
+            background: 'var(--dsw-alias-bg-layer-2, Canvas)',
             color: 'var(--dsw-alias-label-primary, CanvasText)',
             boxShadow: 'var(--dsw-elevation-prominent, 0 12px 36px rgba(0,0,0,.22))',
             border: '1px solid color-mix(in srgb, currentColor 12%, transparent)',
@@ -4334,7 +4521,7 @@ window.__ModuleLoader__.load({
             h('span', null, t('This account is suspended for Terms of Service violation. Switch accounts below or submit an appeal.', '当前账号因违反服务条款（ToS）已被停用，可在下方切换其他账号或提交申诉。')),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
               h('a', {
-                href: quota.tosAppealUrl || DEFAULT_TOS_APPEAL_URL,
+                href: accountHealth.tosAppealUrl || DEFAULT_TOS_APPEAL_URL,
                 target: '_blank',
                 rel: 'noreferrer',
                 className: 'dsh-agy-health-link',
@@ -4353,8 +4540,8 @@ window.__ModuleLoader__.load({
           },
             h('span', null, t('Google requires browser verification before this account can continue.', 'Google 要求先完成浏览器验证后才能继续使用此账号。')),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-              quota.verificationUrl ? h('a', {
-                href: quota.verificationUrl,
+              accountHealth.verificationUrl ? h('a', {
+                href: accountHealth.verificationUrl,
                 target: '_blank',
                 rel: 'noreferrer',
                 className: 'dsh-agy-health-link',
@@ -4457,7 +4644,7 @@ window.__ModuleLoader__.load({
                 className: 'dsh-agy-session-unpin',
                 'data-agy-session-unpin': 'true',
                 disabled: switchingId !== null,
-                onClick: () => void unpinSessionAccount(),
+                onClick: () => void switchSessionAccount(null),
               }, switchingId === '__auto__' ? '…' : t('Auto', '恢复自动')) : null),
             h('div', { className: 'dsh-agy-session-acc-list', role: 'group', 'aria-label': t('Switch session account', '切换当前会话账号') },
               ...statusAccounts.map((acc) => {
@@ -4559,34 +4746,6 @@ window.__ModuleLoader__.load({
                   `本会话已自动重答 ${interceptedCount} 次`,
                 ))
               : null,
-          agyCompaction ? h('div', {
-            role: 'status',
-            className: 'dsh-agy-popover-alert dsh-agy-popover-alert-warn',
-            'data-agy-internal-compaction': String(agyCompaction.count),
-            style: { marginTop: 9, marginBottom: 0 },
-          }, (() => {
-            const fromTok = agyCompaction.last && Number(agyCompaction.last.fromTokens) > 0 ? Math.round(Number(agyCompaction.last.fromTokens) / 1000) : 0
-            const toTok = agyCompaction.last && Number(agyCompaction.last.toTokens) > 0 ? Math.round(Number(agyCompaction.last.toTokens) / 1000) : 0
-            const range = fromTok > 0 && toTok > 0 ? ` (${fromTok}K → ${toTok}K)` : ''
-            return t(
-              `Antigravity internally compacted context ${agyCompaction.count} time(s)${range} without DSH compaction.`,
-              `Antigravity 内部已静默压缩上下文 ${agyCompaction.count} 次${range}（DSH 消息记录未压缩）。`,
-            )
-          })()) : null,
-          replayTruncation ? h('div', {
-            role: 'status',
-            className: 'dsh-agy-popover-alert dsh-agy-popover-alert-warn',
-            'data-agy-replay-truncation': String(replayTruncation.droppedMessages),
-            style: { marginTop: 9, marginBottom: 0 },
-          }, (() => {
-            const dropped = Number(replayTruncation.droppedMessages)
-            const kb = Math.max(1, Math.round(Number(replayTruncation.budgetBytes || 0) / 1024))
-            const locked = replayTruncation.unlockStatus && replayTruncation.unlockStatus !== 'unlocked'
-            return t(
-              `Session rebuild omitted ${dropped} earlier message(s) to fit the ${kb} KB replay budget${locked ? ' (256K locked)' : ''}.`,
-              `会话重建因 ${kb} KB 回放上限省略了较早的 ${dropped} 条消息${locked ? '（当前 256K 未解锁）' : ''}。`,
-            )
-          })()) : null,
           primary && error ? h('div', { role: 'status', style: { marginTop: 4, color: '#d9534f', fontSize: 11, whiteSpace: 'normal', opacity: 0.9 } }, error) : null)))
           : null)
     }
@@ -4601,9 +4760,12 @@ window.__ModuleLoader__.load({
 
     /** Context-window choices, shared by the Settings row, account editor, and composer menu row. */
     const windowOptions = (status) => {
-      const locked = !!(status && status.unlock && status.unlock.status && status.unlock.status !== 'unlocked')
+      const unlock = status?.unlock?.status
+      const auto = unlock === 'locked' ? t('Auto (256K · locked)', '自动 (256K · 未解锁)')
+        : unlock === 'unlocked' ? t('Auto (1M)', '自动 (1M)')
+          : status ? t('Auto (unverified)', '自动 (未核验)') : t('Auto', '自动')
       return [
-        { value: 0, label: locked ? t('Auto (256K · locked)', '自动 (256K · 未解锁)') : t('Auto (1M)', '自动 (1M)') },
+        { value: 0, label: auto },
         { value: 1048576, label: '1M' },
         { value: 900000, label: '900K' },
         { value: 512000, label: '512K' },
@@ -4666,7 +4828,6 @@ window.__ModuleLoader__.load({
     /** Remember the settings-bearing half of a status snapshot. */
     const rememberSettings = (status) => {
       if (!status || typeof status !== 'object') return
-      noteProvider(status)
       cachedSettings = {
         ...cachedSettings,
         ...(typeof status.provider === 'string' && status.provider.trim().length > 0 ? { provider: status.provider.trim() } : {}),
@@ -4808,16 +4969,15 @@ window.__ModuleLoader__.load({
         status && status.state === 'idle' ? null : h('span', { className: 'dsh-agy-badge' },
           h('span', { className: 'dsh-agy-dot', style: { background: stateDotColor(status && status.state) } }),
           stateText),
-        h('span', { className: 'dsh-agy-tag' }, `v${(status && status.version) || '—'}`),
-        h('span', { className: 'dsh-agy-tag' }, tokens((status && status.contextWindow) || 0)),
+        !versionLabel(status?.contextPolicy?.version) && versionLabel(status?.version)
+          ? h('span', { className: 'dsh-agy-tag' }, versionLabel(status.version)) : null,
         status && status.unlock && status.unlock.status === 'unlocked'
           ? h('span', { className: 'dsh-agy-tag', 'data-agy-unlock': 'unlocked' }, t('Unlocked', '已解锁'))
           : (status && status.unlock && status.unlock.status
             ? h('span', {
               className: 'dsh-agy-badge dsh-agy-badge-warn',
               'data-agy-unlock': status.unlock.status,
-              title: status.unlock.detail || '',
-            }, t('Locked 256K', '未解锁 256K'))
+            }, status.unlock.status === 'locked' ? t('Locked', '未解锁') : t('Unlock unverified', '解锁状态未核验'))
             : null))
       return h('section', { className: 'antigravity-settings-card' },
         h('div', { className: 'dsh-agy-header' },
@@ -4831,6 +4991,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dsh-agy-settings-body', ref: rootRef },
           status ? h('div', { className: 'dsh-agy-card' },
             h(InfoRow, { label: t('Status', '状态') }, statusBadges),
+            h(ContextPolicy, { status }),
             h(ChoiceRow, {
               label: t('Window', '上下文窗口'),
               options: windowOptions(status),
@@ -5077,12 +5238,13 @@ window.__ModuleLoader__.load({
         }
         const client = makeClient(ctx)
         ctx.effect(() => {
+          locale = ctx.get('locale')
           ensureStyles()
           // Warm the live settings once per page load so the menu rows paint
           // from the cached copy instead of waiting on a round-trip.
           let live = true
           client.statusNow().then((s) => { if (live) rememberSettings(s) }).catch(() => { /* the rows fall back to the last stored copy */ })
-          return () => { live = false }
+          return () => { live = false; locale = undefined }
         }, 'antigravity-acp: row styles and live settings')
         ctx.effect(() => ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
@@ -5103,7 +5265,11 @@ window.__ModuleLoader__.load({
             name: 'conversation.input.right',
             id: 'antigravity-acp-quota',
             order: 1001,
-            inject: (sessionId) => ({ store: scope.modelDirectories.directoryFor(sessionId).store, client, sessionId }),
+            inject: (sessionId) => {
+              let openTurn
+              try { openTurn = scope.get('uiConversation')?.binding(sessionId)?.openTurn } catch { /* binding already released */ }
+              return { store: scope.modelDirectories.directoryFor(sessionId).store, client, sessionId, openTurn }
+            },
           }, QuotaPill)), 'antigravity-acp: quota pill')
           scope.effect(() => scope.slots.inject('conversation.input.model.parameters', () => scope.slots.register({
             name: 'conversation.input.model.parameters',

@@ -7,6 +7,8 @@
  * newest user input; tool calls keep the agent-visible `mcp_dsh_` names.
  * @module dsh-llm-antigravity-acp/history
  */
+import { assertPromptBudget, planReplayText, ReplayIntegrityError } from './replay-plan.js';
+export { assertPromptBudget, ReplayIntegrityError } from './replay-plan.js';
 /** Server name under which DSH tools reach the agent; the agent prefixes tool names with `mcp_<server>_`. */
 export const MCP_SERVER_NAME = 'dsh';
 /** Agent-visible prefix of every DSH tool. */
@@ -14,34 +16,21 @@ export const AGENT_TOOL_PREFIX = `mcp_${MCP_SERVER_NAME}_`;
 /** Fallback MCP tool name for invoking any DSH tool omitted from direct declarations. */
 export const CALL_TOOL_NAME = 'dsh_call_tool';
 /**
- * Byte budget for the replayed history transcript while the context gates are
- * unlocked: about 730K tokens, inside the 1M window and the 983K checkpoint
- * budget, with room left for the system prompt, tool schemas, live input, and
- * multi-step tool output.
+ * Legacy replay default for callers that do not enable task protection. A
+ * large model context window does NOT establish a large ACP USER_INPUT limit.
  */
 export const UNLOCKED_REPLAY_BUDGET_BYTES = 2_200_000;
 /**
- * Byte budget under an unpatched `agy`, kept below its `64,000 * 3 = 192,000`
- * byte single-`USER_INPUT` truncation limit so the agent never tail-truncates
- * a replay prompt.
+ * Conservative default below the suspected 192,000-byte single-input cutoff.
+ * Neither configured trajectory capacity nor an old probe proves wire integrity.
  */
 export const LOCKED_REPLAY_BUDGET_BYTES = 160_000;
-const HISTORY_OPEN = '<dsh_history>\n';
-const HISTORY_CLOSE = '\n</dsh_history>\n\n';
-/** Upper bound of the omission notice, reserved before history is selected. */
-const OMISSION_NOTICE_RESERVE_BYTES = 128;
 /** Maximum number of non-offloaded user images re-attached inline from kept history turns. */
 const MAX_REPLAY_HISTORY_IMAGES = 8;
-/** Total base64 byte ceiling across re-attached history images (after at least the newest image fits). */
+/** Total base64 byte ceiling across all re-attached history images. */
 const MAX_REPLAY_HISTORY_IMAGE_BYTES = 12 * 1024 * 1024;
-/** User-role message source kinds injected by DSH context providers rather than typed by a human. */
-const BACKGROUND_USER_SOURCES = new Set([
-    'runtime-context',
-    'skill-catalog',
-    'tool-manager-catalog',
-    'time-context',
-    'agent-instructions',
-]);
+/** Replaceable context only. Never drop live rules, sandbox snapshots or opaque producer input as noise. */
+const REDUCIBLE_USER_SOURCES = new Set(['time-context', 'model-selection', 'skill-catalog', 'tool-manager-catalog']);
 /**
  * Live input for a rebuild whose trailing messages are all tool results (for
  * example right after compaction in the middle of a tool loop), so the agent
@@ -442,26 +431,40 @@ export function nativeBridgeSystemPrompt(rulesText, toolContracts, cwd, cloak = 
  * @returns changed paragraphs joined by blank lines, or `''` when identical.
  */
 export function diffSystemUpdate(previous, next) {
-    const nextTrimmed = next.trim();
-    const prevTrimmed = previous?.trim() ?? '';
-    if (prevTrimmed.length === 0)
-        return nextTrimmed;
-    const prevList = prevTrimmed.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
-    const nextList = nextTrimmed.length === 0 ? [] : nextTrimmed.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
-    const prevSet = new Set(prevList);
-    const nextSet = new Set(nextList);
-    const changed = nextList.filter(p => !prevSet.has(p));
-    if (changed.length > 0)
-        return changed.join('\n\n');
-    const removed = prevList.filter(p => !nextSet.has(p));
-    if (removed.length > 0)
-        return removed.map(p => `[removed from system prompt]: ${p}`).join('\n\n');
-    return '';
+    const before = systemParagraphs(previous);
+    const after = systemParagraphs(next);
+    if (!before.length)
+        return next.trim();
+    const first = before.findIndex((p, i) => after[i] !== p);
+    if (first < 0)
+        return after.slice(before.length).join('\n\n');
+    const old = before[first];
+    const replacement = after[first];
+    if (replacement && before.length === after.length && before.every((p, i) => i === first || after[i] === p)) {
+        if (MODEL_IDENTITY_PARAGRAPH_RE.test(old) && MODEL_IDENTITY_PARAGRAPH_RE.test(replacement))
+            return replacement;
+        // Preserve the compact delta for a local wording edit with an unchanged
+        // heading and unchanged neighbours. Never use this heuristic for reuse.
+        const heading = /^\S+\s+\S+\s/.exec(old)?.[0];
+        if (first > 0 && first + 1 < before.length && heading && replacement.startsWith(heading))
+            return replacement;
+    }
+    const previousSet = new Set(before);
+    const currentSet = new Set(after);
+    const removed = before.filter(p => !currentSet.has(p)).map(p => `[removed from system prompt]: ${p}`);
+    const retained = before.filter(p => currentSet.has(p));
+    const reordered = after.filter(p => previousSet.has(p));
+    if (retained.length !== reordered.length || retained.some((p, i) => p !== reordered[i])) {
+        return [...removed, '[system prompt replaced; use this order]:', ...after].join('\n\n');
+    }
+    return [...removed, ...after.filter(p => !previousSet.has(p))].join('\n\n');
 }
-/** Maximum UTF-8 byte delta allowed for an in-session incremental leading system prompt update. */
 const MAX_INCREMENTAL_SYSTEM_UPDATE_BYTES = 16_384;
-/** Single-line DSH model identity paragraph that changes whenever the user switches models in a session. */
-const MODEL_IDENTITY_PARAGRAPH_RE = /^You are a coding agent powered by the [^\n]+ model\.$/;
+const MODEL_IDENTITY_PARAGRAPH_RE = /^You are a coding agent powered by the [A-Za-z0-9][A-Za-z0-9._:+/-]{0,254} model\.$/;
+function systemParagraphs(text) {
+    const normalized = text?.trim().replace(/\r\n/g, '\n');
+    return normalized ? normalized.split(/\n{2,}/).map(p => p.trim()).filter(Boolean) : [];
+}
 /**
  * Whether a change to the leading system prompt can be delivered incrementally
  * via `<system_update>` inside the live ACP session (for example when switching
@@ -472,47 +475,41 @@ const MODEL_IDENTITY_PARAGRAPH_RE = /^You are a coding agent powered by the [^\n
  * @returns true when the update preserves the session's core system prompt.
  */
 export function canIncrementallyUpdateSystem(previous, next) {
-    const prevTrimmed = previous?.trim() ?? '';
-    const nextTrimmed = next.trim();
-    if (prevTrimmed.length === 0 || nextTrimmed.length === 0)
+    const before = previous?.trim().replace(/\r\n/g, '\n');
+    const after = next.trim().replace(/\r\n/g, '\n');
+    if (!before || !after)
         return false;
-    if (prevTrimmed === nextTrimmed)
+    if (before === after)
         return true;
-    const delta = diffSystemUpdate(prevTrimmed, nextTrimmed);
-    if (delta.length === 0)
-        return true;
-    if (utf8Bytes(delta) > MAX_INCREMENTAL_SYSTEM_UPDATE_BYTES)
-        return false;
-    const prevList = prevTrimmed.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
-    const nextList = nextTrimmed.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
-    if (prevList.length === 0 || nextList.length === 0)
-        return false;
-    if (prevList.length === 1
-        && nextList.length === 1
-        && MODEL_IDENTITY_PARAGRAPH_RE.test(prevList[0] ?? '')
-        && MODEL_IDENTITY_PARAGRAPH_RE.test(nextList[0] ?? '')) {
-        return true;
+    const prior = systemParagraphs(before);
+    const append = after.startsWith(before) ? /^[ \t]*\n\n/.exec(after.slice(before.length)) : null;
+    if (append) {
+        const suffix = after.slice(before.length + append[0].length);
+        const added = systemParagraphs(suffix);
+        return added.length > 0 && added.length <= 4 && utf8Bytes(suffix) <= MAX_INCREMENTAL_SYSTEM_UPDATE_BYTES
+            && new Set(added).size === added.length
+            && added.every(p => !prior.includes(p) && !MODEL_IDENTITY_PARAGRAPH_RE.test(p));
     }
-    const nextSet = new Set(nextList);
-    let retained = 0;
-    for (const p of prevList) {
-        if (nextSet.has(p))
-            retained++;
-    }
-    return retained * 2 >= prevList.length;
+    const updated = systemParagraphs(after);
+    const model = prior.filter(p => MODEL_IDENTITY_PARAGRAPH_RE.test(p));
+    const newModel = updated.filter(p => MODEL_IDENTITY_PARAGRAPH_RE.test(p));
+    return model.length === 1 && newModel.length === 1
+        && prior.indexOf(model[0]) === updated.indexOf(newModel[0])
+        && before.replace(model[0], newModel[0]) === after;
 }
 /**
  * Render a list of messages as transcript text.
  * @param messages - earlier conversation messages.
  * @param cloak - whether to rewrite and cloak `<system_update>` blocks.
+ * @param markHistoryImages - explicitly label user images that are references only.
  * @returns transcript lines.
  */
-export function renderTranscript(messages, cloak = false) {
+export function renderTranscript(messages, cloak = false, markHistoryImages = false) {
     const lines = [];
     for (const message of messages) {
         switch (message.role) {
             case 'user':
-                lines.push(`<user>\n${renderBlocks(message.content)}\n</user>`);
+                lines.push(`<user>\n${renderBlocks(message.content, markHistoryImages)}\n</user>`);
                 break;
             case 'assistant': {
                 const text = renderBlocks(message.content.filter(b => b.type !== 'tool-call' && b.type !== 'reasoning'));
@@ -545,7 +542,7 @@ export function renderTranscript(messages, cloak = false) {
     }
     return lines.join('\n\n');
 }
-function renderBlocks(content) {
+function renderBlocks(content, markHistoryImages = false) {
     const parts = [];
     for (const block of content) {
         switch (block.type) {
@@ -553,7 +550,7 @@ function renderBlocks(content) {
                 parts.push(block.text);
                 break;
             case 'image':
-                parts.push(`[image ${block.attachment.attachmentId}${block.offloaded === true ? ' (offloaded)' : ''}]`);
+                parts.push(`[image ${block.attachment.attachmentId}${block.offloaded === true ? ' (offloaded)' : ''}]${markHistoryImages ? ' (historical image, not attached)' : ''}`);
                 break;
             case 'file':
                 parts.push(`[file ${block.attachment.attachmentId}]`);
@@ -598,206 +595,175 @@ export async function promptBlocks(content, resolveImage) {
     }
     return blocks;
 }
-/**
- * Build the prompt that (re)creates a session: earlier history as transcript,
- * inline user images preserved from kept history turns, then the trailing
- * input messages as live content.
- *
- * The trailing input is always complete. History renders newest-first into the
- * remaining byte budget, so the most recent turns survive and only the oldest
- * messages are omitted; an omitted prefix is announced inside the block. The
- * `<dsh_history>` block is always closed before the live input. Non-offloaded
- * user images from kept history turns are resolved and attached inline after
- * `<dsh_history>` (deduplicated against live input and capped at
- * {@link MAX_REPLAY_HISTORY_IMAGES} / {@link MAX_REPLAY_HISTORY_IMAGE_BYTES}).
- * When the plan leaves no trailing input (the history ends with tool results),
- * a short continuation instruction is appended so the prompt is never empty.
- * @param history - messages before the trailing input.
- * @param input - trailing input messages sent as live content.
- * @param resolveImage - image byte resolver.
- * @param maxHistoryBytes - combined history and input byte ceiling; defaults to {@link UNLOCKED_REPLAY_BUDGET_BYTES}.
- * @param cloak - whether to rewrite and cloak `<system_update>` blocks.
- * @returns prompt blocks together with dropped-message and budget stats.
- */
-export async function replayPromptWithStats(history, input, resolveImage, maxHistoryBytes, cloak = false) {
-    const inputBlocks = input.length > 0
-        ? await inputPrompt(input, resolveImage, { cloak })
-        : [{ type: 'text', text: EMPTY_INPUT_CONTINUATION }];
-    const blocks = [];
-    const maxBytes = maxHistoryBytes ?? UNLOCKED_REPLAY_BUDGET_BYTES;
-    let droppedMessages = 0;
-    if (history.length > 0) {
-        const inputBytes = inputBlocks.reduce((total, block) => total + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0);
-        const overhead = utf8Bytes(HISTORY_OPEN) + utf8Bytes(HISTORY_CLOSE) + OMISSION_NOTICE_RESERVE_BYTES;
-        const { text, kept, dropped } = historyTranscript(history, Math.max(0, maxBytes - inputBytes - overhead), cloak);
-        droppedMessages = dropped;
-        if (text.length > 0)
-            blocks.push({ type: 'text', text });
-        if (kept.length > 0) {
-            const historyImages = await resolveHistoryImages(kept, input, resolveImage);
-            if (historyImages.length > 0) {
-                for (const img of historyImages) {
-                    blocks.push({ type: 'text', text: `[History image ${img.attachmentId}]\n` });
-                    blocks.push({ type: 'image', data: img.data, mimeType: img.mimeType });
-                }
-                blocks.push({ type: 'text', text: '\n' });
-            }
-        }
+/** Render one bounded USER_INPUT, reserving live instructions before selecting history. */
+export async function replayPromptWithStats(history, input, resolveImage, maxHistoryBytes, cloak = false, policy = {}) {
+    const budgetBytes = maxHistoryBytes ?? (policy.protectTask ? LOCKED_REPLAY_BUDGET_BYTES : UNLOCKED_REPLAY_BUDGET_BYTES);
+    assertPromptBudget([], budgetBytes);
+    const attach = policy.includeHistoryImages ?? !policy.protectTask;
+    const groups = await inputGroups(input, policy.requireComplete ? async (block) => {
+        const resolved = await resolveImage(block);
+        if (!resolved)
+            throw new ReplayIntegrityError();
+        return resolved;
+    } : resolveImage, cloak);
+    if (!input.length || (policy.protectTask && history.length && groups.every(g => g.kind === 'notice'))) {
+        groups.push({ kind: 'context', blocks: [{ type: 'text', text: EMPTY_INPUT_CONTINUATION }] });
     }
-    blocks.push(...inputBlocks);
-    return { blocks, droppedMessages, budgetBytes: maxBytes };
+    else if (!groups.length) {
+        groups.push({ kind: 'context', blocks: [{ type: 'text', text: 'Continue.' }] });
+    }
+    const rows = history.map(message => ({
+        message, kind: replayKind(message), text: renderTranscript([message], cloak, !attach),
+    }));
+    const { blocks, kept, droppedMessages, truncatedToolResults, reducedNotices } = planReplayText(rows, groups, budgetBytes, policy, truncatedToolTranscript, compactCallTranscript);
+    const spare = budgetBytes - assertPromptBudget(blocks, budgetBytes);
+    const images = await resolveHistoryImages(history, attach ? kept : [], input, resolveImage, spare);
+    if (policy.requireComplete && images.omitted)
+        throw new ReplayIntegrityError();
+    // A kept history image implies a transcript at index zero. Its label and
+    // the final newline share the same text budget as the rest of the prompt.
+    if (images.blocks.length)
+        blocks.splice(1, 0, ...images.blocks);
+    const textBytes = assertPromptBudget(blocks, budgetBytes);
+    return { blocks, droppedMessages, budgetBytes, textBytes, truncatedToolResults, omittedHistoryImages: images.omitted, reducedNotices };
 }
-export async function replayPrompt(history, input, resolveImage, maxHistoryBytes, cloak = false) {
-    return (await replayPromptWithStats(history, input, resolveImage, maxHistoryBytes, cloak)).blocks;
+export async function replayPrompt(history, input, resolveImage, maxHistoryBytes, cloak = false, policy) {
+    return (await replayPromptWithStats(history, input, resolveImage, maxHistoryBytes, cloak, policy)).blocks;
 }
-async function resolveHistoryImages(kept, input, resolveImage) {
-    const seenIds = new Set();
-    for (const message of input) {
-        if (message.role !== 'user')
-            continue;
+function inlineImageIds(messages) {
+    const ids = new Set();
+    for (const message of messages) {
         for (const block of message.content) {
-            if (block.type === 'image' && block.offloaded !== true) {
-                seenIds.add(block.attachment.attachmentId);
-            }
+            if (block.type === 'image' && !block.offloaded)
+                ids.add(block.attachment.attachmentId);
         }
     }
-    const attached = [];
+    return ids;
+}
+async function resolveHistoryImages(history, kept, input, resolveImage, remaining) {
+    const ids = inlineImageIds(history);
+    for (const live of inlineImageIds(input))
+        ids.delete(live);
+    const candidates = ids.size;
+    const blocks = [];
     let totalBytes = 0;
-    outer: for (let i = kept.length - 1; i >= 0; i--) {
+    let count = 0;
+    remaining--; // final newline after the last historical image
+    outer: for (let i = kept.length - 1; i >= 0 && ids.size; i--) {
         const message = kept[i];
-        if (message.role !== 'user')
+        if (message.role !== 'user' && message.role !== 'tool')
             continue;
         for (let j = message.content.length - 1; j >= 0; j--) {
             const block = message.content[j];
-            if (block.type !== 'image' || block.offloaded === true)
+            if (block.type !== 'image' || block.offloaded || !ids.delete(block.attachment.attachmentId))
                 continue;
-            const attachmentId = block.attachment.attachmentId;
-            if (seenIds.has(attachmentId))
+            const label = `[History image ${block.attachment.attachmentId}]\n`;
+            const cost = utf8Bytes(label);
+            if (cost > remaining)
                 continue;
-            seenIds.add(attachmentId);
             const resolved = await resolveImage(block);
             if (resolved === undefined)
                 continue;
             const bytes = utf8Bytes(resolved.data);
-            if (attached.length > 0 && totalBytes + bytes > MAX_REPLAY_HISTORY_IMAGE_BYTES)
+            if (totalBytes + bytes > MAX_REPLAY_HISTORY_IMAGE_BYTES)
                 continue;
-            attached.push({ attachmentId, data: resolved.data, mimeType: resolved.mimeType });
+            blocks.unshift({ type: 'text', text: label }, { type: 'image', data: resolved.data, mimeType: resolved.mimeType });
             totalBytes += bytes;
-            if (attached.length >= MAX_REPLAY_HISTORY_IMAGES)
+            remaining -= cost;
+            if (++count >= MAX_REPLAY_HISTORY_IMAGES)
                 break outer;
         }
     }
-    return attached.reverse();
+    if (count)
+        blocks.push({ type: 'text', text: '\n' });
+    return { blocks, omitted: candidates - count };
 }
-function historyTranscript(history, budget, cloak = false) {
-    const parts = [];
-    let used = 0;
-    let dropped = 0;
-    for (let index = history.length - 1; index >= 0; index--) {
-        const message = history[index];
-        const rendered = renderTranscript([message], cloak);
-        const separator = parts.length === 0 ? 0 : 2;
-        const bytes = utf8Bytes(rendered);
-        if (used + separator + bytes > budget) {
-            if (parts.length === 0 && message.role === 'tool' && budget > 1024) {
-                const truncated = truncatedToolTranscript(message, budget, cloak);
-                if (truncated !== undefined) {
-                    parts.unshift(truncated);
-                    dropped = index;
-                }
-                else {
-                    dropped = index + 1;
-                }
-            }
-            else {
-                dropped = index + 1;
-            }
-            break;
-        }
-        parts.unshift(rendered);
-        used += separator + bytes;
+/** Preserve call identity and outcome even when one step's arguments alone overflow the prompt. */
+function compactCallTranscript(message, results) {
+    const calls = [];
+    for (const block of message.content) {
+        if (block.type !== 'tool-call')
+            continue;
+        const error = results.get(block.id);
+        const status = error === undefined ? 'no recorded result' : error ? 'error' : 'completed';
+        calls.push({ ...block, arguments: `[arguments omitted; status: ${status}]` });
     }
-    const kept = parts.length === 0 ? [] : history.slice(dropped);
-    if (dropped > 0)
-        parts.unshift(`[Earlier ${dropped} history messages omitted to fit the context replay budget]`);
-    const text = parts.length === 0 ? '' : `${HISTORY_OPEN}${parts.join('\n\n')}${HISTORY_CLOSE}`;
-    return { text, kept, dropped };
+    return renderTranscript([{ ...message, content: calls }]);
 }
-function truncatedToolTranscript(message, budget, cloak = false) {
-    const marker = '\n[tool result truncated to fit the context replay budget]';
-    let limit = budget - utf8Bytes(marker);
-    for (let attempt = 0; attempt < 8 && limit > 0; attempt++) {
-        const content = [{ type: 'text', text: `${headWithinBytes(renderBlocks(message.content), limit)}${marker}` }];
-        const rendered = renderTranscript([{ ...message, content }], cloak);
-        const bytes = utf8Bytes(rendered);
-        if (bytes <= budget)
-            return rendered;
-        limit -= bytes - budget;
-    }
-    return undefined;
+/** Preserve both the command/result heading and the terminal diagnostic or exit status. */
+function truncatedToolTranscript(message, budget, receiptOnly = false) {
+    const render = (text) => renderTranscript([{ ...message, content: [{ type: 'text', text }] }]);
+    if (receiptOnly)
+        return render(`[result omitted; status: ${message.isError ? 'error' : 'completed'}]`);
+    const marker = '\n[tool result truncated to fit the context replay budget]\n';
+    const limit = budget - utf8Bytes(render(marker));
+    if (limit < 8)
+        return undefined; // leave room for at least one code point at each end
+    const body = renderBlocks(message.content);
+    const half = Math.floor(limit / 2);
+    const head = Buffer.from(body.slice(0, half), 'utf8');
+    const tail = Buffer.from(body.slice(half - limit), 'utf8');
+    let end = Math.min(half, head.length);
+    while (end > 0 && ((head[end] ?? 0) & 0xc0) === 0x80)
+        end--;
+    let start = Math.max(0, tail.length - (limit - half));
+    while (start < tail.length && (tail[start] & 0xc0) === 0x80)
+        start++;
+    return render(`${head.toString('utf8', 0, end)}${marker}${tail.toString('utf8', start)}`);
 }
 function utf8Bytes(text) {
     return Buffer.byteLength(text, 'utf8');
-}
-function headWithinBytes(text, maxBytes) {
-    const bytes = Buffer.from(text, 'utf8');
-    if (bytes.length <= maxBytes)
-        return text;
-    let end = Math.max(0, maxBytes);
-    while (end > 0 && (bytes[end] ?? 0) >= 0x80 && (bytes[end] ?? 0) < 0xc0)
-        end--;
-    return bytes.subarray(0, end).toString('utf8');
 }
 function isPureToolUpdateDeveloperMessage(message) {
     return message.role === 'developer'
         && message.content.length > 0
         && message.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal');
 }
-function isBackgroundInputMessage(message) {
+function replayKind(message) {
+    const source = messageSourceKind(message);
+    if (message.role === 'system')
+        return 'system';
+    if (source === 'agent-instructions')
+        return 'rules';
+    if (source === 'compact-checkpoint')
+        return 'checkpoint';
     if (message.role !== 'user')
-        return true;
-    const kind = messageSourceKind(message);
-    return kind !== undefined && BACKGROUND_USER_SOURCES.has(kind);
+        return isPureToolUpdateDeveloperMessage(message) ? 'notice' : 'context';
+    // A source-less RequestUserInput is also used for the compaction instruction.
+    if (source === 'user' || source === undefined) {
+        return message.content.some(b => b.type !== 'text' || b.text.trim().length) ? 'task' : 'context';
+    }
+    return REDUCIBLE_USER_SOURCES.has(source) ? 'notice' : 'context';
 }
-/**
- * Convert new input messages (user, developer notices) into live prompt blocks,
- * placing background context catalogs before foreground human input and separating
- * consecutive message groups with blank lines.
- * @param input - messages that arrived after the session's known history.
- * @param resolveImage - image byte resolver.
- * @param options - optional rendering controls.
- * @returns prompt blocks.
- */
-export async function inputPrompt(input, resolveImage, options) {
-    const filtered = options?.omitPureToolUpdates === true
-        ? input.filter(m => !isPureToolUpdateDeveloperMessage(m))
-        : input;
+async function inputGroups(input, resolveImage, cloak) {
     const background = [];
     const foreground = [];
-    for (const message of filtered) {
-        if (isBackgroundInputMessage(message))
-            background.push(message);
-        else
-            foreground.push(message);
-    }
-    const ordered = [...background, ...foreground];
-    const blocks = [];
-    for (const message of ordered) {
-        let group;
+    const latestCheckpoint = input.findLast(m => messageSourceKind(m) === 'compact-checkpoint');
+    for (const message of input) {
+        const sourceKind = replayKind(message);
+        const kind = sourceKind === 'checkpoint' && message !== latestCheckpoint ? 'notice' : sourceKind;
+        let blocks;
         if (message.role === 'user') {
-            group = await promptBlocks(message.content, resolveImage);
+            blocks = await promptBlocks(message.content, resolveImage);
         }
         else {
-            const text = renderTranscript([message], options?.cloak === true);
-            group = text.length > 0 ? [{ type: 'text', text }] : [];
+            const text = renderTranscript([message], cloak);
+            blocks = text.length ? [{ type: 'text', text }] : [];
         }
-        if (group.length === 0)
+        if (!blocks.length)
             continue;
-        if (blocks.length > 0)
-            blocks.push({ type: 'text', text: '\n\n' });
-        blocks.push(...group);
+        const target = kind === 'task' ? foreground : background;
+        target.push({ kind, blocks });
     }
-    if (blocks.length === 0)
-        blocks.push({ type: 'text', text: 'Continue.' });
-    return blocks;
+    return [...background, ...foreground];
+}
+/** Keep background context before human input, and guard even standalone live prompts. */
+export async function inputPrompt(input, resolveImage, options) {
+    const filtered = options?.omitPureToolUpdates === true ? input.filter(m => !isPureToolUpdateDeveloperMessage(m)) : input;
+    if (!filtered.length) {
+        const blocks = [{ type: 'text', text: 'Continue.' }];
+        assertPromptBudget(blocks, options?.maxBytes ?? LOCKED_REPLAY_BUDGET_BYTES);
+        return blocks;
+    }
+    return (await replayPromptWithStats([], filtered, resolveImage, options?.maxBytes, options?.cloak, { protectTask: true })).blocks;
 }

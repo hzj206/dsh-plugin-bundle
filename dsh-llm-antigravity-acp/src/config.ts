@@ -104,7 +104,9 @@ export interface Config {
   contextWindow: Volatile<number>
   /** Effort applied when a request carries none. */
   defaultEffort: Volatile<Effort>
-  /** Check the binary with the local context-unlock script before starting ACP, and apply it when needed. */
+  /** Optional positive compatibility list, based on a verified long-prompt test, never on semver alone. */
+  verifiedReplayProfiles: { version: string; sha256: string; maxInputBytes: number }[]
+  /** Explicit opt-in only. The normal release policy never modifies the official CLI. */
   autoPatch: boolean
   /** Context-unlock script; empty uses `~/.gemini/antigravity/tools/agy-patch.py`. */
   patchScript: string
@@ -180,7 +182,10 @@ export const Config: z<Config> = z.object({
   configVersion: maybeVolatile(z.number().step(1).min(0).default(0)),
   visibleModels: maybeVolatile(z.array(z.string()).default([])),
   defaultEffort: maybeVolatile(z.union(EFFORTS).default('high')),
-  autoPatch: z.boolean().default(true),
+  verifiedReplayProfiles: z.array(z.object({
+    version: z.string(), sha256: z.string(), maxInputBytes: z.number().step(1).min(160_000).max(2_200_000),
+  })).default([]),
+  autoPatch: z.boolean().default(false),
   patchScript: z.string().default(''),
   maxLiveSessions: z.number().step(1).min(1).max(64).default(16),
   idleSessionTtlMs: z.number().step(1).min(10_000).default(480_000),
