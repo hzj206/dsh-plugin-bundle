@@ -434,8 +434,11 @@ export function apply(ctx, config) {
         enabled: () => !disposed && runtime.engineMode() === 'bridge',
         cloak: () => runtime.promptCloak(),
         limit: config.maxHandoffSegments ?? DEFAULT_HANDOFF_SEGMENTS,
-        contextWindow: model => runtime.contextWindowFor(model),
+        bindTurn: (id, signal) => runtime.bindContextTurn(id, signal),
+        contextWindow: (model, signal) => runtime.requestContextWindow(model, signal),
         reduced: id => runtime.hasReducedBinding(id),
+        cold: (id, model) => runtime.requiresColdReplay(id, model),
+        deferPause: (id, signal, message) => runtime.deferHandoffPause(id, signal, message),
         consumeOversize: (id, signal) => runtime.consumeOversizedSummary(id, signal),
     });
     ctx.inject(['tokenMeter'], (meterCtx) => {
@@ -446,7 +449,7 @@ export function apply(ctx, config) {
             provider: config.provider,
             enabled: () => runtime.realUsageCompaction(),
             agySafeCompactionTokens: (model, sessionId) => runtime.agySafeCompactionTokensFor(model, sessionId),
-            contextWindowFor: model => model !== undefined ? runtime.contextWindowFor(model) : runtime.contextWindow(),
+            contextWindowFor: (model, id) => model !== undefined ? runtime.sessionContextWindow(model, id) : runtime.contextWindow(),
         }), 'antigravity-acp: real-usage compaction calibrator');
     });
     if (config.warmup) {

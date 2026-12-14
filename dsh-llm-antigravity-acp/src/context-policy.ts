@@ -10,6 +10,10 @@ export interface ContextPolicy {
   replayBytes: number
   version?: string
   observedWindow?: number
+  /** Display scope. A cold estimate is not a measurement. */
+  model?: string
+  accountId?: string
+  windowSource?: 'estimate' | 'bill' | 'cache'
 }
 
 export interface RunningBuild extends ContextPolicy {
@@ -49,7 +53,7 @@ export function binarySignature(binary: string): string | undefined {
 }
 
 export type ContextReason = 'budget' | 'history-media' | 'internal' | 'too-large' | 'incomplete-summary' | 'context-loss'
-  | 'no-usage' | 'version-change' | 'checkpoint' | 'observed-window' | 'resume' | 'rebuild' | 'changed' | 'unverified'
+  | 'no-usage' | 'version-change' | 'checkpoint' | 'observed-window' | 'resume' | 'rebuild' | 'changed' | 'unverified' | 'build-mismatch' | 'missing-proof'
 export interface ContextNotice {
   kind: 'replay' | 'checkpoint' | 'blocked' | 'version' | 'transport' | 'capacity'
   at: string
@@ -67,7 +71,7 @@ export interface ContextNotice {
 
 const validKinds = new Set(['replay', 'checkpoint', 'blocked', 'version', 'transport', 'capacity'])
 const validReasons = new Set(['budget', 'history-media', 'internal', 'too-large', 'incomplete-summary', 'context-loss',
-  'no-usage', 'version-change', 'checkpoint', 'observed-window', 'resume', 'rebuild', 'changed', 'unverified'])
+  'no-usage', 'version-change', 'checkpoint', 'observed-window', 'resume', 'rebuild', 'changed', 'unverified', 'build-mismatch', 'missing-proof'])
 
 function cleanNotice(value: unknown): ContextNotice | undefined {
   if (!value || typeof value !== 'object') return undefined

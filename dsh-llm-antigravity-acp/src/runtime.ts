@@ -59,6 +59,7 @@ import { computeBinaryDigest, RunFingerprintCache } from './run-fingerprint.ts'
 import { binarySignature, ContextJournal, contextLoss, runningBuild, type RunningBuild, type ContextPolicy, type ContextNotice, type ContextReason } from './context-policy.ts'
 import { SessionStore } from './session-store.ts'
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel, type AccountSlot } from './slots.ts'
+import { WindowObservations, validWindow, windowBinary, windowOwner } from './window-observations.ts'
 import {
   answerPermission as decidePermission, boundBridgeContent, consumeToolDelta, filterToolsForEngineMode,
   MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, resolveActiveToolSchemas, toBridgeTools,
@@ -321,6 +322,11 @@ export class AntigravityRuntime implements AccountAdmin {
   private readonly builds = new WeakMap<AcpProcess, RunningBuild>()
   private readonly preflightMutex = new KeyedMutex()
   private readonly journal: ContextJournal
+  private readonly windows: WindowObservations
+  private readonly turnSessions = new WeakMap<AbortSignal, string | null>()
+  private readonly handoffPauses = new WeakMap<AbortSignal, { id: string; message: string }>()
+  private lastMain: { slot: AccountSlot; model: string } | undefined
+  private readonly initialWindows: Promise<void>
   /** Scope a pre-step summary sizing failure to its exact turn, never to an account. */
   private readonly oversizedSummaries = new WeakMap<AbortSignal, string>()
   private readonly demotedBuilds = new Set<string>()
@@ -357,6 +363,7 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     this.sessions = new SessionStore(join(this.primaryHome, 'session-index.json'))
     this.journal = new ContextJournal(join(this.primaryHome, 'context-notices.json'))
+    this.windows = new WindowObservations(join(this.primaryHome, 'context-windows.json'))
     this.catalog = new ModelCatalog(join(this.primaryHome, 'catalog.json'))
     this.catalog.applyVisibility(this.providerVisible())
     this.bridge = new McpBridge({
@@ -406,7 +413,9 @@ export class AntigravityRuntime implements AccountAdmin {
         this.acceptedQuota.set(slot, persistedSnap)
       }
     }
-    void this.refreshAccountEmails()
+    // Reuse the normal local identity pass. A missing cache costs no CLI
+    // invocation, file digest, model request, or startup wait on the hot path.
+    this.initialWindows = this.refreshAccountEmails().then(() => this.restoreColdWindows()).catch(() => undefined)
     this.sweeper = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS)
     this.sweeper.unref?.()
   }
@@ -507,6 +516,95 @@ export class AntigravityRuntime implements AccountAdmin {
     return this.overrides.contextWindow ?? current(this.host.config.contextWindow)
   }
 
+  private windowOwner(slot: AccountSlot): string | undefined {
+    return windowOwner(slot.layout.id, slot.layout.geminiDir, slot.email, this.engineMode())
+  }
+
+  private clearWindows(slot: AccountSlot, forget = false): void {
+    if (forget) this.windows.forget(this.windowOwner(slot))
+    slot.windowProof.clear()
+    slot.observedWindows.clear()
+    if (this.lastMain?.slot === slot) this.lastMain = undefined
+  }
+
+  private observation(slot: AccountSlot, model: string): number | undefined {
+    const proof = slot.windowProof.get(model)
+    if (proof && (!this.windows.fresh(proof.at) || binarySignature(proof.binary) !== proof.signature)) {
+      slot.observedWindows.delete(model)
+      slot.windowProof.delete(model)
+      return undefined
+    }
+    return slot.observedWindows.get(model)
+  }
+
+  /** No CLI launch. Verify both file revision and full binary digest before
+   * publishing recent observations, then check the handshake again at start. */
+  private async restoreColdWindows(): Promise<void> {
+    if (this.disposed || this.windows.empty) return
+    const pending = [...this.slots.values()].filter(s => {
+      const owner = this.windowOwner(s)
+      return s.layout.enabled && owner && this.windows.has(owner)
+    })
+    if (!pending.length) return
+    const path = resolveAgyBinary(this.host.config.command)
+    const signature = binarySignature(path)
+    const fingerprint = windowBinary(signature, await computeBinaryDigest(path, true))
+    if (!signature || !fingerprint || this.disposed || binarySignature(path) !== signature) return
+    let restored = false
+    for (const slot of pending) {
+      if (slot.process || slot.starting || slot.preflight || this.slots.get(slot.layout.id) !== slot || !slot.layout.enabled) continue
+      restored = this.restoreWindows(slot, path, signature, fingerprint) || restored
+    }
+    if (restored) this.notifyModelsChanged()
+  }
+
+  private restoreWindows(slot: AccountSlot, path: string, signature: string, fingerprint: string, buildId?: string): boolean {
+    const owner = this.windowOwner(slot)
+    if (!owner) return false
+    const rows = this.windows.read(owner, fingerprint, buildId)
+    for (const row of rows) {
+      slot.observedWindows.set(row.model, row.tokens)
+      slot.windowProof.set(row.model, { at: row.at, cached: true, binary: path, signature })
+    }
+    return rows.length > 0
+  }
+
+  private recordWindow(slot: AccountSlot, model: string, tokens: number): void {
+    const build = slot.process && this.builds.get(slot.process)
+    if (!build || binarySignature(build.binary) !== build.signature) return
+    const at = Date.now()
+    slot.observedWindows.set(model, tokens)
+    slot.windowProof.set(model, { at, cached: false, binary: build.binary, signature: build.signature })
+    const owner = this.windowOwner(slot)
+    const key = windowBinary(build.signature, slot.preflight?.sha256)
+    if (owner && key && build.id.endsWith(`:${slot.preflight?.sha256}`)) this.windows.remember(owner, key, build.id, model, tokens, at)
+  }
+
+  /** The adapter gets a signal, not a session id. DSH passes the same signal
+   * to pre-step and prepareCall. Never select a session via lastAccount. */
+  async bindContextTurn(id: string, signal: AbortSignal): Promise<void> {
+    if (!id || signal.aborted) return
+    const prior = this.turnSessions.get(signal)
+    this.turnSessions.set(signal, prior === undefined || prior === id ? id : null)
+    if (!this.windows.empty) await this.initialWindows
+  }
+
+  requestContextWindow(model: string, signal?: AbortSignal): number {
+    const id = signal && !signal.aborted && this.turnSessions.get(signal)
+    return this.sessionContextWindow(model, id || undefined)
+  }
+
+  sessionContextWindow(model: string, id?: string): number {
+    if (!id) return this.contextWindowFor(model)
+    const bound = this.sessionAccount(id)
+    const live = this.conversations.get(`${id}|${MAIN_PURPOSE}`)?.accountId
+    const selected = [bound, live, this.activeAccountId].find(key => key && this.slotCanServeModel(key, model))
+    const slot = selected && this.slots.get(selected)
+    if (!slot) return this.contextWindowFor(model)
+    const declared = this.contextWindowFor(model, slot.layout.id)
+    return this.observation(slot, model) !== undefined || slot.preflight ? declared : Math.min(declared, LOCKED_CONTEXT_WINDOW)
+  }
+
   /**
    * Declared context window of every family.
    * @returns tokens.
@@ -540,7 +638,7 @@ export class AntigravityRuntime implements AccountAdmin {
       cap = Math.min(cap, layout.contextWindow || fallback)
       const slot = this.slots.get(layout.id)
       if (!slot) continue
-      const observation = slot.observedWindows.get(model)
+      const observation = this.observation(slot, model)
       if (observation !== undefined) measured = Math.min(measured ?? fallback, observation)
       else estimated = Math.min(estimated, this.slotWindow(slot, model))
     }
@@ -551,12 +649,13 @@ export class AntigravityRuntime implements AccountAdmin {
     const configured = this.configuredContextWindow()
     if (model.startsWith('gpt-oss')) return Math.min(configured || GPT_OSS_CONTEXT_WINDOW, GPT_OSS_CONTEXT_WINDOW)
     const discovered = this.catalog.maxTokensFor(model)
-    const declared = configured || (this.primaryPreflight() ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW)
+    const declared = configured || (this.primaryPreflight() || [...this.slots.values()].some(s => s.layout.enabled && this.observation(s, model))
+      ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW)
     return Math.min(declared, UNLOCKED_CONTEXT_WINDOW, discovered && discovered > 0 ? discovered : UNLOCKED_CONTEXT_WINDOW)
   }
 
   private slotWindow(slot: AccountSlot, model?: string): number {
-    const observed = model ? slot.observedWindows.get(model) : undefined
+    const observed = model ? this.observation(slot, model) : undefined
     if (observed !== undefined) return observed
     if (!slot.preflight) return UNLOCKED_CONTEXT_WINDOW // cold: no evidence for this account yet
     return slot.preflight.unlock.status === 'unlocked' ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW
@@ -571,10 +670,10 @@ export class AntigravityRuntime implements AccountAdmin {
     const candidates = [...this.slots.values()].filter(s => s.layout.enabled && (!model || this.servesModel(s.layout.id, model)))
     const selected = candidates.find(s => s.layout.id === bound)
     const slots = selected ? [selected] : candidates
-    if (!slots.some(s => s.preflight !== undefined)) return undefined
+    if (!slots.some(s => s.preflight !== undefined || (model && this.observation(s, model)))) return undefined
     const declared = model ? this.contextWindowFor(model, selected?.layout.id) : this.contextWindow()
     return Math.min(Math.floor(declared * 0.8), ...slots.map(s => {
-      const observed = model ? s.observedWindows.get(model) : undefined
+      const observed = model ? this.observation(s, model) : undefined
       if (observed !== undefined) return Math.floor(observed * 0.8)
       return s.preflight?.unlock.status === 'unlocked' ? 740_000 : 200_000
     }))
@@ -772,6 +871,7 @@ export class AntigravityRuntime implements AccountAdmin {
       }
     }
     for (const slot of this.slots.values()) {
+      this.clearWindows(slot)
       if (slot.process !== undefined || slot.starting !== undefined || (slot.engineMode !== undefined && slot.engineMode !== nextMode)) {
         this.stopSlotProcess(slot, 'Antigravity engine mode changed; restarting ACP front.')
       }
@@ -827,6 +927,7 @@ export class AntigravityRuntime implements AccountAdmin {
         if (conv.accountId !== id) continue
         conv.accountId = undefined
       }
+      this.clearWindows(slot, true)
       this.slots.delete(id)
       this.sessions.forgetAccount(id)
       this.quota.clearAccount(id)
@@ -849,6 +950,7 @@ export class AntigravityRuntime implements AccountAdmin {
       }
       if (slot.layout.system !== layout.system || slot.layout.geminiDir !== layout.geminiDir || slot.layout.homeDir !== layout.homeDir) {
         this.cancelLogin(layout.id)
+        this.clearWindows(slot, true)
         this.stopSlotProcess(slot, 'Account directory changed; rebuilding from the DSH history.')
         this.quota.clearAccount(layout.id)
         this.pool.clear(layout.id)
@@ -860,6 +962,7 @@ export class AntigravityRuntime implements AccountAdmin {
       const disabled = slot.layout.enabled && !layout.enabled
       const changed = rebaseSlot(slot, layout, this.platform)
       if (changed || disabled) {
+        this.clearWindows(slot, true)
         this.quota.clearAccount(layout.id)
         this.stopSlotProcess(slot, disabled ? 'Account disabled.' : 'Account environment changed; restarting ACP front.')
       }
@@ -886,7 +989,12 @@ export class AntigravityRuntime implements AccountAdmin {
   private refreshIdentityBoundary(slot: AccountSlot, email?: string, previous?: string): void {
     const id = slot.layout.id
     const before = previous ?? slot.email ?? this.health.get(id)?.email
-    if (!email || !before || before.trim().toLowerCase() === email.trim().toLowerCase()) return
+    if (!email) {
+      if (slot.email) this.clearWindows(slot)
+      return
+    }
+    if (!before || before.trim().toLowerCase() === email.trim().toLowerCase()) return
+    this.clearWindows(slot, true)
     this.stopSlotProcess(slot, 'The account identity changed. Rebuilding from the DSH history.')
     this.sessions.forgetAccount(id)
     this.health.delete(id)
@@ -1170,15 +1278,33 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   private contextPolicy(): ContextPolicy {
-    const id = this.lastAccount ?? this.activeAccountId
+    // A concurrent summary or another account's startup can change lastAccount
+    // and lastTurn independently. Never pair their unrelated observations.
+    let selected = this.lastMain
+    if (!selected?.slot.layout.enabled || this.slots.get(selected.slot.layout.id) !== selected.slot) {
+      selected = undefined
+      let newest = 0
+      for (const slot of this.slots.values()) {
+        if (!slot.layout.enabled) continue
+        for (const [model, proof] of slot.windowProof) {
+          if (proof.at > newest && this.servesModel(slot.layout.id, model) && this.observation(slot, model)) {
+            selected = { slot, model }
+            newest = proof.at
+          }
+        }
+      }
+    }
+    const id = selected?.slot.layout.id ?? this.lastAccount ?? this.activeAccountId
     const slot = id ? this.slots.get(id) : undefined
     const build = slot?.process ? this.builds.get(slot.process) : undefined
-    const observed = this.lastTurn?.model ? slot?.observedWindows.get(this.lastTurn.model) : undefined
-    const version = build?.version ?? this.primaryPreflight()?.version
+    const observed = selected ? this.observation(selected.slot, selected.model) : undefined
+    const version = build?.version ?? (selected ? selected.slot.preflight?.version : this.primaryPreflight()?.version)
     const current = build && binarySignature(build.binary) === build.signature && !this.demotedBuilds.has(build.id)
     return {
       mode: current ? build.mode : 'unverified',
       replayBytes: current ? build.replayBytes : LOCKED_REPLAY_BUDGET_BYTES,
+      ...(selected ? { model: selected.model, accountId: selected.slot.layout.id } : {}),
+      windowSource: observed && selected ? (selected.slot.windowProof.get(selected.model)?.cached ? 'cache' : 'bill') : 'estimate',
       ...(version ? { version } : {}), ...(observed ? { observedWindow: observed } : {}),
     }
   }
@@ -1207,17 +1333,21 @@ export class AntigravityRuntime implements AccountAdmin {
    * @returns the status snapshot.
    */
   status(): RuntimeStatus {
-    const preflight = this.primaryPreflight()
+    const contextPolicy = this.contextPolicy()
+    const preflight = contextPolicy.accountId ? this.slots.get(contextPolicy.accountId)?.preflight : this.primaryPreflight()
     const sessionHealth = this.collectSessionHealth()
     const sessionContextPolicies: NonNullable<RuntimeStatus['sessionContextPolicies']> = Object.create(null)
     for (const conv of this.conversations.values()) {
       if (conv.purpose !== MAIN_PURPOSE || !conv.dshSessionId || !conv.process || !conv.sessionId || !conv.model) continue
       const build = this.builds.get(conv.process)
       if (!build) continue
-      const observedWindow = conv.accountId ? this.slots.get(conv.accountId)?.observedWindows.get(conv.model) : undefined
+      const slot = conv.accountId ? this.slots.get(conv.accountId) : undefined
+      const observedWindow = slot && this.observation(slot, conv.model)
       const current = build.signature === binarySignature(build.binary) && !this.demotedBuilds.has(build.id)
       sessionContextPolicies[conv.dshSessionId] = {
         model: conv.model, contextWindow: this.contextWindowFor(conv.model, conv.accountId),
+        ...(conv.accountId ? { accountId: conv.accountId } : {}),
+        windowSource: observedWindow ? (slot?.windowProof.get(conv.model)?.cached ? 'cache' : 'bill') : 'estimate',
         mode: !current ? 'unverified' : conv.engineMode === 'native' && build.mode === 'verified' ? 'standard' : build.mode,
         replayBytes: current ? this.promptBudget(conv, conv.process) : LOCKED_REPLAY_BUDGET_BYTES,
         ...(build.version ? { version: build.version } : {}), ...(observedWindow ? { observedWindow } : {}),
@@ -1237,7 +1367,7 @@ export class AntigravityRuntime implements AccountAdmin {
         home: preflight.home,
         unlock: preflight.unlock,
       } : {},
-      contextWindow: this.contextWindow(),
+      contextWindow: contextPolicy.model ? this.contextWindowFor(contextPolicy.model, contextPolicy.accountId) : this.contextWindow(),
       configuredContextWindow: this.configuredContextWindow(),
       defaultEffort: this.defaultEffort(),
       longDecodeContinuations: this.longDecodeContinuations(),
@@ -1262,7 +1392,7 @@ export class AntigravityRuntime implements AccountAdmin {
       ...this.lastAccount !== undefined ? { lastAccount: this.lastAccount } : {},
       ...this.lastTurn !== undefined ? { lastTurn: this.lastTurn } : {},
       ...Object.keys(sessionHealth).length > 0 ? { sessionHealth } : {},
-      contextPolicy: this.contextPolicy(), contextNotices: this.journal.snapshot(), sessionContextPolicies,
+      contextPolicy, contextNotices: this.journal.snapshot(), sessionContextPolicies,
     }
   }
 
@@ -1744,7 +1874,7 @@ export class AntigravityRuntime implements AccountAdmin {
       }
       slot.process = undefined
       slot.preflight = undefined
-      slot.observedWindows.clear()
+      this.clearWindows(slot, true)
       void front.stop()
       if (currentConv) this.notice(currentConv, { kind: 'version', reason: 'changed' })
     }
@@ -1960,6 +2090,28 @@ export class AntigravityRuntime implements AccountAdmin {
       || this.sessions.get(id)?.replayReduced === true
   }
 
+  /** Only pre-plan an unavoidable cold replay. In particular a valid on-disk
+   * binding, a parked turn, or a possible verified large-input worker must
+   * get a chance to resume before any extra model-backed transactions. */
+  requiresColdReplay(id: string, model: string): boolean {
+    if (this.engineMode() !== 'bridge' || this.host.config.verifiedReplayProfiles?.length) return false
+    const conv = this.conversations.get(`${id}|${MAIN_PURPOSE}`)
+    if (conv?.opening || conv?.turn || (conv?.sessionId && !conv.dirty && conv.process?.alive)) return false
+    if (!this.pool.list().some(layout => layout.enabled && this.slotCanServeModel(layout.id, model))) return false
+    const binding = this.sessions.get(id)
+    if (!binding || !binding.buildId || !binding.userPrefixHash || binding.replayReduced || binding.engineMode === 'native') return true
+    const pinned = this.sessionAccountPins.get(id)?.accountId
+    if (pinned && pinned !== binding.accountId && this.slotCanServeModel(pinned, model)) return true
+    const worker = this.slots.get(binding.accountId)?.process
+    return !!(worker && this.builds.get(worker)?.id !== binding.buildId)
+  }
+
+  deferHandoffPause(id: string, signal: AbortSignal, message: string): boolean {
+    if (signal.aborted || this.turnSessions.get(signal) !== id) return false
+    this.handoffPauses.set(signal, { id, message })
+    return true
+  }
+
   consumeOversizedSummary(id: string, signal: AbortSignal): boolean {
     return this.oversizedSummaries.get(signal) === id && this.oversizedSummaries.delete(signal)
   }
@@ -1999,6 +2151,12 @@ export class AntigravityRuntime implements AccountAdmin {
     if (options.signal?.aborted === true) {
       yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Request aborted', code: 'ABORTED' } } }
       return
+    }
+    // DSH has now committed the input. Do not initialize ACP, touch a live
+    // trajectory, or admit a tool just to report a one-turn budget stop.
+    const pause = options.signal && this.handoffPauses.get(options.signal)
+    if (pause && pause.id === options.sessionId && (!options.purpose || options.purpose === MAIN_PURPOSE)) {
+      throw handoffError(`${pause.message}本次输入已留在 DSH，无需重复粘贴。`)
     }
     // An empty account list is a configuration the user can repair in one step
     // from the settings page, so it reports as a sign-in failure instead of
@@ -2494,7 +2652,8 @@ export class AntigravityRuntime implements AccountAdmin {
     // Pre-0.6.12 bindings did not record which serializer wrote the trajectory.
     // An old, real DB must not silently be reopened by an unverified new CLI.
     if (!persisted.buildId || persisted.buildId !== current?.id || !persisted.userPrefixHash) {
-      this.notice(conv, { kind: 'version', reason: 'changed', ...(current?.version ? { version: current.version } : {}) })
+      this.notice(conv, { kind: 'version', reason: persisted.buildId && current && persisted.buildId !== current.id ? 'build-mismatch' : 'missing-proof',
+        ...(current?.version ? { version: current.version } : {}) })
       this.sessions.forget(dshId)
       return false
     }
@@ -2817,6 +2976,16 @@ export class AntigravityRuntime implements AccountAdmin {
       }
       const build = runningBuild(preflight, preflight.signature, preflight.sha256, proc.initializeResult, this.host.config.verifiedReplayProfiles)
       this.builds.set(proc, build)
+      // A different ACP handshake must invalidate a cold hint even when
+      // the on-disk CLI is byte-identical (e.g. updated server component).
+      const fingerprint = windowBinary(build.signature, preflight.sha256)
+      const hadWindows = slot.observedWindows.size > 0
+      this.clearWindows(slot)
+      const restored = fingerprint && this.restoreWindows(slot, build.binary, build.signature, fingerprint, build.id)
+      // Once contradicted by a live handshake, the hint must not reappear on
+      // the next cold boot if this worker closes before it receives any bill.
+      if (fingerprint && !restored) this.windows.forget(this.windowOwner(slot))
+      if (hadWindows || restored) this.notifyModelsChanged()
       this.host.log.info(
         `antigravity-acp: [${slot.layout.id}] run plugin=${this.fingerprints.pluginDigest()} agy=${preflight.version} sha256:${preflight.sha256?.slice(0, 12) ?? 'unknown'} engineMode=${engineMode} degradeAction=${this.degradeAction()} promptCloak=${String(this.effectivePromptCloak(engineMode))} cliOnlyQuota=${String(this.cliOnlyQuota())} argv=${JSON.stringify(argv.slice(1))} replay=${build.mode}`,
       )
@@ -2868,7 +3037,7 @@ export class AntigravityRuntime implements AccountAdmin {
           || s.preflight.version !== version || s.preflight.sha256 !== sha256)) {
           s.preflight = undefined
           s.preflightBinarySig = undefined
-          s.observedWindows.clear()
+          this.clearWindows(s, true)
         }
       }
       return { version, unlock, signature, ...(sha256 ? { sha256 } : {}) }
@@ -2926,6 +3095,10 @@ export class AntigravityRuntime implements AccountAdmin {
       }
       slot.preflight = result
       slot.preflightBinarySig = facts.signature
+      const fingerprint = windowBinary(facts.signature, facts.sha256)
+      if (!slot.process && fingerprint && facts.signature) {
+        this.restoreWindows(slot, binary, facts.signature, fingerprint)
+      }
       this.notifyModelsChanged()
       return result
     })().finally(() => { if (slot.preflightPromise === pending) slot.preflightPromise = undefined })
@@ -3384,11 +3557,14 @@ export class AntigravityRuntime implements AccountAdmin {
       const actual = total(step)
       if (!(actual > 0)) continue
       const limit = step.cwmMaxTokens
-      if (limit && slot.process === conv.process && slot.observedWindows.get(model) !== limit) {
-        const previous = slot.observedWindows.get(model) ?? (this.configuredContextWindow() || this.slotWindow(slot, model))
-        slot.observedWindows.set(model, limit)
-        if (limit < previous) this.notice(conv, { kind: 'capacity', reason: 'observed-window', fromTokens: previous, toTokens: limit })
-        this.notifyModelsChanged()
+      if (limit && validWindow(limit) && slot.process === conv.process) {
+        const observed = this.observation(slot, model)
+        const previous = observed ?? (this.configuredContextWindow() || this.slotWindow(slot, model))
+        this.recordWindow(slot, model, limit)
+        if (limit !== observed && this.observation(slot, model) === limit) {
+          if (limit < previous) this.notice(conv, { kind: 'capacity', reason: 'observed-window', fromTokens: previous, toTokens: limit })
+          this.notifyModelsChanged()
+        }
       }
       const pending = conv.pendingVerification
       const previous = pending?.previousTokens ?? conv.lastReportedContextTokens
@@ -3522,6 +3698,7 @@ export class AntigravityRuntime implements AccountAdmin {
           if (conv.sessionId !== undefined) proc.cancel(conv.sessionId)
         },
         recordUsage: (usage, steps) => {
+          if (conv.purpose === MAIN_PURPOSE && conv.process === slot.process) this.lastMain = { slot, model: options.model }
           this.lastTurn = { model: options.model, effort, steps, ...usage !== undefined ? { usage } : {}, at: new Date().toISOString() }
         },
         verifyEndTurn: async () => {
@@ -4601,6 +4778,7 @@ export class AntigravityRuntime implements AccountAdmin {
         }).catch(() => undefined)
       }
     }
+    this.refreshIdentityBoundary(targetSlot, parsed.email)
     targetSlot.email = parsed.email ?? targetSlot.email
     targetSlot.hasRefreshToken = true
     targetSlot.verificationRequired = this.health.get(targetSlot.layout.id)?.verificationRequired === true

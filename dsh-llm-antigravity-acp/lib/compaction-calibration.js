@@ -288,7 +288,7 @@ export function calibrateTokenMeterMeasurement(raw, session, requestHeader, opti
         const agyLiveUsage = usageTotal + postAnchorTokens + toolsGrowth;
         const safeLimit = options.agySafeCompactionTokens?.(targetModel, session.id);
         if (safeLimit !== undefined && Number.isFinite(safeLimit) && safeLimit > 0 && agyLiveUsage >= safeLimit) {
-            const declaredWindow = options.contextWindowFor?.(targetModel);
+            const declaredWindow = options.contextWindowFor?.(targetModel, session.id);
             const dshThreshold = declaredWindow !== undefined && Number.isFinite(declaredWindow) && declaredWindow > 0
                 ? Math.ceil(declaredWindow * 0.8)
                 : Math.ceil(safeLimit / 0.75);

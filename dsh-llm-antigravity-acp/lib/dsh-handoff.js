@@ -1,6 +1,7 @@
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import { LOCKED_REPLAY_BUDGET_BYTES, MAX_REPLAY_HISTORY_IMAGES, messageSourceKind, renderTranscript } from './history.js';
 import { labeled } from './labels.js';
+import { unwrapCordisService } from './compaction-calibration.js';
 /** Distinct from a lost trajectory, an aborted turn and a provider rejection. */
 export const HANDOFF_REQUIRED = 'AGY_HANDOFF_REQUIRED';
 export const DEFAULT_HANDOFF_SEGMENTS = 4;
@@ -73,12 +74,12 @@ function groupsOf(session, nodes, cloak, admitted) {
  * the original log. Never expand a prior checkpoint back into those messages.
  * A protected prompt can be in the middle of a long tool loop, so ranges on
  * either side must remain independently eligible. */
-export function planHandoff(session, incoming, cloak, admitted) {
+export function planHandoff(session, incoming, cloak, admitted, triggerBytes = TARGET) {
     const nodes = [...session.surface.nodes];
     const groups = groupsOf(session, nodes, cloak, admitted);
     const incomingBytes = incoming.reduce((n, m) => n + sizeOf(m, cloak), 0);
     const bytes = groups.reduce((n, g) => n + g.bytes, incomingBytes);
-    if (bytes <= TARGET)
+    if (bytes <= triggerBytes)
         return { bytes, nodes, range: undefined };
     // Prefer to keep a recent tail in addition to the last atomic step.
     const last = groups.at(-1);
@@ -89,7 +90,9 @@ export function planHandoff(session, incoming, cloak, admitted) {
     const system = groups.findLast(g => g.system);
     if (system)
         system.pinned = true;
-    const task = groups.findLast(g => g.task);
+    // Late recovery may see a newly admitted “continue” as the last user.
+    // Keep the prior task as well; admitted messages are already pinned above.
+    const task = groups.findLast(g => g.task && !admitted?.has(nodes[g.start])) ?? groups.findLast(g => g.task);
     if (task)
         task.pinned = true;
     const receipt = groups.findLast(g => g.tool);
@@ -148,7 +151,10 @@ export function planHandoff(session, incoming, cloak, admitted) {
         return best;
     };
     const raw = choose(false);
-    const range = raw && (raw.size >= 32_768 || bytes - raw.size < TARGET) ? raw : choose(true) ?? choose(true, false);
+    // A short remainder can be tens of KB yet price below a normal checkpoint
+    // (e.g. two repetitive CJK messages). Prefer a larger balanced merge to
+    // spending a transaction DSH must reject as non-shrinking.
+    const range = raw && raw.size >= SLICE / 2 ? raw : choose(true) ?? choose(true, false);
     if (!range)
         throw handoffError('没有可完整压缩的连续历史区间。请保留原会话，使用能容纳该工具组或附件的摘要模型。');
     return { bytes, nodes, range };
@@ -156,25 +162,27 @@ export function planHandoff(session, incoming, cloak, admitted) {
 /** One controller per provider registration. No history, outputs or account
  * identities are retained. A turn shares a cap even across retries and tools. */
 export class DshHandoff {
-    service;
     policy;
     state = new WeakMap();
     approvals = new WeakMap();
     admission = new WeakMap();
     commandsAvailable = false;
     lifetime = new AbortController();
+    resolve;
     constructor(service, policy) {
-        this.service = service;
         this.policy = policy;
+        this.resolve = typeof service === 'function' ? service : () => service;
     }
-    unavailable(current) {
+    unavailable(service, current) {
         if (!this.policy.enabled())
             return '此命令只适用于 Antigravity Bridge 模式。';
         if (this.policy.limit <= 0)
             return 'maxHandoffSegments 为 0，额外交接已关闭。';
         if (!current || current.provider !== this.policy.provider)
             return '当前会话最近的请求不是本 Antigravity 供应商，未启动交接。';
-        const config = this.service.config;
+        if (typeof service?.compactRegion !== 'function')
+            return '当前 DSH 预设没有可用的区域压缩服务。请保留原会话，检查预设的压缩组件。';
+        const config = service.config;
         if (config?.auto !== true)
             return 'DSH 自动压缩未启用，未启动交接。';
         const override = config.modelPolicies?.find(p => p.provider === current.provider && p.model === current.model);
@@ -184,22 +192,22 @@ export class DshHandoff {
             return 'DSH 已指定其他摘要供应商，插件不额外跨供应商提交历史。';
         return undefined;
     }
-    eligible(session) {
-        const current = session.requestHeader()?.config;
-        return this.unavailable(current) ? undefined : current;
+    eligible(agent) {
+        const service = this.resolve(agent);
+        return this.unavailable(service, agent.session.requestHeader()?.config) ? undefined : service;
     }
-    validApproval(session) {
+    validApproval(session, service) {
         const grant = this.approvals.get(session);
-        return grant && grant.expires > Date.now() && grant.generation === session.surface.replaceGeneration
+        return grant && grant.service === service && grant.expires > Date.now() && grant.generation === session.surface.replaceGeneration
             && grant.length === session.surface.nodes.length && grant.model === session.requestHeader()?.config.model ? grant : undefined;
     }
     /** A warm worker can switch models incrementally even when its accumulated
      * history is larger than a single prompt. Anticipate only the host's
      * mandatory pressure check; never change or skip that check. A cold worker
      * which unexpectedly needs the whole surface will signal recover() instead. */
-    switchPressure(session, target) {
+    switchPressure(session, target, service, signal) {
         const header = session.requestHeader();
-        const config = this.service.config;
+        const config = service.config;
         if (!header || !config || !this.policy.meter)
             return false;
         const override = config.modelPolicies?.find(p => p.provider === target.provider && p.model === target.model);
@@ -207,7 +215,7 @@ export class DshHandoff {
         const headroom = override?.headroomTokens ?? config.headroomTokens;
         if (ratio === undefined || headroom === undefined)
             return false;
-        const window = this.policy.contextWindow(target.model);
+        const window = this.policy.contextWindow(target.model, signal);
         const proposed = { ...header, config: { ...header.config, ...target } };
         const threshold = Math.floor(Math.min(window * ratio, window - (proposed.config.maxTokens ?? 0) - headroom));
         return threshold > 0 && this.policy.meter.measure(session, proposed).totalTokens >= threshold;
@@ -224,8 +232,9 @@ export class DshHandoff {
             return { kind: 'success', text: `已撤销待用授权。后续每轮恢复默认上限 ${this.policy.limit} 段；不会中断正在执行的任务。` };
         }
         const route = session.requestHeader()?.config;
-        const reason = this.unavailable(route);
-        if (reason || !route)
+        const service = this.resolve(agent);
+        const reason = this.unavailable(service, route);
+        if (reason || !route || !service)
             return { kind: 'error', text: reason ?? '当前会话没有可交接的请求。' };
         if (agent.status !== 'idle')
             return { kind: 'error', text: '请等待当前任务结束后再检查交接。' };
@@ -240,12 +249,12 @@ export class DshHandoff {
                 return { kind: 'success', text: `${label}，暂不需要额外分段。未调用模型，未保留额外授权。` };
             }
             if (!arg) {
-                const grant = this.validApproval(session);
+                const grant = this.validApproval(session, service);
                 const pending = grant ? `下一轮上限 ${grant.limit} 段，剩余 ${Math.ceil((grant.expires - Date.now()) / 60_000)} 分钟。`
                     : this.approvals.has(session) ? '原授权已过期或历史已变化，请重新授权或撤销。' : '当前无待用授权。';
                 return { kind: 'success', text: `${label}。如需重建，按保守预算估计至少 ${minimumSegments(bytes)} 段，实际可能更多。${pending}默认每轮最多 ${this.policy.limit} 段。每段会调用模型并消耗额度。输入 /agy-handoff N（1–64）设置下一轮上限，或 /agy-handoff cancel 撤销。本次仅预估。` };
             }
-            this.approvals.set(session, { model: route.model, generation: session.surface.replaceGeneration,
+            this.approvals.set(session, { service, model: route.model, generation: session.surface.replaceGeneration,
                 length: session.surface.nodes.length, limit: Number(arg), expires: Date.now() + 600_000 });
             return { kind: 'success', text: `只对本会话下一轮生效，10 分钟内发送任务或重试，最多 ${arg} 段。每段会消耗模型额度；达到上限时保留已完成的 DSH 摘要并暂停。可用 /agy-handoff cancel 撤销。` };
         }
@@ -264,15 +273,26 @@ export class DshHandoff {
         const session = event.agent.session;
         let state = this.state.get(session);
         if (!state || state.turn !== event.turn) {
-            const grant = this.validApproval(session);
+            const service = this.resolve(event.agent);
+            const grant = this.validApproval(session, service);
             const stale = this.approvals.delete(session) && !grant;
             // Do not silently spend a higher default after a smaller override expired.
-            state = { turn: event.turn, attempts: 0, busy: false, approved: !!grant, limit: stale ? 0 : grant?.limit ?? this.policy.limit };
+            state = { turn: event.turn, service, attempts: 0, busy: false, approved: !!grant, limit: stale ? 0 : grant?.limit ?? this.policy.limit };
             this.state.set(session, state);
         }
         return state;
     }
-    async compact(event, incoming) {
+    pause(event, incoming, message) {
+        // pre-step runs before user/message. For the same route we can allow DSH
+        // to commit the original input, then stop locally at the adapter boundary.
+        // A switch must stop here, before DSH changes the request header.
+        const session = event.agent.session;
+        if ('modelSelection' in event && event.modelSelection.model === session.requestHeader()?.config.model
+            && incoming.some(isUser) && this.policy.deferPause?.(session.id, event.signal, message))
+            return false;
+        throw handoffError(message);
+    }
+    async compact(event, incoming, coldOnly = false) {
         const { agent } = event;
         const { session } = agent;
         const state = this.turn(event);
@@ -288,29 +308,34 @@ export class DshHandoff {
         try {
             for (;;) {
                 signal.throwIfAborted();
-                if (!model || this.eligible(session)?.model !== model)
-                    throw handoffError('交接时模型或压缩配置已变化，请核对后重试。');
-                const { bytes, range, nodes } = planHandoff(session, incoming, this.policy.cloak(), admitted);
+                const service = this.eligible(agent);
+                if (!model || !service || service !== state.service || session.requestHeader()?.config.model !== model) {
+                    throw handoffError('交接时预设、模型或压缩配置已变化，请核对后重试。');
+                }
+                // Never spend merely to make room for a conservative estimate. When
+                // cold detection is the only trigger, defer marginal cases to the
+                // exact wire check (and its request-error recovery if necessary).
+                const { bytes, range, nodes } = planHandoff(session, incoming, this.policy.cloak(), admitted, coldOnly && previousBytes === Infinity ? LOCKED_REPLAY_BUDGET_BYTES : TARGET);
                 if (bytes >= previousBytes)
                     throw handoffError('摘要未减少实际回放字节，已停止重复压缩。');
                 if (!range)
                     return previousBytes < Infinity;
                 const min = minimumSegments(bytes);
+                const hint = this.commandsAvailable
+                    ? '用 /agy-handoff 查看预计剩余段数，再用 /agy-handoff N 授权，10 分钟内继续原任务。每段消耗模型额度。'
+                    : '当前宿主不提供交接命令。请核对额度后调整 maxHandoffSegments，或选择能处理该范围的摘要模型。';
                 if (state.limit === 0)
-                    throw handoffError('原授权已过期或历史已变化，尚未启动额外交接。请用 /agy-handoff 重新检查后重试。');
+                    return this.pause(event, incoming, `原授权已过期或历史已变化，尚未启动额外交接。${hint}`);
                 if (!state.approved && state.attempts === 0 && min > state.limit) {
-                    const hint = this.commandsAvailable ? '请先用 /agy-handoff 检查，再用 /agy-handoff N 设置下一轮上限后重试。'
-                        : '当前宿主不提供交接命令。请核对额度后调整 maxHandoffSegments，或选择能处理该范围的摘要模型。';
-                    throw handoffError(`预计至少需 ${min} 段，超过本轮默认 ${state.limit} 段，尚未启动额外交接。${hint}每段消耗模型额度。`);
+                    return this.pause(event, incoming, `预计至少需 ${min} 段，超过本轮默认 ${state.limit} 段，尚未启动额外交接。${hint}`);
                 }
                 if (state.attempts >= state.limit) {
-                    const hint = this.commandsAvailable ? '可用 /agy-handoff 检查剩余用量，再授权下一轮。' : '请核对额度后重试。';
-                    throw handoffError(`本轮已达到 ${state.limit} 段交接上限。已完成的 DSH 摘要有效，剩余历史未丢弃。${hint}`);
+                    return this.pause(event, incoming, `本轮已达到 ${state.limit} 段交接上限。已完成的 DSH 摘要有效，剩余历史未丢弃。${hint}`);
                 }
                 const { start, end } = range;
                 const generation = session.surface.replaceGeneration;
                 state.attempts++;
-                const result = await this.service.compactRegion(nodes[start], nodes[end], agent, signal);
+                const result = await service.compactRegion(nodes[start], nodes[end], agent, signal);
                 signal.throwIfAborted();
                 const after = session.surface.nodes;
                 const changed = session.eventAt(after[start]);
@@ -329,11 +354,13 @@ export class DshHandoff {
     }
     async before(event, next) {
         const { session } = event.agent;
-        const local = event.modelSelection?.provider === this.policy.provider;
-        // Bind a one-shot approval before stock pressure pruning changes the
-        // generation; changing provider, rejection or cancellation consumes it too.
+        const local = event.modelSelection?.provider === this.policy.provider && this.policy.enabled();
+        if (local && !event.signal.aborted && this.policy.bindTurn)
+            await this.policy.bindTurn(session.id, event.signal);
+        // Consume a one-shot approval before DSH's own pruning changes the
+        // generation. A rejected or unrelated turn cannot transfer the grant.
         if (this.approvals.has(session)) {
-            if (local && this.eligible(session))
+            if (local && this.eligible(event.agent))
                 this.turn(event);
             else
                 this.approvals.delete(session);
@@ -341,12 +368,14 @@ export class DshHandoff {
         const decision = await next();
         if (!local || event.signal.aborted || decision.kind !== 'enter')
             return decision;
-        const route = this.eligible(session);
-        if (route) {
+        const service = this.eligible(event.agent);
+        if (service) {
             const oversized = this.policy.consumeOversize(session.id, event.signal);
-            if (oversized || this.policy.reduced(session.id)
-                || (route.model !== event.modelSelection.model && this.switchPressure(session, event.modelSelection))) {
-                await this.compact(event, decision.messages ?? []);
+            const target = event.modelSelection;
+            const changed = session.requestHeader()?.config.model !== target.model;
+            const pressure = oversized || (changed && this.switchPressure(session, target, service, event.signal));
+            if (pressure || this.policy.reduced(session.id) || this.policy.cold?.(session.id, target.model)) {
+                await this.compact(event, decision.messages ?? [], !pressure);
             }
         }
         // Only log positions are retained: inputs claimed in this step must not
@@ -357,8 +386,11 @@ export class DshHandoff {
     }
     async recover(event, next) {
         if (event.signal.aborted || event.provider !== this.policy.provider || event.failure.code !== HANDOFF_REQUIRED
-            || !this.eligible(event.agent.session))
+            || !this.policy.enabled())
             return next();
+        const unavailable = this.unavailable(this.resolve(event.agent), event.agent.session.requestHeader()?.config);
+        if (unavailable)
+            throw handoffError(`${unavailable}本次未发送裁剪版，请保留当前会话。`);
         const state = this.turn(event);
         if (state.retriedStep === event.step)
             return next();
@@ -378,14 +410,37 @@ export class DshHandoff {
 /** Keep all event listeners and optional human commands scoped to the same
  * DSH service lifetime. Older compositions still have the strict wire guard. */
 export function installDshHandoff(ctx, policy) {
-    ctx.inject(['compaction', 'tokenMeter'], compactionCtx => {
-        const service = compactionCtx.get('compaction');
-        const meter = compactionCtx.get('tokenMeter');
-        if (typeof service?.compactRegion !== 'function' || typeof meter?.measure !== 'function')
+    // Desktop deliberately disables Host compaction. Presets retain their own
+    // isolated group; even agent.ctx.get('compaction') sees the Host realm. The
+    // registry resolves the exact generation the agent (or its child) joined.
+    ctx.inject(['tokenMeter'], host => {
+        const meter = host.get('tokenMeter');
+        if (typeof meter?.measure !== 'function')
             return;
-        const handoff = new DshHandoff(service, { ...policy, meter });
-        compactionCtx.effect(() => handoff.install(compactionCtx), 'antigravity-acp: DSH history handoff');
-        compactionCtx.inject(['commands'], commandCtx => {
+        let fallback;
+        host.inject(['compaction'], child => {
+            const service = child.get('compaction');
+            child.effect(() => {
+                fallback = service;
+                return () => { if (fallback === service)
+                    fallback = undefined; };
+            }, 'antigravity-acp: preset-free compaction');
+        });
+        const handoff = new DshHandoff(agent => {
+            const presets = host.get('agentPresets');
+            if (agent.ctx && presets) {
+                const scoped = presets.serviceFor?.(agent, 'compaction');
+                // A Cordis traced read creates a fresh facade per lookup. Keep the
+                // owning engine's context and identity, never the caller's facade.
+                if (scoped)
+                    return unwrapCordisService(scoped);
+                if (presets.composedPreset?.(agent.ctx) !== undefined)
+                    return undefined;
+            }
+            return fallback;
+        }, { ...policy, meter });
+        host.effect(() => handoff.install(host), 'antigravity-acp: DSH history handoff');
+        host.inject(['commands'], commandCtx => {
             const commands = commandCtx.get('commands');
             if (typeof commands?.register !== 'function')
                 return;

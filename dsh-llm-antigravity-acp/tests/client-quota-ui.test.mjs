@@ -4240,7 +4240,7 @@ test('Context history: session/turn/wake refresh uses status only, drops stale r
   await flush()
   resolveStale({ provider: 'old-provider', contextNotices: {} })
   await flush()
-  assert.equal(textOf(contextButton(view)), 'CLI 窗口缩水')
+  assert.equal(textOf(contextButton(view)), 'CLI 窗口校准')
   store.setCurrent({ provider: 'another', model: 'claude-opus-5-5' })
   assert.equal(view.tree, null)
   assert.equal(turns.b.size, 0)
@@ -4250,7 +4250,7 @@ test('Context history: session/turn/wake refresh uses status only, drops stale r
   assert.equal(reads, before)
   store.setCurrent({ provider: 'antigravity', model: 'gemini-3.8-flash' })
   await flush()
-  assert.equal(textOf(contextButton(view)), 'CLI 窗口缩水')
+  assert.equal(textOf(contextButton(view)), 'CLI 窗口校准')
   view.unmount()
   assert.equal(turns.b.size, 0)
 })
@@ -4330,6 +4330,43 @@ test('Context policy: details never use another session, model or global policy 
   assert.match(textOf(contextDialog(planned)), /已拦截：Antigravity 内部压缩了上下文.*断线后计划重建会话/)
   assert.doesNotMatch(textOf(contextDialog(planned)), /调用工具前|已重建/)
   planned.unmount()
+})
+
+test('Bridge history explains unproven legacy bindings and directs the user to a local check in this session',async()=>{
+  const at=isoAfterHours(-2)
+  for (const [reason,expected] of [['changed',/CLI 或旧会话需要重新核验/],['missing-proof',/缺少版本或历史校验/],['build-mismatch',/构建或握手不一致/]]) {
+    const {registered,mount}=loadClientPlugin({remoteService:{status:()=>({engineMode:'bridge',sessionContextPolicies:{},
+      contextNotices:{legacy:[{kind:'version',reason,at}]}})}})
+    const slot=registered.get('conversation.input.right'), view=mount(slot.Component,slot.meta.inject('legacy'))
+    await flush()
+    contextButton(view).props.onClick()
+    await flush()
+    const copy=textOf(contextDialog(view))
+    assert.match(copy,expected)
+    assert.match(copy,/保留本会话.*\/agy-handoff.*不调用模型/)
+    assert.doesNotMatch(copy,/CLI 版本变更|新建会话/)
+    view.unmount()
+  }
+})
+
+test('Context policy: recent model + account are labelled; cached and estimated windows are not a live guarantee',async()=>{
+  for(const windowSource of ['bill','cache','estimate']) {
+    const model='gemini-4-neon'
+    const {registered,mount}=loadClientPlugin({remoteService:{status:()=>({state:'ready',configuredContextWindow:1048576,
+      contextWindow:windowSource==='estimate'?256000:512000,models:[{id:model,name:'Neon'}],accounts:[{id:'x',label:'Work'}],
+      contextPolicy:{mode:'unverified',model,accountId:'x',version:'1.5.30',windowSource,replayBytes:160000,
+        ...(windowSource==='estimate'?{}:{observedWindow:512000})}})}})
+    const slot=registered.get('settings.section'), view=mount(slot.Component,slot.meta.inject())
+    await flush()
+    const text=textOf(findOne(view.tree,n=>n.props['data-agy-context-policy']==='unverified'))
+    assert.match(text,/Neon \/ Work/)
+    assert.match(text,/扩展回放未核验.*160 KB.*设置值是上限.*下次请求/)
+    if(windowSource==='estimate')assert.match(text,/预估窗口 256K.*暂无匹配账单/)
+    else {assert.match(text,/声明窗口 512K/);assert.doesNotMatch(text,/256K/)}
+    if(windowSource==='cache')assert.match(text,/账单.*窗口.*512K.*缓存/)
+    if(windowSource==='bill')assert.match(text,/CLI 观测 512K/)
+    view.unmount()
+  }
 })
 
 test('Context policy: unknown is not locked; a configured window does not prove effective capacity', async () => {

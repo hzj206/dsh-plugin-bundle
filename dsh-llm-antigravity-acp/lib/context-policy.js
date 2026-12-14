@@ -31,7 +31,7 @@ export function binarySignature(binary) {
 }
 const validKinds = new Set(['replay', 'checkpoint', 'blocked', 'version', 'transport', 'capacity']);
 const validReasons = new Set(['budget', 'history-media', 'internal', 'too-large', 'incomplete-summary', 'context-loss',
-    'no-usage', 'version-change', 'checkpoint', 'observed-window', 'resume', 'rebuild', 'changed', 'unverified']);
+    'no-usage', 'version-change', 'checkpoint', 'observed-window', 'resume', 'rebuild', 'changed', 'unverified', 'build-mismatch', 'missing-proof']);
 function cleanNotice(value) {
     if (!value || typeof value !== 'object')
         return undefined;

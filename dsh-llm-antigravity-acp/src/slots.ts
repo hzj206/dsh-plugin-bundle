@@ -24,6 +24,7 @@ export interface AccountSlot {
   preflightBinarySig: string | undefined
   /** CLI limits observed on this account, per model and current binary generation only. */
   observedWindows: Map<string, number>
+  windowProof: Map<string, { at: number; cached: boolean; signature: string; binary: string }>
   process: AcpProcess | undefined
   /** In-flight ACP front constructed during `startSlot`, tracked before `initialize` completes so cancellation stops it immediately. */
   startingProcess: AcpProcess | undefined
@@ -82,6 +83,7 @@ export function newSlot(layout: AccountLayout, platform: NodeJS.Platform = proce
     preflightPromise: undefined,
     preflightBinarySig: undefined,
     observedWindows: new Map(),
+    windowProof: new Map(),
     process: undefined,
     startingProcess: undefined,
     starting: undefined,

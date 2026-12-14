@@ -49,7 +49,7 @@ export class AntigravityAdapter extends LlmAdapter {
             inputModalities: this.imageInput() ? ['text', 'image'] : ['text'],
         })));
     }
-    resolveModel(provider, model) {
+    resolveModel(provider, model, signal) {
         const entry = this.runtime.catalog.find(model);
         const efforts = this.runtime.catalog.effortsFor(model);
         const defaultEffort = efforts.length > 0 ? nearestEffort(this.runtime.defaultEffort(), efforts) : undefined;
@@ -58,7 +58,7 @@ export class AntigravityAdapter extends LlmAdapter {
             id: model,
             name: this.runtime.modelDisplayName?.(model, entry?.name ?? model) ?? entry?.name ?? model,
             inputModalities: this.imageInput() ? ['text', 'image'] : ['text'],
-            context: { contextWindow: this.runtime.contextWindowFor(model) },
+            context: { contextWindow: signal ? this.runtime.requestContextWindow(model, signal) : this.runtime.contextWindowFor(model) },
             // A fixed-effort family (gpt-oss-120b-medium) has no selector; its
             // effort already lives in the model id.
             ...efforts.length > 0 ? {

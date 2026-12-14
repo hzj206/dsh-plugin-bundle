@@ -537,6 +537,116 @@ test('a measured model window is not replaced by an unrelated sibling preflight 
   assert.equal(h.runtime.contextWindowFor(model,'a'),512000,'session status follows the serving account')
 })
 
+test('settings show the same declared capacity and observed model, not the unqualified 256K CLI fallback', async () => {
+  const h = makeHarness({contextWindow:1048576, env:withPlan([{text:'ok',gen:{inputTokens:6100,cwmEstTokens:7200,cwmMaxTokens:512000}}])})
+  await step(h,'status-route',[userMsg('job','start')])
+  const status=h.runtime.status()
+  assert.equal(status.contextPolicy.observedWindow,512000)
+  assert.equal(status.configuredContextWindow,1048576)
+  assert.equal(status.contextWindow,512000)
+  assert.equal(status.contextPolicy.model,'gemini-4-argon')
+  assert.equal(status.contextWindow,(await h.adapter.resolveModel('antigravity','gemini-4-argon')).context.contextWindow)
+  assert.equal(status.contextPolicy.replayBytes,160000)
+})
+
+test('turn-scoped adapter resolution distinguishes pinned accounts and never leaks a sibling window',async()=>{
+  const account=id=>({id,enabled:true,displayName:'',home:'',env:{},contextWindow:0,visibleModels:[],weight:1,priority:1})
+  const h=makeHarness({config:{accounts:[account('a'),account('b')]},contextWindow:1048576})
+  await h.runtime.initialWindows
+  const model='gemini-4-neon', signals=[]
+  for(const [id,n] of [['a',512000],['b',256000]]) {
+    const slot=h.runtime.slots.get(id)
+    slot.preflight={unlock:{status:'unknown'}}
+    slot.observedWindows.set(model,n)
+    h.runtime.sessionAccountPins.set(`s-${id}`,{accountId:id,updatedAt:Date.now()})
+    const ctrl=new AbortController(); signals.push(ctrl)
+    await h.runtime.bindContextTurn(`s-${id}`,ctrl.signal)
+  }
+  const read=async (ctrl,m=model)=>(await h.adapter.prepareCall('antigravity',m,ctrl?.signal)).model.context.contextWindow
+  assert.deepEqual(await Promise.all([read(signals[0]),read(signals[1]),read(),read(signals[0],'gemini-4-carbon')]),[512000,256000,256000,256000])
+  assert.equal(h.runtime.agySafeCompactionTokensFor(model,'s-a'),409600)
+  await h.runtime.bindContextTurn('s-b',signals[0].signal)
+  assert.equal(await read(signals[0]),256000,'ambiguous signals must fall back to global pricing')
+  h.runtime.configure({contextWindow:128000})
+  assert.equal(await read(signals[1]),128000)
+})
+
+test('an over-budget pause reaches only the admitted main request and starts no worker',async()=>{
+  const h=makeHarness(), {signal}=new AbortController()
+  const id='same-owner'
+  assert.equal(h.runtime.deferHandoffPause(id,signal,'paused'),false)
+  await h.runtime.bindContextTurn(id,signal)
+  assert.equal(h.runtime.deferHandoffPause('other',signal,'paused'),false)
+  assert.equal(h.runtime.deferHandoffPause(id,signal,'paused'),true)
+  await assert.rejects(step(h,id,[userMsg('v','current')],{signal}),/paused/)
+  assert.equal(h.runtime.slots.get('default').process,undefined)
+  assert.equal(h.prompts().length,0)
+  const other=new AbortController()
+  await h.runtime.bindContextTurn(id,other.signal)
+  await step(h,id,[userMsg('v','current'),userMsg('v2','continue')],{signal:other.signal})
+  assert.equal(h.prompts().length,1)
+})
+
+test('same owner and CLI restore metadata before prepareCall, without launching ACP or trusting a stale binding',async()=>{
+  const home=mkTemp('agy-window-'), model='gemini-4-neon', id='restarted'
+  const accountFile=join(home,'agy','antigravity-oauth-token')
+  mkdirSync(dirname(accountFile),{recursive:true})
+  const identity=email=>writeFileSync(accountFile,JSON.stringify({id_token_email:email}))
+  identity('offline-one@example.invalid')
+  const bill=n=>({...withPlan([{text:'ok',gen:{inputTokens:4000,cwmEstTokens:5000,cwmMaxTokens:n}}]),FAKE_AGY_EXTRA_MODELS:model})
+  const h=makeHarness({home,contextWindow:1048576,env:bill(512000)})
+  const user=userMsg('old','UNIQUE_PRIVATE_TASK'), output=await step(h,id,[user],{model})
+  assert.equal(h.runtime.requiresColdReplay(id,model),false)
+  assert.equal(h.runtime.status().contextPolicy.windowSource,'bill')
+  await h.runtime.dispose()
+  const path=join(home,'context-windows.json'), saved=readFileSync(path,'utf8')
+  assert.doesNotMatch(saved,/offline-one|@example|UNIQUE_PRIVATE_TASK|restarted|agy-window-/)
+  assert.equal(JSON.parse(saved).length,1)
+  const reboot=async (extra={})=>{
+    const h2=makeHarness({home,contextWindow:1048576,env:bill(384000),...extra})
+    const {signal}=new AbortController()
+    await h2.runtime.bindContextTurn(id,signal)
+    const window=(await h2.adapter.prepareCall('antigravity',model,signal)).model.context.contextWindow
+    return {...h2,window}
+  }
+  const next=await reboot()
+  assert.equal(next.window,512000)
+  assert.equal(next.runtime.status().contextPolicy.windowSource,'cache')
+  assert.equal(next.runtime.status().contextWindow,512000)
+  assert.equal(next.runtime.status().contextPolicy.replayBytes,160000)
+  assert.equal(next.runtime.slots.get('default').process,undefined)
+  assert.equal(next.runtime.requiresColdReplay(id,model),false)
+  assert.equal(next.runtime.requiresColdReplay('new-id',model),true)
+  assert.equal(next.runtime.sessionContextWindow('gemini-4-hydrogen',id),256000)
+  await step(next,id,[user,asstMsg('a',output),userMsg('n','resume')],{model})
+  assert.equal(next.runtime.status().contextWindow,384000)
+  assert.equal(next.runtime.status().contextPolicy.windowSource,'bill')
+  assert.ok(next.mcps().some(v=>v.op==='load'))
+  await next.runtime.dispose()
+  const switched=await reboot({env:{FAKE_AGY_VERSION:'1.5.30'}})
+  assert.equal(switched.window,384000)
+  await switched.runtime.ensureReady()
+  assert.equal(switched.runtime.status().contextPolicy.observedWindow,undefined,'changed ACP handshake rejects cached measurement')
+  await switched.runtime.dispose()
+  const again=await reboot()
+  assert.equal(again.runtime.status().contextPolicy.observedWindow,undefined,'a disproved handshake must stay invalid across another restart')
+  await again.runtime.dispose()
+  writeFileSync(path,saved)
+  identity('offline-two@example.invalid')
+  const replaced=await reboot()
+  assert.notEqual(replaced.window,384000)
+  assert.equal(replaced.runtime.status().contextPolicy.observedWindow,undefined)
+  await replaced.runtime.dispose()
+  identity('offline-one@example.invalid')
+  for(const bad of ['{broken',JSON.stringify(JSON.parse(saved).map(r=>({...r,at:Date.now()-8*86400000}))),
+      JSON.stringify(JSON.parse(saved).map(r=>({...r,binary:'a'.repeat(64)})))]){
+    writeFileSync(path,bad)
+    const rejected=await reboot()
+    assert.equal(rejected.runtime.status().contextPolicy.observedWindow,undefined)
+    await rejected.runtime.dispose()
+  }
+})
+
 test('version + exact digest + handshake required; never interpret unlock as a step budget', () => {
   const pre = { binary: 'fake', version: '1.5.30', unlock: { status: 'unlocked' } }
   const sha = 'b'.repeat(64), profiles = [{ version: '1.5.30', sha256: sha, maxInputBytes: 500000 }]
@@ -799,6 +909,7 @@ test('a same-id edit or unknown generation after restart never session/loads the
     await step(h2,'restore',[edit ? userMsg('u','edited') : u, asstMsg('a',a), userMsg('v','continue')])
     assert.equal(h2.mcps().some(m=>m.op==='load'),false)
     assert.match(h2.prompts()[1].text, edit ? /edited/ : /old/)
+    if(!edit) assert.ok(h2.runtime.status().contextNotices.restore.some(n=>n.reason==='missing-proof'))
   }
 })
 

@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { Config } from '../lib/config.js'
-import { DshHandoff, HANDOFF_REQUIRED, planHandoff } from '../lib/dsh-handoff.js'
+import { DshHandoff, HANDOFF_REQUIRED, installDshHandoff, planHandoff } from '../lib/dsh-handoff.js'
 import { replayPromptWithStats } from '../lib/history.js'
 
 const route = { provider: 'my-agy', model: 'neon' }
@@ -77,6 +77,66 @@ function fixture(messages = initial(), overrides = {}) {
   const command = rawInput => handoff.command({ rawInput, agent, signal: ctrl.signal })
   return { session, agent, service, handoff, calls, event, failed, next, decision, read, append, policy, current, ctrl, command }
 }
+
+test('Desktop registration before preset activation: resolve per agent, preserve cold task, never cross a missing or replaced realm', async () => {
+  const root=new Context(), owner=fixture(initial(52)), peer=fixture(), absent=fixture()
+  const agents=new Map([[owner.agent,owner.service],[peer.agent,peer.service]])
+  const grants=new Set()
+  for(const h of [owner,peer,absent])h.agent.ctx=root.extend({})
+  let command
+  root.provide('tokenMeter',owner.policy.meter)
+  root.provide('commands',{register(d){command=d;return ()=>{command=undefined}}})
+  const plugin=root.plugin(ctx=>installDshHandoff(ctx,{...owner.policy,cold:()=>true,
+    bindTurn:(id,signal)=>grants.add(signal)}))
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(command?.name,'agy-handoff')
+  const run=(h,input='')=>command.handler({agent:h.agent,rawInput:input,signal:h.ctrl.signal})
+  assert.match(run(owner).text,/没有可用的区域压缩/)
+  root.provide('agentPresets',{serviceFor(agent,name){assert.equal(name,'compaction');return agents.get(agent)},composedPreset:()=> 'standard'})
+  const before=(h,turn=9)=>root.waterfall('agent/pre-step',{...h.event,turn,modelSelection:route},h.next)
+  await assert.rejects(before(owner),/尚未启动额外/)
+  assert.ok(grants.has(owner.ctrl.signal))
+  assert.equal(owner.calls.length,0)
+  assert.equal(run(owner,'14').kind,'success')
+  await Promise.all([before(peer),before(owner,10)])
+  assert.ok(peer.calls.length>0 && peer.calls.length<=4)
+  assert.ok(owner.calls.length>4)
+  assert.equal(owner.read().at(-1).id,'selection')
+  assert.equal(owner.read().find(m=>m.id==='task').content[0].text,'KEEP TASK')
+  root.provide('compaction',peer.service)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(run(absent).kind,'error','a preset without compaction may not borrow Host or sibling')
+  await assert.rejects(root.waterfall('agent/request-error',absent.failed,async()=>undefined),/没有可用的区域压缩/)
+  const replacement=fixture(initial(55))
+  replacement.agent.ctx=root.extend({})
+  agents.set(replacement.agent,replacement.service)
+  assert.equal(run(replacement,'20').kind,'success')
+  agents.set(replacement.agent,peer.service)
+  await assert.rejects(before(replacement),/已过期或历史已变化/)
+  assert.equal(replacement.calls.length,0)
+  await plugin.dispose()
+  assert.equal(command,undefined)
+  assert.equal(await before(absent),absent.decision)
+})
+
+test('admit the current user batch before an over-budget cold pause, never commit a switch to do so',async()=>{
+  const paused=[]
+  const h=fixture(initial(55),{cold:()=>true,deferPause:(...args)=>{paused.push(args);return true}})
+  assert.equal(await h.handoff.before({...h.event,modelSelection:route},h.next),h.decision)
+  assert.equal(paused.length,1)
+  assert.equal(paused[0][0],h.session.id)
+  assert.equal(paused[0][1],h.event.signal)
+  assert.match(paused[0][2],/尚未启动额外/)
+  await assert.rejects(h.handoff.before({...h.event,turn:10},h.next),/尚未启动额外/)
+  assert.equal(paused.length,1)
+  assert.equal(h.calls.length,0)
+})
+
+test('a single cold rebuild near the wire limit does not spend an extra summary merely for headroom',async()=>{
+  const h=fixture([initial()[0],answer('big','p'.repeat(155000)),user('last','keep')],{cold:()=>true})
+  await h.handoff.before({...h.event,modelSelection:route},h.next)
+  assert.equal(h.calls.length,0)
+})
 
 test('DSH pre-step follows live surface order; only host checkpoints replace raw progress, never the task, rules or parallel receipts', async () => {
   const h = fixture()
@@ -180,6 +240,7 @@ test('retry is exclusive to an unsent cold handoff after proven commit; live use
   assert.equal(await failure(h.failed),undefined)
   assert.equal(downstream,3)
   assert.deepEqual(h.read().slice(-3).map(m=>m.id),['current1','current2','context'])
+  assert.ok(h.read().some(m=>m.id==='task'),'a newly admitted continue must not displace the prior task')
   off()
   const small = fixture(initial(1))
   assert.equal(await small.handoff.recover(small.failed, async()=>undefined),undefined)

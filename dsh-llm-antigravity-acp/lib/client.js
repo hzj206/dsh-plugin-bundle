@@ -3925,8 +3925,13 @@ window.__ModuleLoader__.load({
           if (brief && positive(e.truncatedToolResults)) return t('Tool output cut', '工具结果截短')
           if (e.reason === 'history-media') return t('Old images not resent', '历史图未重发')
           return t('History replay shortened', '历史回放精简')
-        case 'capacity': return t('Smaller CLI window', 'CLI 窗口缩水')
-        case 'version': return e.reason === 'changed' ? t('CLI version changed', 'CLI 版本变更') : t('CLI unverified', 'CLI 未核验')
+        case 'capacity': return t('CLI window below previous estimate', brief ? 'CLI 窗口校准' : 'CLI 观测窗口低于此前参考值')
+        case 'version':
+          if (brief && e.reason !== 'unverified') return t('Session needs verification', '会话需核验')
+          if (e.reason === 'missing-proof') return t('Old session lacks build or history verification; using DSH history', '旧会话缺少版本或历史校验信息，改用 DSH 历史')
+          if (e.reason === 'build-mismatch') return t('CLI build or handshake differs; using DSH history', 'CLI 构建或握手不一致，改用 DSH 历史')
+          if (e.reason === 'changed') return t('CLI or old session needs revalidation', 'CLI 或旧会话需要重新核验')
+          return t('CLI unverified', 'CLI 未核验')
         case 'transport': return e.reason === 'resume'
           ? t('Connection interrupted; session kept', '连接瞬断，保留原会话')
           : t('Session rebuild planned after disconnect', '断线后计划重建会话')
@@ -3959,25 +3964,38 @@ window.__ModuleLoader__.load({
     function ContextPolicy({ status }) {
       const policy = status?.contextPolicy
       const parts = []
-      if (positive(status?.contextWindow)) parts.push(t(`Declared window: ${tokens(status.contextWindow)} tokens`, `声明窗口 ${tokens(status.contextWindow)} tokens`))
+      const scope = policy?.windowSource
+      const account = scope && status?.accounts?.find(row => row.id === policy.accountId)
+      const model = scope && (status?.models?.find(row => row.id === policy.model)?.name || policy.model)
+      if (model) parts.push([model, account?.label || policy.accountId].filter(Boolean).join(' / '))
+      if (positive(status?.contextWindow)) {
+        const size = tokens(status.contextWindow)
+        parts.push(scope === 'estimate' ? t(`Estimated window: ${size} tokens (no bill yet)`, `预估窗口 ${size} tokens（暂无匹配账单）`)
+          : t(`Declared window: ${size} tokens`, `声明窗口 ${size} tokens`))
+      }
       if (policy) {
-        if (positive(policy.observedWindow)) parts.push(t(`CLI observed: ${tokens(policy.observedWindow)} tokens`, `CLI 观测 ${tokens(policy.observedWindow)} tokens`))
+        if (positive(policy.observedWindow)) {
+          const observed = tokens(policy.observedWindow)
+          parts.push(scope === 'cache' ? t(`Window from recent CLI bill: ${observed} tokens (cached)`, `近期 CLI 账单记录的窗口 ${observed} tokens（缓存）`)
+            : t(`CLI observed: ${observed} tokens`, `CLI 观测 ${observed} tokens`))
+        }
         if (versionLabel(policy.version)) parts.push(`CLI ${versionLabel(policy.version)}`)
         parts.push(policy.mode === 'verified' ? t('Version verified for extended replay', '版本指纹已核验，允许扩展回放')
-          : policy.mode === 'standard' ? t('Standard safe replay', '标准安全回放') : t('Unverified · conservative replay', '未核验，采用保守回放'))
+          : policy.mode === 'standard' ? t('Standard safe replay', '标准安全回放') : t('Extended replay unverified · conservative replay', '扩展回放未核验，采用保守回放'))
         if (positive(policy.replayBytes)) parts.push(t(`Replay budget: ${byteLabel(policy.replayBytes)}`, `回放预算 ${byteLabel(policy.replayBytes)}`))
       }
       if (!parts.length) return null
       return h('div', { className: 'dsh-agy-ctx-policy', 'data-agy-context-policy': policy?.mode || 'legacy' },
         h('div', null, parts.join(' · ')),
-        t('The declared window does not guarantee usable capacity. Replay is limited in bytes.', '声明窗口不等于实际可用容量，回放另按字节限制。'))
+        scope ? t('The setting is a ceiling. Chat shows the last request’s window; a new bill applies to the next request. Replay is limited separately in bytes.', '设置值是上限。聊天栏显示上次请求的窗口，新账单从下次请求起生效。单次回放另按字节限制。')
+          : t('The declared window does not guarantee usable capacity. Replay is limited in bytes.', '声明窗口不等于实际可用容量，回放另按字节限制。'))
     }
 
     const contextTime = (at) => Number.isFinite(Date.parse(at))
       ? new Date(at).toLocaleString(t('en-GB', 'zh-CN'), { dateStyle: 'short', timeStyle: 'short' })
       : t('Time unknown', '时间未知')
 
-    function ContextAlert({ history, status, onOpen }) {
+    function ContextAlert({ history, status, onOpen, bridge }) {
       const [open, setOpen] = React.useState(false)
       const dialog = React.useRef(null)
       const trigger = React.useRef(null)
@@ -4016,7 +4034,9 @@ window.__ModuleLoader__.load({
           h('header', null, h('strong', null, title), h('button', { type: 'button', className: 'dsh-agy-btn dsh-agy-btn-mini', onClick: close }, t('Close', '关闭'))),
           needsRecovery ? h('p', null, t('These Antigravity events do not mean DSH created a summary. The model may not see everything in the chat.', '这些 Antigravity 事件不代表 DSH 已生成摘要。聊天记录仍可见，模型却可能看不到全部内容。'))
             : h('p', null, t('These connection and CLI status updates are for reference.', '以下为连接与 CLI 状态记录，仅供参考。')),
-          needsRecovery ? h('p', null, t('Restate the current task and key constraints. Reattach only the images needed now. If necessary, start a new session with the essentials.', '请重述当前任务与关键约束，只重新附上本轮需要的图片。必要时整理要点后新建会话。')) : null,
+          bridge && history.some(e => e.kind === 'blocked' || (e.kind === 'version' && e.reason !== 'unverified'))
+            ? h('p', null, t('If handoff is blocked, stay in this session. When idle, run /agy-handoff to check locally without calling a model. Check completed work before continuing.', '如遇交接拦截，请保留本会话。空闲时输入 /agy-handoff 本地检查，不调用模型。继续前请核对已完成的工作。'))
+            : needsRecovery ? h('p', null, t('Restate the current task and key constraints. Reattach only the images needed now. If necessary, start a new session with the essentials.', '请重述当前任务与关键约束，只重新附上本轮需要的图片。必要时整理要点后新建会话。')) : null,
           h('ol', null, history.map((e, i) => h('li', {
             key: `${e.at}-${i}`, className: 'dsh-agy-ctx', 'data-agy-context-kind': e.kind, 'data-danger': String(e.kind === 'blocked'), 'data-info': String(informational(e)),
             'data-agy-internal-compaction': e.kind === 'checkpoint' && positive(e.count) ? String(e.count) : undefined,
@@ -4518,7 +4538,7 @@ window.__ModuleLoader__.load({
           },
             h('span', { className: 'dsh-agy-degrade-dot', 'aria-hidden': 'true' }),
             t('Degraded', '降智')) : null),
-        history.length ? h(ContextAlert, { key: props.sessionId, history,
+        history.length ? h(ContextAlert, { key: props.sessionId, history, bridge: runtimeStatus?.engineMode === 'bridge',
           status: sessionPolicyStatus(runtimeStatus, props.sessionId, selectedModelId),
           onOpen: () => { setOpen(false); syncStatus() } }) : null,
         open ? h('div', {
