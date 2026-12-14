@@ -471,3 +471,153 @@ test('Unit 3D: replay truncation surfaces in sessionHealth + warnings, RouteHeal
   assert.equal(snap2?.agyCompactions, 1)
   assert.equal(snap2?.lastReplayTruncation?.droppedMessages, 12)
 })
+
+test('Patch A: transient network failure mid-tool-loop keeps warm ACP session once and falls back to clean rebuild if retry also fails', async () => {
+  const bash = { name: 'bash', description: 'Run shell', parameters: { type: 'object', properties: { command: { type: 'string' } } } }
+
+  // Case 1: step 2 hits agy transient network notice -> retry 1 continues in the SAME ACP session (no close/new).
+  const home1 = mkTemp('agy-patch-a-keep-')
+  const lifecycle1 = join(home1, 'lifecycle.jsonl')
+  const plan1 = [
+    {
+      thought: 'Inspecting project files',
+      tool: { name: 'bash', args: { command: 'ls' } },
+      text: '',
+      afterTool: { text: '⚠ There was a network issue connecting to the server, please try again.' },
+    },
+    {
+      thought: 'Resuming after transient blip',
+      text: 'Completed after warm network recovery.',
+    },
+  ]
+  const h1 = makeHarness({
+    home: home1,
+    env: { FAKE_AGY_LIFECYCLE: lifecycle1, FAKE_AGY_PLAN: JSON.stringify(plan1) },
+  })
+  const base1 = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-patch-a-1', tools: [bash] }
+  const s0 = sysMsg('s0', makeDshSystem('gemini-4-argon'))
+  const u1 = userMsg('u1', 'Inspect files and summarize.')
+  const step1 = await collect(h1.adapter.stream({ ...base1, messages: [s0, u1] }))
+  const [call1] = callsOf(step1)
+  assert.ok(call1, 'first step must emit the parked tool call')
+  const a1 = asstMsg('a1', step1)
+  const tr1 = { id: 'tr1', role: 'tool', toolCallId: call1.id, content: [{ type: 'text', text: 'fileA.java\nfileB.java' }] }
+
+  await assert.rejects(
+    () => collect(h1.adapter.stream({ ...base1, messages: [s0, u1, a1, tr1] })),
+    (err) => err?.code === 'TRANSPORT' && /network issue/i.test(String(err?.message)),
+  )
+
+  const retry1 = await collect(h1.adapter.stream({ ...base1, messages: [s0, u1, a1, tr1] }))
+  assert.ok(retry1.some(c => c.type === 'text-delta' && c.text.includes('Completed after warm network recovery.')))
+
+  const seen1 = h1.prompts()
+  assert.equal(seen1.length, 2, 'warm retry sends one continuation prompt without rebuilding')
+  assert.equal(seen1[1].session, seen1[0].session, 'warm retry must stay inside the exact same ACP session')
+  assert.match(seen1[1].text, /\[HARNESS_NOTICE\].*transient network issue/i)
+  const events1 = readFileSync(lifecycle1, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.equal(events1.filter(e => e.op === 'new').length, 1, 'must not open a replacement ACP session')
+  assert.equal(events1.filter(e => e.op === 'close').length, 0, 'must not close the warm ACP session')
+
+  // Case 2: if the warm retry itself fails again without progress, the second retry rebuilds a fresh ACP session.
+  const home2 = mkTemp('agy-patch-a-fallback-')
+  const lifecycle2 = join(home2, 'lifecycle.jsonl')
+  const plan2 = [
+    {
+      thought: 'Step 1 tool call',
+      tool: { name: 'bash', args: { command: 'ls' } },
+      text: '',
+      afterTool: { text: '⚠ There was a network issue connecting to the server, please try again.' },
+    },
+    {
+      text: '⚠ There was a network issue connecting to the server, please try again.',
+    },
+    {
+      thought: 'Fresh session recovery',
+      text: 'Recovered via clean rebuild.',
+    },
+  ]
+  const h2 = makeHarness({
+    home: home2,
+    env: { FAKE_AGY_LIFECYCLE: lifecycle2, FAKE_AGY_PLAN: JSON.stringify(plan2) },
+  })
+  const base2 = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-patch-a-2', tools: [bash] }
+  const s2Step1 = await collect(h2.adapter.stream({ ...base2, messages: [s0, u1] }))
+  const [call2] = callsOf(s2Step1)
+  assert.ok(call2)
+  const a2 = asstMsg('a2', s2Step1)
+  const tr2 = { id: 'tr2', role: 'tool', toolCallId: call2.id, content: [{ type: 'text', text: 'fileC.java' }] }
+
+  // Initial failure keeps warm session
+  await assert.rejects(
+    () => collect(h2.adapter.stream({ ...base2, messages: [s0, u1, a2, tr2] })),
+    (err) => err?.code === 'TRANSPORT',
+  )
+  // First retry fails again without progress -> marks session dirty
+  await assert.rejects(
+    () => collect(h2.adapter.stream({ ...base2, messages: [s0, u1, a2, tr2] })),
+    (err) => err?.code === 'TRANSPORT',
+  )
+  // Second retry rebuilds cleanly in a new ACP session
+  const retry2 = await collect(h2.adapter.stream({ ...base2, messages: [s0, u1, a2, tr2] }))
+  assert.ok(retry2.some(c => c.type === 'text-delta' && c.text.includes('Recovered via clean rebuild.')))
+
+  const seen2 = h2.prompts()
+  assert.equal(seen2.length, 3)
+  assert.equal(seen2[1].session, seen2[0].session, 'first retry stays warm')
+  assert.notEqual(seen2[2].session, seen2[0].session, 'second retry rebuilds a fresh ACP session')
+  const events2 = readFileSync(lifecycle2, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.equal(events2.filter(e => e.op === 'new').length, 2, 'must open one replacement session after consecutive failure')
+})
+
+test('Patch B: overflow replay pins DSH compact-checkpoint and latest substantive human task while compacting bulky old tool outputs', async () => {
+  const history = []
+  history.push({
+    id: 'cp-1',
+    role: 'user',
+    source: { kind: 'compact-checkpoint' },
+    content: [{ type: 'text', text: `CHECKPOINT_ANCHOR: Prior architecture summary ${'s'.repeat(4000)}` }],
+  })
+  for (let i = 0; i < 10; i++) {
+    history.push(userMsg(`old-u-${i}`, `Old turn ${i}: ${'a'.repeat(4000)}`))
+    history.push({
+      id: `old-a-${i}`,
+      role: 'assistant',
+      content: [{ type: 'text', text: `Old reply ${i}: ${'b'.repeat(4000)}` }],
+      source: { kind: 'model', provider: 'antigravity', model: 'gemini-4-argon' },
+    })
+  }
+  const taskText = 'TASK_ANCHOR: Please supplement the missing API parameters in 需求9-招标异常公告-接口联调文档（前端版）.md after comparing with previous docs.'
+  history.push(userMsg('u-task', taskText))
+  history.push(userMsg('u-cont', '继续'))
+  for (let step = 0; step < 30; step++) {
+    const callId = `call_${step}`
+    history.push({
+      id: `asst-step-${step}`,
+      role: 'assistant',
+      content: [{ type: 'tool-call', id: callId, name: 'read', arguments: JSON.stringify({ path: `File${step}.java` }) }],
+      source: { kind: 'model', provider: 'antigravity', model: 'gemini-4-argon' },
+    })
+    history.push({
+      id: `tool-step-${step}`,
+      role: 'tool',
+      toolCallId: callId,
+      content: [{ type: 'text', text: `FILE_${step}_HEAD ${'x'.repeat(10_500)} FILE_${step}_TAIL` }],
+    })
+  }
+
+  const res = await replayPromptWithStats(history, [], async () => undefined, LOCKED_REPLAY_BUDGET_BYTES, false)
+  const fullText = res.blocks.filter(b => b.type === 'text').map(b => b.text).join('')
+  const totalBytes = Buffer.byteLength(fullText, 'utf8')
+  assert.ok(totalBytes <= LOCKED_REPLAY_BUDGET_BYTES, `replay must fit locked budget (${totalBytes} <= ${LOCKED_REPLAY_BUDGET_BYTES})`)
+  assert.ok(res.droppedMessages > 0, 'overflowing history must report droppedMessages > 0')
+
+  const cpPos = fullText.indexOf('CHECKPOINT_ANCHOR:')
+  const taskPos = fullText.indexOf('TASK_ANCHOR:')
+  const newestToolPos = fullText.indexOf('FILE_29_TAIL')
+  assert.ok(cpPos >= 0, 'DSH compact-checkpoint must survive overflow replay')
+  assert.ok(taskPos > cpPos, 'substantive human task must survive after compact-checkpoint in chronological order')
+  assert.ok(newestToolPos > taskPos, 'newest tool output must stay verbatim at the tail')
+  assert.match(fullText, /\[tool result truncated to fit the context replay budget\]/, 'bulky older tool outputs should be head-compacted to fit more recent turns')
+  assert.match(fullText, /history messages omitted to fit the context replay budget/)
+})

@@ -89,6 +89,8 @@ export interface Conversation {
   health: RouteHealth
   /** Automatic re-answer bookkeeping; replaced as a whole whenever the ACP session is replaced. */
   reanswer: ReanswerState
+  /** Request key preserved across a single transient upstream network blip so the next retry continues in place. */
+  resumeTransportKey: string | undefined
   promptGen: number
   promptSettled: Promise<void>
   knownIds: string[] | undefined

@@ -119,6 +119,8 @@ export class AntigravityRuntime {
     gateMutex = new KeyedMutex();
     /** Re-answer budget of each conversation's current user turn; survives ACP session replacement. */
     turnBudgets = new WeakMap();
+    /** Turns created to recover a warm ACP session after a transient upstream network blip (at most one retry without progress). */
+    transportRetries = new WeakSet();
     fingerprints = new RunFingerprintCache();
     winCredReadCache = new Map();
     runCmd;
@@ -250,7 +252,8 @@ export class AntigravityRuntime {
             || conv.accountId === undefined
             || conv.systemHash === undefined
             || conv.knownIds === undefined
-            || conv.dirty) {
+            || conv.dirty
+            || conv.resumeTransportKey !== undefined) {
             return;
         }
         this.sessions.save(conv.dshSessionId, {
@@ -1839,6 +1842,43 @@ export class AntigravityRuntime {
             yield* this.reanswer(conv, slot, proc, options, effort, systemText, preparedMessages, activeSchemas, tools, engineMode, promptCloak, effectiveCwd, sandboxMode, writableRoots);
             return;
         }
+        if (conv.resumeTransportKey !== undefined) {
+            const canResume = conv.resumeTransportKey === key
+                && conv.sessionId !== undefined
+                && conv.process === proc
+                && conv.model === options.model
+                && conv.effort === effort
+                && !conv.dirty
+                && historyPrefixIntact(conv, systemText, preparedMessages);
+            conv.resumeTransportKey = undefined;
+            if (canResume) {
+                const leadingSysNotice = this.consumeLeadingSystemDelta(conv, systemText, promptCloak);
+                const deferred = conv.pendingNextPromptText.splice(0);
+                const toolDelta = consumeToolDelta(conv, tools);
+                const resumeNotice = '[HARNESS_NOTICE] The previous generation was interrupted by a transient network issue. Continue directly from the latest user request and completed tool results already in this session without repeating completed actions.';
+                const resumeText = [...deferred, leadingSysNotice, toolDelta, resumeNotice].filter(Boolean).join('\n\n');
+                const blocks = [{ type: 'text', text: resumeText }];
+                const nextKnownIds = messageIds(preparedMessages);
+                conv.reportedToolCalls.clear();
+                const retryTurn = new AcpTurn(this.nextTurnTag(preparedMessages), engineMode === 'native');
+                this.transportRetries.add(retryTurn);
+                conv.turn = retryTurn;
+                conv.health.beginTurn();
+                conv.reanswer.key = key;
+                conv.reanswer.blocks = blocks;
+                conv.reanswer.blocksAreReplay = false;
+                conv.reanswer.awaiting = false;
+                conv.reanswer.freshSession = false;
+                if (conv.sessionId !== undefined)
+                    this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId));
+                this.lastAccount = slot.layout.id;
+                this.pool.touch(slot.layout.id);
+                this.startPrompt(conv, proc, blocks);
+                yield* this.pump(conv, slot, proc, options, effort, { nextKnownIds });
+                return;
+            }
+            conv.dirty = true;
+        }
         if (conv.turn !== undefined && conv.turn.pendingCalls.size > 0) {
             if (!historyPrefixIntact(conv, systemText, preparedMessages)) {
                 this.dropTurn(conv, 'The conversation history was compacted or rewritten; rebuilding the session from the harness history.');
@@ -2266,6 +2306,7 @@ export class AntigravityRuntime {
             lastReportedContextTokens: 0,
             health: new RouteHealth(purpose === MAIN_PURPOSE, () => this.fastDecodeWallTps()),
             reanswer: freshReanswer(),
+            resumeTransportKey: undefined,
             promptGen: 0,
             promptSettled: Promise.resolve(),
             knownIds: undefined,
@@ -2474,14 +2515,18 @@ export class AntigravityRuntime {
             if (conv.process !== proc)
                 continue;
             const crashedMidTurn = conv.turn !== undefined && !conv.turn.finished;
-            if (crashedMidTurn) {
+            const hadPendingTransportResume = conv.resumeTransportKey !== undefined;
+            if (crashedMidTurn || hadPendingTransportResume) {
                 this.sessions.forget(conv.dshSessionId);
+            }
+            if (crashedMidTurn) {
                 conv.turn?.events.push({ kind: 'error', error: new LlmError(labeled('TRANSPORT', `Antigravity ACP process exited: ${error.message}`), 'TRANSPORT') });
             }
             else {
                 this.persistConversation(conv);
             }
             this.releaseTenant(conv);
+            conv.resumeTransportKey = undefined;
             conv.sessionId = undefined;
             conv.process = undefined;
             conv.engineMode = undefined;
@@ -2500,7 +2545,7 @@ export class AntigravityRuntime {
             // pill already reported about them.
             conv.health = conv.health.reset({ keep: ['interceptedSteps', 'lastInterceptedState', 'agyCompactions', 'lastAgyCompaction', 'lastReplayTruncation'] });
             conv.reanswer = freshReanswer();
-            conv.dirty = crashedMidTurn;
+            conv.dirty = crashedMidTurn || hadPendingTransportResume;
         }
     }
     mountConversationBridge(conv, slot, engineMode, promptCloak, system, activeSchemas) {
@@ -2686,6 +2731,7 @@ export class AntigravityRuntime {
         this.resetUsageReading(conv);
         conv.health = conv.health.reset();
         conv.reanswer = freshReanswer();
+        conv.resumeTransportKey = undefined;
         conv.knownIds = undefined;
         conv.dirty = false;
     }
@@ -2963,6 +3009,35 @@ export class AntigravityRuntime {
                 this.sessions.forget(conv.dshSessionId);
                 await this.resetSession(conv);
                 throw new LlmError(labeled('TRANSPORT', 'Antigravity refreshed its model list and this session was pinned to a model it no longer offers; the ACP session was rebuilt, retrying with the current catalog.'), 'TRANSPORT');
+            }
+            if (failureCode(error) === 'TRANSPORT'
+                && conv.purpose === MAIN_PURPOSE
+                && conv.engineMode === 'bridge'
+                && turn.agentFailure === error
+                && turn.finished
+                && turn.pendingCalls.size === 0
+                && !turn.relaying
+                && (conv.reanswer.rounds > 0 || turn.toolSteps > 0)
+                && (!this.transportRetries.has(turn) || turn.toolSteps > 0)
+                && !conv.dirty
+                && conv.process === proc
+                && proc.alive
+                && conv.sessionId !== undefined
+                && conv.reanswer.key !== undefined
+                && options.signal?.aborted !== true) {
+                // agy reported a transient upstream network issue and closed only this
+                // generation while keeping its live worker and trajectory intact. Keep
+                // the warm ACP session for the immediate harness retry instead of
+                // tearing down the session and falling back to a 160KB replay.
+                conv.promptGen++;
+                conv.reportedToolCalls.clear();
+                if (conv.turn === turn)
+                    conv.turn = undefined;
+                conv.knownIds = ctx.nextKnownIds;
+                conv.resumeTransportKey = conv.reanswer.key;
+                await Promise.race([conv.promptSettled, delay(3_000)]);
+                this.host.log.info(`antigravity-acp: [${slot.layout.id}] keeping warm ACP session ${conv.sessionId} after transient network failure; next retry will continue in place`);
+                throw mapError(error);
             }
             conv.reportedToolCalls.clear();
             if (conv.turn === turn)

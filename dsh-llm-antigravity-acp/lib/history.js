@@ -30,6 +30,14 @@ const HISTORY_OPEN = '<dsh_history>\n';
 const HISTORY_CLOSE = '\n</dsh_history>\n\n';
 /** Upper bound of the omission notice, reserved before history is selected. */
 const OMISSION_NOTICE_RESERVE_BYTES = 128;
+/** Tool outputs older than the newest two history messages above this size are head-compacted during overflow replay. */
+const COMPACT_OLD_TOOL_THRESHOLD_BYTES = 8_192;
+/** Target size when head-compacting bulky older tool results during overflow replay. */
+const COMPACT_OLD_TOOL_TARGET_BYTES = 4_096;
+/** Maximum bytes reserved for a pinned DSH compaction checkpoint during overflow replay. */
+const MAX_PINNED_CHECKPOINT_BYTES = 32_768;
+/** Short follow-ups (e.g. "继续", "continue") also anchor the latest substantive human task before them. */
+const SHORT_CONTINUATION_USER_CHARS = 32;
 /** Maximum number of non-offloaded user images re-attached inline from kept history turns. */
 const MAX_REPLAY_HISTORY_IMAGES = 8;
 /** Total base64 byte ceiling across re-attached history images (after at least the newest image fits). */
@@ -689,39 +697,178 @@ async function resolveHistoryImages(kept, input, resolveImage) {
     }
     return attached.reverse();
 }
-function historyTranscript(history, budget, cloak = false) {
-    const parts = [];
-    let used = 0;
-    let dropped = 0;
-    for (let index = history.length - 1; index >= 0; index--) {
-        const message = history[index];
-        const rendered = renderTranscript([message], cloak);
-        const separator = parts.length === 0 ? 0 : 2;
-        const bytes = utf8Bytes(rendered);
-        if (used + separator + bytes > budget) {
-            if (parts.length === 0 && message.role === 'tool' && budget > 1024) {
-                const truncated = truncatedToolTranscript(message, budget, cloak);
-                if (truncated !== undefined) {
-                    parts.unshift(truncated);
-                    dropped = index;
-                }
-                else {
-                    dropped = index + 1;
+function isHumanUserMessage(message) {
+    if (message.role !== 'user')
+        return false;
+    const kind = messageSourceKind(message);
+    if (kind !== undefined && (BACKGROUND_USER_SOURCES.has(kind) || kind === 'compact-checkpoint'))
+        return false;
+    return renderBlocks(message.content).trim().length > 0;
+}
+function isCompactCheckpointMessage(message) {
+    return message.role === 'user'
+        && messageSourceKind(message) === 'compact-checkpoint'
+        && renderBlocks(message.content).trim().length > 0;
+}
+function selectPinnedAnchors(history, budget, cloak) {
+    const pinned = new Map();
+    if (budget < 2048 || history.length === 0)
+        return pinned;
+    let latestUserIdx;
+    let substantiveTaskIdx;
+    let checkpointIdx;
+    for (let i = history.length - 1; i >= 0; i--) {
+        const message = history[i];
+        if (checkpointIdx === undefined && isCompactCheckpointMessage(message)) {
+            checkpointIdx = i;
+        }
+        if (isHumanUserMessage(message)) {
+            if (latestUserIdx === undefined) {
+                latestUserIdx = i;
+                if (renderBlocks(message.content).trim().length > SHORT_CONTINUATION_USER_CHARS) {
+                    substantiveTaskIdx = i;
                 }
             }
-            else {
-                dropped = index + 1;
+            else if (substantiveTaskIdx === undefined && renderBlocks(message.content).trim().length > SHORT_CONTINUATION_USER_CHARS) {
+                substantiveTaskIdx = i;
+            }
+        }
+        if (latestUserIdx !== undefined && substantiveTaskIdx !== undefined && checkpointIdx !== undefined)
+            break;
+    }
+    const candidates = [];
+    const seen = new Set();
+    const pushCandidate = (index, capBytes) => {
+        if (index === undefined || seen.has(index) || capBytes < 256)
+            return;
+        seen.add(index);
+        candidates.push({ index, capBytes });
+    };
+    const userCap = Math.floor(budget * 0.35);
+    const checkpointCap = Math.min(MAX_PINNED_CHECKPOINT_BYTES, Math.floor(budget * 0.25));
+    pushCandidate(substantiveTaskIdx, userCap);
+    pushCandidate(latestUserIdx, userCap);
+    pushCandidate(checkpointIdx, checkpointCap);
+    const maxAnchorPool = Math.max(0, budget - Math.floor(budget * 0.40));
+    let reserved = 0;
+    for (const { index, capBytes } of candidates) {
+        const message = history[index];
+        const raw = renderTranscript([message], cloak);
+        const rawBytes = utf8Bytes(raw);
+        const rendered = rawBytes <= capBytes ? raw : truncatedUserTranscript(message, capBytes, cloak);
+        if (rendered === undefined)
+            continue;
+        const bytes = utf8Bytes(rendered);
+        const cost = bytes + 2 + OMISSION_NOTICE_RESERVE_BYTES + 2;
+        if (reserved + cost > maxAnchorPool)
+            continue;
+        pinned.set(index, { rendered, bytes });
+        reserved += cost;
+    }
+    return pinned;
+}
+function historyTranscript(history, budget, cloak = false) {
+    const verbatim = [];
+    let totalBytes = 0;
+    let fitsVerbatim = true;
+    for (let index = 0; index < history.length; index++) {
+        const rendered = renderTranscript([history[index]], cloak);
+        const separator = verbatim.length === 0 ? 0 : 2;
+        const bytes = utf8Bytes(rendered);
+        if (totalBytes + separator + bytes > budget) {
+            fitsVerbatim = false;
+            break;
+        }
+        verbatim.push(rendered);
+        totalBytes += separator + bytes;
+    }
+    if (fitsVerbatim) {
+        const text = verbatim.length === 0 ? '' : `${HISTORY_OPEN}${verbatim.join('\n\n')}${HISTORY_CLOSE}`;
+        return { text, kept: history, dropped: 0 };
+    }
+    const pinned = selectPinnedAnchors(history, budget, cloak);
+    const unreached = new Set(pinned.keys());
+    const reservedBytes = () => {
+        let sum = 0;
+        for (const idx of unreached) {
+            sum += pinned.get(idx).bytes + 2 + OMISSION_NOTICE_RESERVE_BYTES + 2;
+        }
+        return sum;
+    };
+    const tail = [];
+    let used = 0;
+    for (let index = history.length - 1; index >= 0; index--) {
+        const message = history[index];
+        const wasPinned = unreached.delete(index);
+        const available = Math.max(0, budget - reservedBytes());
+        const separator = tail.length === 0 ? 0 : 2;
+        let rendered = renderTranscript([message], cloak);
+        let bytes = utf8Bytes(rendered);
+        if (!wasPinned && message.role === 'tool' && index < history.length - 2 && bytes > COMPACT_OLD_TOOL_THRESHOLD_BYTES) {
+            const compacted = truncatedToolTranscript(message, COMPACT_OLD_TOOL_TARGET_BYTES, cloak);
+            if (compacted !== undefined) {
+                const compactedBytes = utf8Bytes(compacted);
+                if (compactedBytes < bytes) {
+                    rendered = compacted;
+                    bytes = compactedBytes;
+                }
+            }
+        }
+        else if (wasPinned && used + separator + bytes > available) {
+            const fallback = pinned.get(index);
+            rendered = fallback.rendered;
+            bytes = fallback.bytes;
+        }
+        if (used + separator + bytes > available) {
+            if (wasPinned)
+                unreached.add(index);
+            if (tail.length === 0 && message.role === 'tool' && available > 1024) {
+                const truncated = truncatedToolTranscript(message, available, cloak);
+                if (truncated !== undefined) {
+                    tail.unshift({ index, text: truncated });
+                }
             }
             break;
         }
-        parts.unshift(rendered);
+        tail.unshift({ index, text: rendered });
         used += separator + bytes;
     }
-    const kept = parts.length === 0 ? [] : history.slice(dropped);
-    if (dropped > 0)
-        parts.unshift(`[Earlier ${dropped} history messages omitted to fit the context replay budget]`);
+    const merged = [
+        ...[...unreached].map(index => ({ index, text: pinned.get(index).rendered })),
+        ...tail,
+    ].sort((a, b) => a.index - b.index);
+    const parts = [];
+    let prevIndex = -1;
+    for (const entry of merged) {
+        const gap = entry.index - prevIndex - 1;
+        if (gap > 0) {
+            parts.push(prevIndex === -1
+                ? `[Earlier ${gap} history messages omitted to fit the context replay budget]`
+                : `[${gap} history messages omitted to fit the context replay budget]`);
+        }
+        parts.push(entry.text);
+        prevIndex = entry.index;
+    }
+    if (merged.length > 0 && prevIndex < history.length - 1) {
+        parts.push(`[${history.length - 1 - prevIndex} later history messages omitted to fit the context replay budget]`);
+    }
+    const kept = merged.map(entry => history[entry.index]);
+    const dropped = history.length - merged.length;
     const text = parts.length === 0 ? '' : `${HISTORY_OPEN}${parts.join('\n\n')}${HISTORY_CLOSE}`;
     return { text, kept, dropped };
+}
+function truncatedUserTranscript(message, budget, cloak = false) {
+    const marker = '\n[message truncated to fit the context replay budget]';
+    let limit = budget - utf8Bytes(marker);
+    for (let attempt = 0; attempt < 8 && limit > 0; attempt++) {
+        const content = [{ type: 'text', text: `${headWithinBytes(renderBlocks(message.content), limit)}${marker}` }];
+        const rendered = renderTranscript([{ ...message, content }], cloak);
+        const bytes = utf8Bytes(rendered);
+        if (bytes <= budget)
+            return rendered;
+        limit -= bytes - budget;
+    }
+    return undefined;
 }
 function truncatedToolTranscript(message, budget, cloak = false) {
     const marker = '\n[tool result truncated to fit the context replay budget]';
