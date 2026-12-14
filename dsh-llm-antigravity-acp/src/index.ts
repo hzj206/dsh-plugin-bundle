@@ -19,6 +19,7 @@ import type { AcpChild, AcpSpawner } from './acp-process.ts'
 import { FALLBACK_MODELS } from './catalog.ts'
 import { installRealUsageCompactionCalibrator, type TokenMeterLike } from './compaction-calibration.ts'
 import { Config, current, type AccountProfile } from './config.ts'
+import { DEFAULT_HANDOFF_SEGMENTS, installDshHandoff } from './dsh-handoff.ts'
 import type { ImageResolver } from './history.ts'
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual, type MigrationResult } from './migrate.ts'
 import { pruneOldAcpLogs, reapOrphanAntigravityProcesses, type CommandOutput, type CommandRunner } from './preflight.ts'
@@ -450,6 +451,18 @@ export function apply(ctx: Context, config: Config): void {
       configVersion: current(config.configVersion),
       warn: message => ctx.logger.warn(message),
     })
+  })
+
+  // Optional: older compositions without a compaction service can still use
+  // the adapter but may never silently truncate a Bridge history to fit.
+  installDshHandoff(ctx, {
+    provider: config.provider,
+    enabled: () => !disposed && runtime.engineMode() === 'bridge',
+    cloak: () => runtime.promptCloak(),
+    limit: config.maxHandoffSegments ?? DEFAULT_HANDOFF_SEGMENTS,
+    contextWindow: model => runtime.contextWindowFor(model),
+    reduced: id => runtime.hasReducedBinding(id),
+    consumeOversize: (id, signal) => runtime.consumeOversizedSummary(id, signal),
   })
 
   ctx.inject(['tokenMeter'], (meterCtx) => {

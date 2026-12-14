@@ -33,7 +33,7 @@ export const UNLOCKED_REPLAY_BUDGET_BYTES = 2_200_000
 export const LOCKED_REPLAY_BUDGET_BYTES = 160_000
 
 /** Maximum number of non-offloaded user images re-attached inline from kept history turns. */
-const MAX_REPLAY_HISTORY_IMAGES = 8
+export const MAX_REPLAY_HISTORY_IMAGES = 8
 /** Total base64 byte ceiling across all re-attached history images. */
 const MAX_REPLAY_HISTORY_IMAGE_BYTES = 12 * 1024 * 1024
 
@@ -86,7 +86,7 @@ export interface PreparedNativeRequest {
   sessionContext: NativeSessionContext
 }
 
-function messageSourceKind(message: RequestMessage): string | undefined {
+export function messageSourceKind(message: RequestMessage): string | undefined {
   const source = (message as { source?: { kind?: unknown } }).source
   return typeof source?.kind === 'string' ? source.kind : undefined
 }

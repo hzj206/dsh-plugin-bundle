@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AntigravityRuntime } from '../lib/runtime.js'
 import { AntigravityAdapter } from '../lib/adapter.js'
+import { DshHandoff, HANDOFF_REQUIRED } from '../lib/dsh-handoff.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fake = join(here, 'fake-agy.mjs')
@@ -31,7 +32,7 @@ function account(id, extra = {}) {
  * carrying the fake's `QUOTA` directive answers with the quota error the real
  * CLI reports for an exhausted weekly window. The other accounts stay healthy.
  */
-function makeRuntime({ accounts = [], quotaAccounts = [], omitArgonAccounts = [], usageByHome = {} } = {}) {
+function makeRuntime({ accounts = [], quotaAccounts = [], omitArgonAccounts = [], usageByHome = {}, plans = {} } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'agy-multi-account-test-'))
   const armedHomes = new Set(quotaAccounts.map(entry => entry.homeDir))
   const noArgonHomes = new Set(omitArgonAccounts.map(entry => entry.homeDir))
@@ -51,6 +52,7 @@ function makeRuntime({ accounts = [], quotaAccounts = [], omitArgonAccounts = []
       delete childEnv.FAKE_AGY_OMIT_MODELS
       childEnv.FAKE_AGY_LOG = join(env?.HOME ?? home, 'prompts.jsonl')
       if (env?.HOME !== undefined && armedHomes.has(env.HOME)) childEnv.FAKE_AGY_FAIL = 'quota'
+      if (plans[env?.HOME]) childEnv.FAKE_AGY_PLAN = JSON.stringify(plans[env.HOME])
       if (env?.HOME !== undefined && noArgonHomes.has(env.HOME)) childEnv.FAKE_AGY_OMIT_MODELS = 'gemini-4-argon'
       const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], { cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] })
       let stderr = ''
@@ -104,6 +106,56 @@ const textOf = chunks => chunks.filter(c => c.type === 'text-delta').map(c => c.
 const assistantFrom = (id, chunks) => assistant(id, chunks.filter(c => c.type === 'block-end').map(c => c.block))
 /** Open cooldown families of one account, sorted for stable comparisons. */
 const cooldownsOf = (runtime, id) => runtime.status().accounts.find(row => row.id === id).cooldowns.map(row => row.family).sort()
+
+test('late quota failover: the new account receives full DSH segments then one current task, never a clipped prompt', async () => {
+  const a = account('a'), b = account('b')
+  const { runtime, adapter, prompts } = makeRuntime({accounts:[a,b],quotaAccounts:[a],
+    plans:{[b.homeDir]:[{text:'DSH_SUMMARY_OF_OLD_WORK'},{text:'TASK_COMPLETED'}]}})
+  const base={provider:'antigravity',model:'claude-opus-5-5',sessionId:'late-quota'}
+  const old=user('first','START_OF_PRIOR_WORK'+'x'.repeat(88000)+'END_OF_PRIOR_WORK')
+  const output=await collect(adapter.stream({...base,messages:[sys,old]}))
+  const events=[sys,old,assistantFrom('answer',output),user('follow','BEGIN_FOLLOWUP'+'y'.repeat(88000)+'END_FOLLOWUP')]
+  const second=await collect(adapter.stream({...base,messages:[...events]}))
+  events.push(assistantFrom('answer-2',second),user('new','QUOTA SINGLE_CURRENT_TASK'))
+  const session={id:base.sessionId, surface:{nodes:events.map((_,i)=>i),replaceGeneration:0},
+    eventAt:seq=>({seq,type:seq===0?'system/message':'message',message:events[seq]}),
+    deriveEventMessage:e=>e.message, requestHeader:()=>({config:base})}
+  const messages=()=>session.surface.nodes.map(i=>events[i])
+  const send=()=>collect(adapter.stream({...base,messages:messages()}))
+  await assert.rejects(send(),{code:HANDOFF_REQUIRED})
+  assert.equal(prompts(a).length,3)
+  assert.equal(prompts(b).length,0)
+  assert.equal(runtime.sessions.get(base.sessionId),undefined)
+  const service={config:{auto:true},async compactRegion(first,last,owner,signal){
+    assert.equal(owner.session,session)
+    const shadowedSeqs=session.surface.nodes.slice(first,last+1)
+    const opts={...base,signal,purpose:'compaction',messages:[sys,...shadowedSeqs.map(i=>events[i]),user('instruction','summarize')]}
+    const summary=textOf(await collect(adapter.stream(opts)))
+    assert.equal(summary,'DSH_SUMMARY_OF_OLD_WORK')
+    assert.equal(runtime.sessions.get(base.sessionId),undefined,'a summary must not overwrite the main binding')
+    events.push({...user('checkpoint',summary),source:{kind:'compact-checkpoint'}})
+    session.surface.nodes.splice(first,shadowedSeqs.length,events.length-1)
+    session.surface.replaceGeneration++
+    return {shadowedSeqs}
+  }}
+  const handoff=new DshHandoff(service,{provider:base.provider,limit:4,enabled:()=>true,cloak:()=>false})
+  const retry=await handoff.recover({provider:base.provider,agent:{session},signal:new AbortController().signal,
+    failure:{code:HANDOFF_REQUIRED},turn:2,step:1},async()=>undefined)
+  assert.equal(retry.kind,'retry')
+  assert.equal(textOf(await send()),'TASK_COMPLETED')
+  assert.equal(runtime.sessions.get(base.sessionId).accountId,'b')
+  assert.deepEqual(cooldownsOf(runtime,'a'),['claude'])
+  assert.deepEqual(cooldownsOf(runtime,'b'),[])
+  assert.equal(prompts(a).length,3)
+  assert.equal(prompts(b).length,2)
+  const [summary,task]=prompts(b)
+  assert.notEqual(summary.session,task.session)
+  assert.match(summary.text,/START_OF_PRIOR_WORK[\s\S]*END_OF_PRIOR_WORK/)
+  assert.doesNotMatch(summary.text,/SINGLE_CURRENT_TASK/)
+  assert.match(task.text,/DSH_SUMMARY_OF_OLD_WORK[\s\S]*BEGIN_FOLLOWUP[\s\S]*END_FOLLOWUP[\s\S]*SINGLE_CURRENT_TASK/)
+  assert.equal(task.text.match(/SINGLE_CURRENT_TASK/g).length,1)
+  assert.doesNotMatch(task.text,/omitted to fit/)
+})
 
 test('a quota failure on the chosen account fails the same step over to the next account', async () => {
   const a = account('a')

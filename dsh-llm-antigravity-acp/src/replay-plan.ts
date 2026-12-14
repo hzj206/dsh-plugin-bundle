@@ -14,13 +14,15 @@ export interface ReplayPolicy {
   protectTask?: boolean
   /** Defaults to false with task protection, true for legacy callers. */
   includeHistoryImages?: boolean
-  /** Refuse any lossy text projection, particularly for a compaction request. */
+  /** Require all replay text but keep old media as references in ordinary Bridge calls. */
+  requireText?: boolean
+  /** Summary requests additionally require every non-offloaded attachment. */
   requireComplete?: boolean
 }
 
 /** Deliberately carries no message text, attachment identifiers or tool data. */
 export class ReplayIntegrityError extends Error {
-  constructor() {
+  constructor(readonly overTextBudget = false) {
     super('The ACP prompt cannot fit its text budget without losing required context.')
     this.name = 'ReplayIntegrityError'
   }
@@ -106,7 +108,7 @@ export function planReplayText(
   if (liveBytes + historyBytes <= maxBytes) {
     for (const row of history) selected.set(row, row.text)
   } else {
-    if (policy.requireComplete) throw new ReplayIntegrityError()
+    if (policy.requireComplete || policy.requireText) throw new ReplayIntegrityError(true)
     remaining -= liveBytes
     if (policy.protectTask) {
       // All live instructions remain verbatim. Only known replaceable notices

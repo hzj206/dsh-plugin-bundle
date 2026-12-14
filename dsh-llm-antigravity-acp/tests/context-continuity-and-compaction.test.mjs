@@ -432,8 +432,8 @@ test('Unit 2E: in-history system update after model switch does not re-emit mode
   assert.match(fSeen[1].system, /Rule E: Preserved across fallback/, 'new session system prompt carries the updated leading system rule')
 })
 
-test('Unit 3D: replay truncation surfaces in sessionHealth + warnings, RouteHealth preserves context notices across reset, and configure() syncs agy settings.json', async () => {
-  const { home, runtime, adapter, warnings } = makeHarness()
+test('Unit 3D: native replay truncation surfaces in sessionHealth + warnings, RouteHealth preserves context notices across reset, and configure() syncs agy settings.json', async () => {
+  const { home, runtime, adapter, warnings } = makeHarness({ config: { engineMode: 'native' } })
   const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-replay-health' }
   const bigHistory = [sysMsg('s0', makeDshSystem('gemini-4-argon'))]
   for (let i = 0; i < 30; i++) {
@@ -498,6 +498,45 @@ const incident = () => [
   { ...userMsg('switch', 'now on another model'), source: { kind: 'model-selection' } },
 ]
 
+test('Bridge cold handoff never runs a clipped DSH history or acknowledges omitted messages as inherited', async () => {
+  const h = makeHarness({ env: withPlan([{text:'MUST_NOT_BE_SENT'}]) })
+  await assert.rejects(step(h,'over-cap',incident(),{tools:[receiptTool]}), e => e.code === 'AGY_HANDOFF_REQUIRED')
+  assert.equal(h.prompts().length,0)
+  assert.equal(h.runtime.sessions.get('over-cap'),undefined)
+  const closed = [incident()[0],userMsg('last','NEW_DSH_TASK')]
+  await step(h,'over-cap',closed)
+  assert.match(h.prompts()[0].text,/PRIOR_SUMMARY_97[\s\S]*NEW_DSH_TASK/)
+})
+
+test('a v0.6.13 partial binding is not evidence of a full DSH prefix at restart', async () => {
+  const h = makeHarness(), old = userMsg('a','PRIOR_STATE')
+  const r = await step(h,'old-reduced',[old])
+  await h.runtime.dispose()
+  const path = join(h.home,'session-index.json'), index = JSON.parse(readFileSync(path,'utf8'))
+  index['old-reduced'].replayReduced = true
+  writeFileSync(path,JSON.stringify(index))
+  const next = makeHarness({home:h.home})
+  await step(next,'old-reduced',[old,asstMsg('b',r),userMsg('c','CONTINUE_TASK')])
+  assert.equal(next.mcps().some(x=>x.op==='load'),false)
+  assert.match(next.prompts().at(-1).text,/PRIOR_STATE[\s\S]*CONTINUE_TASK/)
+  assert.notEqual(next.runtime.sessions.get('old-reduced').replayReduced,true)
+})
+
+test('a measured model window is not replaced by an unrelated sibling preflight guess', async () => {
+  const account = id => ({id,enabled:true,displayName:'',home:'',env:{},contextWindow:0,visibleModels:[],weight:1,priority:1})
+  const h = makeHarness({config:{accounts:[account('a'),account('b')]},contextWindow:1048576})
+  const a=h.runtime.slots.get('a'), b=h.runtime.slots.get('b')
+  a.preflight = b.preflight = {unlock:{status:'unknown'}}
+  const model='gemini-4-neon'
+  assert.equal(h.runtime.contextWindowFor(model),256000)
+  a.observedWindows.set(model,512000)
+  assert.equal((await h.adapter.resolveModel('antigravity',model)).context.contextWindow,512000)
+  assert.equal(h.runtime.contextWindowFor('gemini-4-hydrogen'),256000)
+  b.observedWindows.set(model,256000)
+  assert.equal(h.runtime.contextWindowFor(model),256000,'a measured smaller sibling still constrains the global route')
+  assert.equal(h.runtime.contextWindowFor(model,'a'),512000,'session status follows the serving account')
+})
+
 test('version + exact digest + handshake required; never interpret unlock as a step budget', () => {
   const pre = { binary: 'fake', version: '1.5.30', unlock: { status: 'unlocked' } }
   const sha = 'b'.repeat(64), profiles = [{ version: '1.5.30', sha256: sha, maxInputBytes: 500000 }]
@@ -543,7 +582,11 @@ test('old capability on disk or cached in a live front cannot restore a stale wo
 
 test('incident reconstruction stays bounded and observable, guard refuses incomplete auxiliary snapshots without erasing the main binding', async () => {
   const h = makeHarness({ env: withPlan([{ text: 'ok' }]) })
-  const msgs = incident()
+  const originalHistory = incident()
+  await assert.rejects(step(h, 'incident', originalHistory), {code:'AGY_HANDOFF_REQUIRED'})
+  assert.equal(h.prompts().length,0)
+  // Only a valid, smaller DSH surface may start the main worker.
+  const msgs = [...originalHistory.slice(0, 2), ...originalHistory.slice(-12)]
   const first = await step(h, 'incident', msgs)
   const sent = h.prompts()[0]
   assert.ok(sent.text.endsWith('TASK_927_请检查附件接口'))
@@ -551,8 +594,8 @@ test('incident reconstruction stays bounded and observable, guard refuses incomp
   assert.equal(sent.images, 0)
   assert.ok(Buffer.byteLength(sent.text) <= 160000)
   const index = () => JSON.parse(readFileSync(join(h.home, 'session-index.json'), 'utf8')).incident
-  assert.equal(index().replayReduced, true)
-  for (const original of [msgs, [userMsg('u', 'x'.repeat(161000))], [toolMsg('t', 'a', 'x'.repeat(161000))], [{ ...toolMsg('t', 'a', ''), content: [{ type: 'image', attachment: { attachmentId: 'only-image' } }] }]]) {
+  assert.notEqual(index().replayReduced, true)
+  for (const original of [originalHistory, [userMsg('u', 'x'.repeat(161000))], [toolMsg('t', 'a', 'x'.repeat(161000))], [{ ...toolMsg('t', 'a', ''), content: [{ type: 'image', attachment: { attachmentId: 'only-image' } }] }]]) {
     await assert.rejects(step(h, 'incident', [...original, { role: 'user', content: [{ type: 'text', text: 'summarize' }] }], { purpose: 'compaction' }), failedIntegrity)
     assert.equal(index().acpSessionId, sent.session)
   }
@@ -562,7 +605,8 @@ test('incident reconstruction stays bounded and observable, guard refuses incomp
   assert.equal(h.prompts().at(-1).text, 'one more')
   await h.runtime.dispose()
   const notices = makeHarness({ home: h.home }).runtime.status().contextNotices.incident
-  assert.ok(notices.some(n => n.droppedMessages > 0 && n.omittedHistoryImages === 1))
+  assert.ok(!notices.some(n => n.reason === 'too-large' && n.kind === 'blocked'), 'successful handoff must not leave a false terminal warning')
+  assert.ok(notices.some(n => n.droppedMessages === 0 && n.omittedHistoryImages === 1))
   assert.ok(notices.some(n => n.reason === 'incomplete-summary'))
   assert.doesNotMatch(JSON.stringify(notices), /TASK_927|old-img/)
 })
@@ -572,13 +616,17 @@ test('unverifiable extended input never hands a proposed tool to DSH, and the ne
     config: { verifiedReplayProfiles: [{ version: '1.5.27', sha256: await computeBinaryDigest(fakeAgy, true), maxInputBytes: 500000 }] },
     env: withPlan([{ tool: { name: 'echo', args: {} } }, { text: 'safe retry' }]) })
   const output = []
+  // Exercise the verified 160–500KB range without sacrificing any text.
+  const extended = [...incident().slice(0, 42), ...incident().slice(-2)]
   await assert.rejects(async () => {
-    for await (const c of h.adapter.stream({ sessionId: 'risky', provider: 'antigravity', model: 'gemini-3.8-flash', tools: [receiptTool], messages: incident() })) output.push(c)
+    for await (const c of h.adapter.stream({ sessionId: 'risky', provider: 'antigravity', model: 'gemini-3.8-flash', tools: [receiptTool], messages: extended })) output.push(c)
   }, failedIntegrity)
   assert.deepEqual(callsOf(output), [])
   assert.equal(h.runtime.status().contextNotices.risky.at(-1).reason, 'no-usage')
   assert.equal(h.runtime.sessions.get('risky'), undefined)
-  await step(h, 'risky', incident(), { model: 'gemini-3.8-flash' })
+  await assert.rejects(step(h, 'risky', extended, { model: 'gemini-3.8-flash' }), {code:'AGY_HANDOFF_REQUIRED'})
+  assert.equal(h.prompts().length, 1)
+  await step(h, 'risky', [extended[0], ...extended.slice(-2)], { model: 'gemini-3.8-flash' })
   assert.ok(Buffer.byteLength(h.prompts()[0].text) > 160000)
   assert.ok(Buffer.byteLength(h.prompts()[1].text) <= 160000)
 })
@@ -614,8 +662,58 @@ test('late and batched checkpoints block the next prompt; an unreadable cursor n
   assert.equal(h.runtime.sessions.get('cp'), undefined)
 })
 
+test('oversized summary signals only the originating turn, sends no prompt and never mounts MCP', async () => {
+  const h = makeHarness({ env: withPlan([{text:'summary from fake',gen:{inputTokens:1420,outputTokens:59}}, {tool:{name:'echo'},text:'done'}]) })
+  const a = new AbortController(), b = new AbortController()
+  const summarize = messages => step(h, 'scope', [...messages, {role:'user',content:[{type:'text',text:'summarize'}]}],
+    {purpose:'compaction', tools:[receiptTool],signal:a.signal})
+  await assert.rejects(summarize(incident()),failedIntegrity)
+  assert.equal(h.runtime.consumeOversizedSummary('other',a.signal),false)
+  assert.equal(h.runtime.consumeOversizedSummary('scope',b.signal),false)
+  assert.equal(h.runtime.consumeOversizedSummary('scope',a.signal),true)
+  assert.equal(h.runtime.consumeOversizedSummary('scope',a.signal),false)
+  assert.equal(h.mcps().length,0)
+  const summary=await summarize([userMsg('q','first')])
+  const charges=summary.filter(c=>c.type==='usage')
+  assert.equal(charges.length,1)
+  assert.equal(charges[0].usage.inputTokens,1420)
+  assert.equal(h.runtime.slots.get('default').usage.inputTokens,1420, 'held summary is charged once to its account')
+  assert.equal(h.mcps()[0].url,undefined)
+  assert.equal(h.runtime.sessions.get('scope'),undefined)
+  const messages=[{...userMsg('c1','CM1'),source:{kind:'compact-checkpoint'}},
+    {...userMsg('c2','CM2'),source:{kind:'compact-checkpoint'}}, userMsg('q','new task')]
+  const chunks=await step(h,'scope',messages,{tools:[receiptTool]})
+  const [call]=callsOf(chunks)
+  assert.equal(call.name,'echo')
+  assert.ok(h.mcps()[1].url)
+  assert.match(h.prompts()[1].text,/<dsh_history>[\s\S]*CM1[\s\S]*CM2[\s\S]*<\/dsh_history>[\s\S]*new task/)
+  await step(h,'scope',[...messages,asstMsg('ack',chunks),toolMsg('tool',call.id,'completed once')],{tools:[receiptTool]})
+  assert.equal(h.prompts().length,2,'DSH delivers the receipt to the parked MCP call without reexecution')
+})
+
+test('the actual worker budget wins over unrelated verified profiles; unavailable media never triggers a text-size retry', async () => {
+  const h=makeHarness({config:{verifiedReplayProfiles:[{version:'2.1.0',sha256:'f'.repeat(64),maxInputBytes:500000}]}})
+  const signal=new AbortController().signal
+  const instruction={role:'user',content:[{type:'text',text:'summarize'}]}
+  const opts={purpose:'compaction',signal}
+  await assert.rejects(step(h,'actual',[userMsg('big','x'.repeat(170000)),instruction],opts),failedIntegrity)
+  assert.equal(h.runtime.consumeOversizedSummary('actual',signal),true)
+  await assert.rejects(step(h,'actual',[incident()[1],instruction],opts),failedIntegrity)
+  assert.equal(h.runtime.consumeOversizedSummary('actual',signal),false)
+  assert.equal(h.prompts().length,0)
+})
+
+test('cancellation during summary attachment resolution never starts an ACP prompt or updates main state', async () => {
+  const h=makeHarness(), ctrl=new AbortController()
+  h.runtime.host.readImage=async()=>{ctrl.abort();return {data:'AA==',mimeType:'image/png'}}
+  await assert.rejects(step(h,'cancelled',[incident()[1],userMsg('instruction','summarize')],
+    {purpose:'compaction',signal:ctrl.signal}),{name:'AbortError'})
+  assert.equal(h.prompts().length,0)
+  assert.equal(h.runtime.sessions.get('cancelled'),undefined)
+})
+
 test('never publish a partial compaction response when output hits the generation cap', async () => {
-  const h = makeHarness({ config: { longDecodeContinuations: 0 }, env: withPlan([{ text: 'not a complete checkpoint', stop:'max_tokens' }]) })
+  const h = makeHarness({ config: { longDecodeContinuations: 3 }, env: withPlan([{ text: 'not a complete checkpoint', stop:'max_tokens' }]) })
   const chunks = []
   await assert.rejects(async () => {
     for await (const c of h.adapter.stream({ provider: 'antigravity', sessionId:'partial', model:'gemini-4-argon', purpose:'compaction',

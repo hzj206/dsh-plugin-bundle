@@ -15,6 +15,7 @@ import { AntigravityAdapter } from './adapter.js';
 import { FALLBACK_MODELS } from './catalog.js';
 import { installRealUsageCompactionCalibrator } from './compaction-calibration.js';
 import { current } from './config.js';
+import { DEFAULT_HANDOFF_SEGMENTS, installDshHandoff } from './dsh-handoff.js';
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual } from './migrate.js';
 import { pruneOldAcpLogs, reapOrphanAntigravityProcesses } from './preflight.js';
 import { AntigravityRemote, registerRemote } from './remote.js';
@@ -425,6 +426,17 @@ export function apply(ctx, config) {
             configVersion: current(config.configVersion),
             warn: message => ctx.logger.warn(message),
         });
+    });
+    // Optional: older compositions without a compaction service can still use
+    // the adapter but may never silently truncate a Bridge history to fit.
+    installDshHandoff(ctx, {
+        provider: config.provider,
+        enabled: () => !disposed && runtime.engineMode() === 'bridge',
+        cloak: () => runtime.promptCloak(),
+        limit: config.maxHandoffSegments ?? DEFAULT_HANDOFF_SEGMENTS,
+        contextWindow: model => runtime.contextWindowFor(model),
+        reduced: id => runtime.hasReducedBinding(id),
+        consumeOversize: (id, signal) => runtime.consumeOversizedSummary(id, signal),
     });
     ctx.inject(['tokenMeter'], (meterCtx) => {
         const tokenMeter = meterCtx.get('tokenMeter');

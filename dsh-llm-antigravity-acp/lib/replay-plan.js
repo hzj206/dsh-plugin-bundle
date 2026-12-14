@@ -6,8 +6,10 @@ const GAP = Buffer.byteLength(SEPARATOR);
 const ENVELOPE = Buffer.byteLength(HISTORY_OPEN + HISTORY_CLOSE) - GAP;
 /** Deliberately carries no message text, attachment identifiers or tool data. */
 export class ReplayIntegrityError extends Error {
-    constructor() {
+    overTextBudget;
+    constructor(overTextBudget = false) {
         super('The ACP prompt cannot fit its text budget without losing required context.');
+        this.overTextBudget = overTextBudget;
         this.name = 'ReplayIntegrityError';
     }
 }
@@ -65,8 +67,8 @@ export function planReplayText(history, input, maxBytes, policy, shortenTool, co
             selected.set(row, row.text);
     }
     else {
-        if (policy.requireComplete)
-            throw new ReplayIntegrityError();
+        if (policy.requireComplete || policy.requireText)
+            throw new ReplayIntegrityError(true);
         remaining -= liveBytes;
         if (policy.protectTask) {
             // All live instructions remain verbatim. Only known replaceable notices

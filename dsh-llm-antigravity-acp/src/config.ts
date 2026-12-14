@@ -130,6 +130,8 @@ export interface Config {
   longDecodeContinuations: Volatile<number>
   /** Start the ACP process and read the model catalog at plugin load. */
   warmup: boolean
+  /** Ceiling on extra DSH-owned summary transactions in one user turn. Zero disables automatic handoffs. */
+  maxHandoffSegments?: number
   /** Minimum interval between quota refreshes (default 5 minutes to reduce idle background traffic). */
   quotaTtlMs: number
   /** Intervention level of the Gemini 4 flagship (Argon / Carbon / Neon / Hydrogen) route-health fingerprint; see {@link DEGRADE_ACTIONS}. */
@@ -197,6 +199,7 @@ export const Config: z<Config> = z.object({
   relayAfterMs: z.number().step(1).min(5_000).max(165_000).default(85_000),
   longDecodeContinuations: maybeVolatile(z.number().step(1).min(0).max(16).default(3)),
   warmup: z.boolean().default(true),
+  maxHandoffSegments: z.number().step(1).min(0).max(64).default(4),
   quotaTtlMs: z.number().step(1).min(5_000).default(300_000),
   degradeAction: maybeVolatile(z.union(DEGRADE_ACTIONS).default('truncation')),
   fastDecodeWallTps: maybeVolatile(z.object({

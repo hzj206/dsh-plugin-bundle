@@ -26,7 +26,7 @@ export const UNLOCKED_REPLAY_BUDGET_BYTES = 2_200_000;
  */
 export const LOCKED_REPLAY_BUDGET_BYTES = 160_000;
 /** Maximum number of non-offloaded user images re-attached inline from kept history turns. */
-const MAX_REPLAY_HISTORY_IMAGES = 8;
+export const MAX_REPLAY_HISTORY_IMAGES = 8;
 /** Total base64 byte ceiling across all re-attached history images. */
 const MAX_REPLAY_HISTORY_IMAGE_BYTES = 12 * 1024 * 1024;
 /** Replaceable context only. Never drop live rules, sandbox snapshots or opaque producer input as noise. */
@@ -37,7 +37,7 @@ const REDUCIBLE_USER_SOURCES = new Set(['time-context', 'model-selection', 'skil
  * receives a meaningful instruction instead of an empty prompt.
  */
 export const EMPTY_INPUT_CONTINUATION = 'Continue the task from the latest tool results above.';
-function messageSourceKind(message) {
+export function messageSourceKind(message) {
     const source = message.source;
     return typeof source?.kind === 'string' ? source.kind : undefined;
 }

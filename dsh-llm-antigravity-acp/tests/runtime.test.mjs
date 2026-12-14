@@ -527,8 +527,8 @@ test('cache reads stay disjoint from the uncached input count', () => {
   assert.equal(toTokenUsage(undefined), undefined)
 })
 
-test('locked replay drops the oldest history, closes the block, and keeps the latest input intact', async () => {
-  const { adapter, prompts } = makeRuntime()
+test('Native mode retains its bounded legacy replay, closes the block and keeps the latest input intact', async () => {
+  const { adapter, prompts } = makeRuntime({ config: { engineMode: 'native' } })
   const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S12' }
   await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'bootstrap')] }))
   const old1 = `OLD-1 ${'x'.repeat(55_000)}`

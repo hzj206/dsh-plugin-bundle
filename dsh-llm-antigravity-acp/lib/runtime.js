@@ -20,8 +20,9 @@ import { isTosSuspensionText, isVerificationText, parseAcpTierMeta } from './clo
 import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS } from './config.js';
 import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice } from './conversation.js';
 import { latestSlotTokenState, readStoredCredentialFileRaw, readStoredCredentialRaw, unlockAccountKeychain, writeSlotCredentialFile } from './credential.js';
-import { AGENT_TOOL_PREFIX, assertPromptBudget, canIncrementallyUpdateSystem, cloakProse, diffSystemUpdate, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest, renderFullToolContracts, renderTranscript, ReplayIntegrityError, replayPromptWithStats, sanitizeSystemPrompt, splitSystem, textOf, } from './history.js';
+import { AGENT_TOOL_PREFIX, assertPromptBudget, canIncrementallyUpdateSystem, cloakProse, diffSystemUpdate, LOCKED_REPLAY_BUDGET_BYTES, MAX_REPLAY_HISTORY_IMAGES, messageSourceKind, prepareNativeRequest, renderFullToolContracts, renderTranscript, ReplayIntegrityError, replayPromptWithStats, sanitizeSystemPrompt, splitSystem, textOf, } from './history.js';
 import { labeled } from './labels.js';
+import { HANDOFF_REQUIRED, handoffError } from './dsh-handoff.js';
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.js';
 import { McpBridge } from './mcp-bridge.js';
 import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW, updateWindowPreset, presetContextWindowFor, readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, } from './preflight.js';
@@ -125,6 +126,8 @@ export class AntigravityRuntime {
     builds = new WeakMap();
     preflightMutex = new KeyedMutex();
     journal;
+    /** Scope a pre-step summary sizing failure to its exact turn, never to an account. */
+    oversizedSummaries = new WeakMap();
     demotedBuilds = new Set();
     transportRetries = new WeakSet();
     winCredReadCache = new Map();
@@ -320,18 +323,30 @@ export class AntigravityRuntime {
      * never widen it beyond the global value. Claude 5.5 shares the 1M pool when
      * the binary is unlocked; GPT-OSS 120B keeps its own 128K-class window.
      * @param model - family id.
+     * @param accountId - narrow session-level pricing to the actual worker.
      * @returns tokens.
      */
-    contextWindowFor(model) {
+    contextWindowFor(model, accountId) {
         const fallback = this.baseContextWindow(model);
-        const candidates = this.pool.list().filter(layout => layout.enabled && this.servesModel(layout.id, model));
-        if (candidates.length === 0)
-            return fallback;
-        const windows = candidates.map(layout => {
+        const candidates = this.pool.list().filter(layout => layout.enabled && this.servesModel(layout.id, model)
+            && (accountId === undefined || layout.id === accountId));
+        // A generic preflight fallback on a sibling is not a measurement of this
+        // model. Keep explicit user caps and the smallest actual route observation.
+        let cap = fallback;
+        let measured;
+        let estimated = fallback;
+        for (const layout of candidates) {
+            cap = Math.min(cap, layout.contextWindow || fallback);
             const slot = this.slots.get(layout.id);
-            return Math.min(layout.contextWindow || fallback, slot ? this.slotWindow(slot, model) : fallback);
-        });
-        return Math.min(fallback, ...windows);
+            if (!slot)
+                continue;
+            const observation = slot.observedWindows.get(model);
+            if (observation !== undefined)
+                measured = Math.min(measured ?? fallback, observation);
+            else
+                estimated = Math.min(estimated, this.slotWindow(slot, model));
+        }
+        return Math.min(cap, measured ?? estimated);
     }
     baseContextWindow(model) {
         const configured = this.configuredContextWindow();
@@ -361,7 +376,7 @@ export class AntigravityRuntime {
         const slots = selected ? [selected] : candidates;
         if (!slots.some(s => s.preflight !== undefined))
             return undefined;
-        const declared = model ? this.contextWindowFor(model) : this.contextWindow();
+        const declared = model ? this.contextWindowFor(model, selected?.layout.id) : this.contextWindow();
         return Math.min(Math.floor(declared * 0.8), ...slots.map(s => {
             const observed = model ? s.observedWindows.get(model) : undefined;
             if (observed !== undefined)
@@ -1014,7 +1029,7 @@ export class AntigravityRuntime {
             const observedWindow = conv.accountId ? this.slots.get(conv.accountId)?.observedWindows.get(conv.model) : undefined;
             const current = build.signature === binarySignature(build.binary) && !this.demotedBuilds.has(build.id);
             sessionContextPolicies[conv.dshSessionId] = {
-                model: conv.model, contextWindow: this.contextWindowFor(conv.model),
+                model: conv.model, contextWindow: this.contextWindowFor(conv.model, conv.accountId),
                 mode: !current ? 'unverified' : conv.engineMode === 'native' && build.mode === 'verified' ? 'standard' : build.mode,
                 replayBytes: current ? this.promptBudget(conv, conv.process) : LOCKED_REPLAY_BUDGET_BYTES,
                 ...(build.version ? { version: build.version } : {}), ...(observedWindow ? { observedWindow } : {}),
@@ -1782,6 +1797,41 @@ export class AntigravityRuntime {
         }
         return true;
     }
+    hasReducedBinding(id) {
+        return this.conversations.get(`${id}|${MAIN_PURPOSE}`)?.replayReduced === true
+            || this.sessions.get(id)?.replayReduced === true;
+    }
+    consumeOversizedSummary(id, signal) {
+        return this.oversizedSummaries.get(signal) === id && this.oversizedSummaries.delete(signal);
+    }
+    /** Avoid launching an ACP worker for a summary that provably cannot fit.
+     * Signal the enclosing DSH pre-step, not a future request or an idle /compact.
+     * Respect verified larger profiles; exact checks still run at the wire. */
+    precheckSummary(options) {
+        if (options.purpose !== 'compaction' || this.engineMode() !== 'bridge')
+            return;
+        const ceiling = Math.max(LOCKED_REPLAY_BUDGET_BYTES, ...(this.host.config.verifiedReplayProfiles ?? []).map(p => p.maxInputBytes));
+        const cloak = this.promptCloak();
+        const { messages } = splitSystem(options, cloak);
+        const instruction = messages.at(-1);
+        if (instruction?.role !== 'user')
+            return;
+        const images = new Set();
+        let bytes = Buffer.byteLength(textOf(instruction.content));
+        for (let i = 0; i + 1 < messages.length; ++i) {
+            const m = messages[i];
+            bytes += Buffer.byteLength(renderTranscript([m], cloak)) + 2;
+            for (const b of m.content) {
+                if (b.type === 'image' && !b.offloaded)
+                    images.add(b.attachment.attachmentId);
+            }
+            if (bytes <= ceiling && images.size <= MAX_REPLAY_HISTORY_IMAGES)
+                continue;
+            if (options.sessionId && options.signal)
+                this.oversizedSummaries.set(options.signal, options.sessionId);
+            throw handoffError('待摘要范围超过单次安全输入预算，未向模型发送残缺历史。请通过普通会话续接触发 DSH 分段交接，或使用能处理该范围的摘要模型。');
+        }
+    }
     /**
      * Stream one model step, failing over to another enabled account when the
      * chosen account hits a quota window or lacks model entitlement before any output is emitted.
@@ -1799,6 +1849,7 @@ export class AntigravityRuntime {
         if (!this.pool.list().some(layout => layout.enabled)) {
             throw new LlmError(labeled('AUTH', NO_ACCOUNT_MESSAGE), 'AUTH');
         }
+        this.precheckSummary(options);
         const declaredPurpose = options.purpose;
         const purpose = declaredPurpose !== undefined && declaredPurpose.length > 0 ? declaredPurpose : MAIN_PURPOSE;
         const scope = options.sessionId ?? `anon-${randomBytes(6).toString('hex')}`;
@@ -1823,8 +1874,15 @@ export class AntigravityRuntime {
                 const pinnedId = options.sessionId !== undefined
                     ? this.sessionAccountPins.get(options.sessionId)?.accountId
                     : undefined;
+                // A summary can reuse the account preference, never the main ACP
+                // session, its tenant, or its delivery cursor. Normal eligibility and
+                // quota failover still apply to the requested summarization model.
+                const owner = purpose === 'compaction' && options.sessionId && this.engineMode() === 'bridge'
+                    ? this.conversations.get(`${scope}|${MAIN_PURPOSE}`)?.accountId ?? this.sessions.get(scope)?.accountId
+                    : undefined;
                 const sticky = (pinnedId !== undefined && this.slots.has(pinnedId) ? pinnedId : undefined)
                     ?? conv.accountId
+                    ?? owner
                     ?? this.activeAccountId;
                 const layout = this.pool.choose(candidate => this.schedulingBucket(candidate.id, options.model), sticky, now, candidate => !attempted.has(candidate.id)
                     && this.slotCanServeModel(candidate.id, options.model, now), id => liveByAccount.get(id) ?? 0);
@@ -1839,7 +1897,22 @@ export class AntigravityRuntime {
                     return;
                 }
                 catch (error) {
+                    if (failureCode(error) === HANDOFF_REQUIRED) {
+                        this.dropTurn(conv, 'DSH must checkpoint the oversized history before any work can start.');
+                        await this.resetSession(conv);
+                        if (emitted)
+                            throw handoffError('已有部分输出，本步不会自动重试。请先核对已完成的工作。');
+                        throw error;
+                    }
                     if (error instanceof ReplayIntegrityError || failureCode(error) === 'CONTEXT_INTEGRITY') {
+                        // An exact per-worker budget can be smaller than the optimistic
+                        // precheck ceiling. Missing attachments are not a sizing signal.
+                        if (conv.purpose === 'compaction' && conv.engineMode === 'bridge' && options.sessionId && options.signal
+                            && error instanceof ReplayIntegrityError && error.overTextBudget) {
+                            this.oversizedSummaries.set(options.signal, options.sessionId);
+                            await this.resetSession(conv);
+                            throw handoffError('当前工作进程无法完整提交待摘要范围，未发送裁剪版。');
+                        }
                         const blocked = error instanceof ReplayIntegrityError
                             ? this.blockContext(conv, conv.purpose === 'compaction' ? 'incomplete-summary' : 'too-large') : error;
                         this.dropTurn(conv, 'Context integrity could not be confirmed; no new tool was authorized.');
@@ -2012,7 +2085,9 @@ export class AntigravityRuntime {
             await this.resetSession(conv);
         }
         const filteredTools = filterToolsForEngineMode(options.tools, engineMode);
-        const activeSchemas = resolveActiveToolSchemas(filteredTools, preparedMessages);
+        // A DSH checkpoint generation is strictly inference-only. The actual
+        // agent still receives the original schemas and its normal MCP bridge.
+        const activeSchemas = conv.purpose === 'compaction' ? [] : resolveActiveToolSchemas(filteredTools, preparedMessages);
         const tools = toBridgeTools(activeSchemas, promptCloak);
         conv.toolNames = new Set(tools.map(t => t.name));
         conv.sandboxMode = sandboxMode;
@@ -2114,6 +2189,14 @@ export class AntigravityRuntime {
             blocks = await this.renderBounded(conv, slot, proc, [], compactInput, promptCloak, prefix);
             conv.pendingNextPromptText = [];
         }
+        if (conv.purpose === 'compaction') {
+            // Startup, account selection and attachment reads can all outlive a
+            // cancelled region. Never send its contents after cancellation/unload.
+            options.signal?.throwIfAborted();
+            if (desiredMode !== engineMode || engineMode !== this.engineMode()) {
+                throw handoffError('摘要准备期间引擎模式已切换，已停止交接。');
+            }
+        }
         conv.reportedToolCalls.clear();
         conv.turn = new AcpTurn(this.nextTurnTag(preparedMessages), engineMode === 'native');
         conv.health.beginTurn();
@@ -2199,6 +2282,12 @@ export class AntigravityRuntime {
         const persisted = this.sessions.get(dshId);
         if (persisted === undefined || persisted.accountId !== slot.layout.id)
             return false;
+        if (engineMode === 'bridge' && persisted.replayReduced) {
+            // Older versions saved every source id even after dropping tool results.
+            // Reconstruct from DSH's current surface, never fast-forward that cursor.
+            this.sessions.forget(dshId);
+            return false;
+        }
         if ((persisted.engineMode ?? 'bridge') !== engineMode) {
             this.sessions.forget(dshId);
             return false;
@@ -2930,7 +3019,7 @@ export class AntigravityRuntime {
         const ceiling = build?.mode === 'verified' && !this.demotedBuilds.has(build.id) && conv.engineMode !== 'native'
             ? build.replayBytes : LOCKED_REPLAY_BUDGET_BYTES;
         // Never treat the entire declared token window as one legal USER_INPUT.
-        const window = conv.model ? this.contextWindowFor(conv.model) : this.contextWindow();
+        const window = conv.model ? this.contextWindowFor(conv.model, conv.accountId) : this.contextWindow();
         return Math.min(ceiling, Math.max(1, Math.floor(window * 2)));
     }
     async renderBounded(conv, slot, proc, history, input, cloak, prefix = '') {
@@ -2947,7 +3036,25 @@ export class AntigravityRuntime {
             input = all.slice(-1);
         }
         const before = prefix ? `${prefix}\n\n` : '';
-        const result = await replayPromptWithStats(history, input, this.host.readImage, budgetBytes - Buffer.byteLength(before), cloak, { protectTask: true, includeHistoryImages: summary, requireComplete: summary });
+        const strict = conv.purpose === MAIN_PURPOSE && conv.engineMode === 'bridge';
+        // Consecutive DSH checkpoints are user-shaped, not new instructions.
+        // Keep them in their original order, even with no intervening assistant.
+        if (strict) {
+            const checkpoint = input.findLastIndex(m => messageSourceKind(m) === 'compact-checkpoint');
+            if (checkpoint >= 0) {
+                history = [...history, ...input.slice(0, checkpoint + 1)];
+                input = input.slice(checkpoint + 1);
+            }
+        }
+        const result = await replayPromptWithStats(history, input, this.host.readImage, budgetBytes - Buffer.byteLength(before), cloak, { protectTask: true, requireText: strict, includeHistoryImages: summary, requireComplete: summary })
+            .catch((error) => {
+            const coldBatch = conv.knownIds === undefined && input.length > 1;
+            if (!strict || !(error instanceof ReplayIntegrityError) || (!history.length && !coldBatch))
+                throw error;
+            // This is a request to DSH for a new surface, not yet a terminal
+            // block. Do not leave a red failure badge after a successful retry.
+            throw handoffError('当前有效历史超出单次预算，未发送裁剪版。请保留本会话，使用 /agy-handoff 检查交接；若命令不可用，请检查 DSH 自动压缩或摘要模型。', HANDOFF_REQUIRED);
+        });
         if (before)
             result.blocks.unshift({ type: 'text', text: before });
         const { droppedMessages, truncatedToolResults, reducedNotices, omittedHistoryImages } = result;
@@ -2960,7 +3067,10 @@ export class AntigravityRuntime {
             }
         }
         if (droppedMessages || truncatedToolResults || reducedNotices || omittedHistoryImages) {
-            conv.replayReduced = true;
+            // History media remain labelled references by policy. This bit denotes
+            // a possibly incomplete text prefix and forbids reusing legacy bindings.
+            if (droppedMessages || truncatedToolResults || reducedNotices)
+                conv.replayReduced = true;
             const status = slot.preflight?.unlock.status ?? 'unknown';
             conv.health.noteReplayTruncation(droppedMessages, budgetBytes, status);
             this.notice(conv, { kind: 'replay', reason: (droppedMessages || truncatedToolResults || reducedNotices) ? 'budget' : 'history-media',
@@ -3184,7 +3294,7 @@ export class AntigravityRuntime {
         try {
             for await (const chunk of pumpStep(turn, {
                 parkSettleMs: this.host.config.parkSettleMs,
-                maxContinuations: this.longDecodeContinuations(),
+                maxContinuations: conv.purpose === 'compaction' ? 0 : this.longDecodeContinuations(),
                 holdZeroThoughtText,
                 continuePrompt: () => continueWith(CONTINUE_PROMPT),
                 continueAfterPermissionDenial: denials => continueWith(formatPermissionDenialContinuation(denials, conv.sessionCwd)),
@@ -3274,6 +3384,10 @@ export class AntigravityRuntime {
             }, options.signal)) {
                 if (conv.contextFailure)
                     throw conv.contextFailure;
+                // A held summary still consumed account quota. Account for its usage
+                // exactly once, independently of whether DSH accepts the checkpoint.
+                if (chunk.type === 'usage')
+                    this.noteUsage(slot, chunk.usage);
                 // Withhold high-risk output (including tool blocks) until an actual
                 // generation, not a cumulative bill from a previous turn, corroborates it.
                 if (conv.pendingVerification) {
@@ -3305,8 +3419,6 @@ export class AntigravityRuntime {
                     yield* held.splice(0);
                 if (chunk.type === 'block-end' && chunk.block.type === 'tool-call')
                     conv.issuedIds.add(chunk.block.id);
-                if (chunk.type === 'usage')
-                    this.noteUsage(slot, chunk.usage);
                 if (chunk.type === 'finish')
                     finishKind = chunk.reason.kind;
                 yield chunk;
