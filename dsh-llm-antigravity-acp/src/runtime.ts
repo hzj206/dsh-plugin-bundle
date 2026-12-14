@@ -2045,7 +2045,7 @@ export class AntigravityRuntime implements AccountAdmin {
         const leadingSysNotice = this.consumeLeadingSystemDelta(conv, systemText, promptCloak)
         const deferred = conv.pendingNextPromptText.splice(0)
         const toolDelta = consumeToolDelta(conv, tools)
-        const resumeNotice = '[HARNESS_NOTICE] The previous generation was interrupted by a transient network issue. Continue directly from the latest user request and completed tool results already in this session without repeating completed actions.'
+        const resumeNotice = '[HARNESS_NOTICE] The previous generation was interrupted by a transient upstream/network issue. Continue directly from the latest user request and completed tool results already in this session without repeating completed actions. If you were generating a large file write/edit or very long response that may have dropped mid-stream, split it into smaller incremental writes/edits (one section at a time) so each step finishes quickly.'
         const resumeText = [...deferred, leadingSysNotice, toolDelta, resumeNotice].filter(Boolean).join('\n\n')
         const blocks: AcpPromptBlock[] = [{ type: 'text', text: resumeText }]
         const nextKnownIds = messageIds(preparedMessages)
@@ -3269,7 +3269,7 @@ export class AntigravityRuntime implements AccountAdmin {
         )
       }
       if (
-        failureCode(error) === 'TRANSPORT'
+        (failureCode(error) === 'TRANSPORT' || failureCode(error) === 'RATE_LIMIT')
         && conv.purpose === MAIN_PURPOSE
         && conv.engineMode === 'bridge'
         && turn.agentFailure === error
@@ -3285,10 +3285,10 @@ export class AntigravityRuntime implements AccountAdmin {
         && conv.reanswer.key !== undefined
         && options.signal?.aborted !== true
       ) {
-        // agy reported a transient upstream network issue and closed only this
-        // generation while keeping its live worker and trajectory intact. Keep
-        // the warm ACP session for the immediate harness retry instead of
-        // tearing down the session and falling back to a 160KB replay.
+        // agy reported a transient upstream network/traffic issue and closed
+        // only this generation while keeping its live worker and trajectory
+        // intact. Keep the warm ACP session for an immediate same-account retry
+        // (multi-account failover still calls resetSession if it moves slots).
         conv.promptGen++
         conv.reportedToolCalls.clear()
         if (conv.turn === turn) conv.turn = undefined
@@ -3296,7 +3296,7 @@ export class AntigravityRuntime implements AccountAdmin {
         conv.resumeTransportKey = conv.reanswer.key
         await Promise.race([conv.promptSettled, delay(3_000)])
         this.host.log.info(
-          `antigravity-acp: [${slot.layout.id}] keeping warm ACP session ${conv.sessionId} after transient network failure; next retry will continue in place`,
+          `antigravity-acp: [${slot.layout.id}] keeping warm ACP session ${conv.sessionId} after transient ${failureCode(error)} failure; next same-account retry will continue in place`,
         )
         throw mapError(error)
       }

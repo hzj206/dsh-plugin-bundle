@@ -514,7 +514,7 @@ test('Patch A: transient network failure mid-tool-loop keeps warm ACP session on
   const seen1 = h1.prompts()
   assert.equal(seen1.length, 2, 'warm retry sends one continuation prompt without rebuilding')
   assert.equal(seen1[1].session, seen1[0].session, 'warm retry must stay inside the exact same ACP session')
-  assert.match(seen1[1].text, /\[HARNESS_NOTICE\].*transient network issue/i)
+  assert.match(seen1[1].text, /\[HARNESS_NOTICE\].*transient .*network issue/i)
   const events1 = readFileSync(lifecycle1, 'utf8').trim().split('\n').map(l => JSON.parse(l))
   assert.equal(events1.filter(e => e.op === 'new').length, 1, 'must not open a replacement ACP session')
   assert.equal(events1.filter(e => e.op === 'close').length, 0, 'must not close the warm ACP session')
@@ -578,12 +578,12 @@ test('Patch B: overflow replay pins DSH compact-checkpoint and latest substantiv
     source: { kind: 'compact-checkpoint' },
     content: [{ type: 'text', text: `CHECKPOINT_ANCHOR: Prior architecture summary ${'s'.repeat(4000)}` }],
   })
-  for (let i = 0; i < 10; i++) {
-    history.push(userMsg(`old-u-${i}`, `Old turn ${i}: ${'a'.repeat(4000)}`))
+  for (let i = 0; i < 25; i++) {
+    history.push(userMsg(`old-u-${i}`, `Old turn ${i}: ${'a'.repeat(5000)}`))
     history.push({
       id: `old-a-${i}`,
       role: 'assistant',
-      content: [{ type: 'text', text: `Old reply ${i}: ${'b'.repeat(4000)}` }],
+      content: [{ type: 'text', text: `Old reply ${i}: ${'b'.repeat(5000)}` }],
       source: { kind: 'model', provider: 'antigravity', model: 'gemini-4-argon' },
     })
   }
@@ -620,4 +620,128 @@ test('Patch B: overflow replay pins DSH compact-checkpoint and latest substantiv
   assert.ok(newestToolPos > taskPos, 'newest tool output must stay verbatim at the tail')
   assert.match(fullText, /\[tool result truncated to fit the context replay budget\]/, 'bulky older tool outputs should be head-compacted to fit more recent turns')
   assert.match(fullText, /history messages omitted to fit the context replay budget/)
+})
+
+test('Patch A+: same-account RATE_LIMIT keeps warm session with chunked-write guidance, and internal agy retries mark reasoning boundaries without leaking into text', async () => {
+  const bash = { name: 'bash', description: 'Run shell', parameters: { type: 'object', properties: { command: { type: 'string' } } } }
+  const home = mkTemp('agy-patch-a-plus-')
+  const lifecycle = join(home, 'lifecycle.jsonl')
+  const plan = [
+    {
+      thought: 'Initial analysis before tool call',
+      tool: { name: 'bash', args: { command: 'ls' } },
+      text: '',
+      afterTool: { text: '⚠ Our servers are experiencing high traffic right now, please try again in a minute.' },
+    },
+    {
+      thought: 'First attempt thought before disconnect.',
+      chunks: ['\n⚠ API error (attempt 1): stream reading error: local error: tls: bad record MAC\n'],
+      text: 'Finished cleanly in smaller chunks.',
+    },
+  ]
+  const h = makeHarness({
+    home,
+    env: { FAKE_AGY_LIFECYCLE: lifecycle, FAKE_AGY_PLAN: JSON.stringify(plan) },
+  })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-patch-a-plus', tools: [bash] }
+  const s0 = sysMsg('s0', makeDshSystem('gemini-4-argon'))
+  const u1 = userMsg('u1', 'Generate the integration doc.')
+  const step1 = await collect(h.adapter.stream({ ...base, messages: [s0, u1] }))
+  const [call1] = callsOf(step1)
+  assert.ok(call1)
+  const a1 = asstMsg('a1', step1)
+  const tr1 = { id: 'tr1', role: 'tool', toolCallId: call1.id, content: [{ type: 'text', text: 'Controller.java' }] }
+
+  // Single account receives high-traffic RATE_LIMIT -> keeps warm ACP session for same-account retry.
+  await assert.rejects(
+    () => collect(h.adapter.stream({ ...base, messages: [s0, u1, a1, tr1] })),
+    (err) => err?.code === 'RATE_LIMIT',
+  )
+
+  const retry = await collect(h.adapter.stream({ ...base, messages: [s0, u1, a1, tr1] }))
+  const reasoning = retry.filter(c => c.type === 'reasoning-delta').map(c => c.text).join('')
+  const answer = retry.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+  assert.match(reasoning, /attempt 1/, 'internal agy retry after thought must surface a separator in reasoning')
+  assert.doesNotMatch(answer, /API error/, 'internal agy retry notice must never leak into visible answer text')
+  assert.match(answer, /Finished cleanly in smaller chunks\./)
+
+  const seen = h.prompts()
+  assert.equal(seen.length, 2)
+  assert.equal(seen[1].session, seen[0].session, 'same-account RATE_LIMIT retry must reuse warm ACP session')
+  assert.match(seen[1].text, /smaller incremental writes\/edits/i, 'warm retry prompt must guide splitting oversized writes')
+  const events = readFileSync(lifecycle, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.equal(events.filter(e => e.op === 'new').length, 1)
+  assert.equal(events.filter(e => e.op === 'close').length, 0)
+})
+
+test('Patch B+: overflow replay pins compact-checkpoint, up to 6 recent human messages, 2 substantive assistant conclusions, deduplicates background snapshots, and applies two-tier tool compaction', async () => {
+  const history = []
+  history.push({
+    id: 'cp-1',
+    role: 'user',
+    source: { kind: 'compact-checkpoint' },
+    content: [{ type: 'text', text: `CP_V13: Checkpoint summary ${'c'.repeat(4000)}` }],
+  })
+  // Stale background skill-catalog snapshot that should be dropped in favor of the newer one below.
+  history.push({
+    id: 'bg-skill-old',
+    role: 'user',
+    source: { kind: 'skill-catalog' },
+    content: [{ type: 'text', text: `STALE_SKILL_CATALOG ${'k'.repeat(11_000)}` }],
+  })
+  // 6 concise human turns + 2 substantive assistant conclusions separated by bulky tool loops.
+  for (let i = 1; i <= 6; i++) {
+    history.push(userMsg(`hu-${i}`, `HUMAN_REQ_${i}: Requirement detail number ${i} for bidding module.`))
+    if (i === 4 || i === 5) {
+      history.push({
+        id: `ha-${i}`,
+        role: 'assistant',
+        content: [{
+          type: 'text',
+          text: `ASST_CONCLUSION_${i}: Verified backend controller, service, and mapper thoroughly; confirmed scalingAttachment reuse and strict form-urlencoded payload rules across all endpoints.`,
+        }],
+        source: { kind: 'model', provider: 'antigravity', model: 'gemini-4-argon' },
+      })
+    }
+  }
+  history.push({
+    id: 'bg-skill-new',
+    role: 'user',
+    source: { kind: 'skill-catalog' },
+    content: [{ type: 'text', text: `FRESH_SKILL_CATALOG ${'n'.repeat(2_000)}` }],
+  })
+  for (let step = 0; step < 35; step++) {
+    const callId = `tc_${step}`
+    history.push({
+      id: `a-s-${step}`,
+      role: 'assistant',
+      content: [{ type: 'tool-call', id: callId, name: 'read', arguments: JSON.stringify({ path: `Src${step}.java` }) }],
+      source: { kind: 'model', provider: 'antigravity', model: 'gemini-4-argon' },
+    })
+    history.push({
+      id: `t-s-${step}`,
+      role: 'tool',
+      toolCallId: callId,
+      content: [{ type: 'text', text: `STEP_${step}_HEAD ${'q'.repeat(9_000)} STEP_${step}_TAIL` }],
+    })
+  }
+
+  const res = await replayPromptWithStats(history, [], async () => undefined, LOCKED_REPLAY_BUDGET_BYTES, false)
+  const fullText = res.blocks.filter(b => b.type === 'text').map(b => b.text).join('')
+  const totalBytes = Buffer.byteLength(fullText, 'utf8')
+  assert.ok(totalBytes <= LOCKED_REPLAY_BUDGET_BYTES, `replay must fit locked budget (${totalBytes} <= ${LOCKED_REPLAY_BUDGET_BYTES})`)
+
+  let lastPos = fullText.indexOf('CP_V13:')
+  assert.ok(lastPos >= 0, 'compact-checkpoint must be pinned')
+  for (let i = 1; i <= 6; i++) {
+    const pos = fullText.indexOf(`HUMAN_REQ_${i}:`)
+    assert.ok(pos > lastPos, `HUMAN_REQ_${i} must be preserved in strict chronological order`)
+    lastPos = pos
+  }
+  assert.ok(fullText.includes('ASST_CONCLUSION_4:'), 'first recent substantive assistant conclusion must be preserved')
+  assert.ok(fullText.includes('ASST_CONCLUSION_5:'), 'second recent substantive assistant conclusion must be preserved')
+  assert.ok(!fullText.includes('STALE_SKILL_CATALOG'), 'superseded duplicate background snapshot must be omitted during overflow')
+  assert.ok(fullText.includes('STEP_34_TAIL'), 'newest tool output must remain verbatim')
+  assert.ok(fullText.includes('STEP_10_HEAD'), 'two-tier tool compaction must keep far more earlier tool steps inside 160 KB')
+  assert.ok(!fullText.includes('STEP_10_TAIL'), 'older bulky tool output must be head-compacted')
 })

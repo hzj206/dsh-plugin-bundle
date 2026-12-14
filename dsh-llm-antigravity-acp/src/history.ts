@@ -36,14 +36,34 @@ const HISTORY_OPEN = '<dsh_history>\n'
 const HISTORY_CLOSE = '\n</dsh_history>\n\n'
 /** Upper bound of the omission notice, reserved before history is selected. */
 const OMISSION_NOTICE_RESERVE_BYTES = 128
-/** Tool outputs older than the newest two history messages above this size are head-compacted during overflow replay. */
-const COMPACT_OLD_TOOL_THRESHOLD_BYTES = 8_192
-/** Target size when head-compacting bulky older tool results during overflow replay. */
-const COMPACT_OLD_TOOL_TARGET_BYTES = 4_096
+/** Tool outputs in the recent working tail (3..14 messages from end) above this size are head-compacted during overflow replay. */
+const COMPACT_RECENT_TOOL_THRESHOLD_BYTES = 8_192
+/** Target size for bulky tool results in the recent working tail during overflow replay. */
+const COMPACT_RECENT_TOOL_TARGET_BYTES = 4_096
+/** Number of trailing history messages that use the gentler recent-tool compaction tier (newest 2 stay verbatim). */
+const RECENT_TOOL_TIER_MESSAGES = 14
+/** Older tool outputs beyond the recent working tail above this size are head-compacted more aggressively during overflow replay. */
+const COMPACT_OLDER_TOOL_THRESHOLD_BYTES = 2_560
+/** Target size for bulky older tool results during overflow replay. */
+const COMPACT_OLDER_TOOL_TARGET_BYTES = 1_536
 /** Maximum bytes reserved for a pinned DSH compaction checkpoint during overflow replay. */
 const MAX_PINNED_CHECKPOINT_BYTES = 32_768
 /** Short follow-ups (e.g. "继续", "continue") also anchor the latest substantive human task before them. */
 const SHORT_CONTINUATION_USER_CHARS = 32
+/** Additional earlier concise human user messages pinned during overflow replay (for up to 6 recent human messages total). */
+const MAX_PINNED_EXTRA_USERS = 5
+/** Per-message byte limit for pinning additional earlier human user messages (skips giant pasted blobs). */
+const MAX_PINNED_EXTRA_USER_BYTES = 4_096
+/** Combined byte budget for additional earlier human user messages during overflow replay. */
+const MAX_PINNED_EXTRA_USER_POOL_BYTES = 16_384
+/** Maximum number of recent substantive assistant text conclusions pinned during overflow replay. */
+const MAX_PINNED_ASSISTANT_CONCLUSIONS = 2
+/** Minimum visible text length for an assistant message to qualify as a pinned conclusion (skips short acks and tool-only stubs). */
+const MIN_PINNED_ASSISTANT_CHARS = 80
+/** Per-message byte cap for a pinned assistant conclusion. */
+const MAX_PINNED_ASSISTANT_BYTES = 4_096
+/** Combined byte budget for pinned assistant conclusions during overflow replay. */
+const MAX_PINNED_ASSISTANT_POOL_BYTES = 10_240
 /** Maximum number of non-offloaded user images re-attached inline from kept history turns. */
 const MAX_REPLAY_HISTORY_IMAGES = 8
 /** Total base64 byte ceiling across re-attached history images (after at least the newest image fits). */
@@ -56,6 +76,12 @@ const BACKGROUND_USER_SOURCES = new Set([
   'tool-manager-catalog',
   'time-context',
   'agent-instructions',
+])
+/** Snapshot-style background user messages whose earlier duplicates can be dropped when replay overflows the byte budget. */
+const DEDUPLICABLE_BG_SOURCES = new Set([
+  ...BACKGROUND_USER_SOURCES,
+  'repeat-tool-reminder',
+  'model-selection',
 ])
 
 /**
@@ -683,7 +709,7 @@ export async function replayPromptWithStats(
   if (history.length > 0) {
     const inputBytes = inputBlocks.reduce((total, block) => total + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
     const overhead = utf8Bytes(HISTORY_OPEN) + utf8Bytes(HISTORY_CLOSE) + OMISSION_NOTICE_RESERVE_BYTES
-    const { text, kept, dropped } = historyTranscript(history, Math.max(0, maxBytes - inputBytes - overhead), cloak)
+    const { text, kept, dropped } = historyTranscript(history, Math.max(0, maxBytes - inputBytes - overhead), cloak, input)
     droppedMessages = dropped
     if (text.length > 0) blocks.push({ type: 'text', text })
     if (kept.length > 0) {
@@ -751,7 +777,7 @@ async function resolveHistoryImages(
 function isHumanUserMessage(message: RequestMessage): message is Extract<RequestMessage, { role: 'user' }> {
   if (message.role !== 'user') return false
   const kind = messageSourceKind(message)
-  if (kind !== undefined && (BACKGROUND_USER_SOURCES.has(kind) || kind === 'compact-checkpoint')) return false
+  if (kind !== undefined && (DEDUPLICABLE_BG_SOURCES.has(kind) || kind === 'compact-checkpoint')) return false
   return renderBlocks(message.content).trim().length > 0
 }
 
@@ -759,6 +785,44 @@ function isCompactCheckpointMessage(message: RequestMessage): message is Extract
   return message.role === 'user'
     && messageSourceKind(message) === 'compact-checkpoint'
     && renderBlocks(message.content).trim().length > 0
+}
+
+function assistantConclusionText(message: RequestMessage): string {
+  if (message.role !== 'assistant') return ''
+  return renderBlocks(message.content.filter(b => b.type !== 'tool-call' && b.type !== 'reasoning')).trim()
+}
+
+function truncatedAssistantConclusion(text: string, budget: number): string | undefined {
+  const open = '<assistant>\n'
+  const close = '\n</assistant>'
+  const marker = '\n[message truncated to fit the context replay budget]'
+  const full = `${open}${text}${close}`
+  if (utf8Bytes(full) <= budget) return full
+  const limit = budget - utf8Bytes(open) - utf8Bytes(close) - utf8Bytes(marker)
+  if (limit < 64) return undefined
+  return `${open}${headWithinBytes(text, limit)}${marker}${close}`
+}
+
+function supersededBackgroundIndices(
+  history: readonly RequestMessage[],
+  input: readonly RequestMessage[],
+): Set<number> {
+  const seenKinds = new Set<string>()
+  for (const message of input) {
+    if (message.role !== 'user') continue
+    const kind = messageSourceKind(message)
+    if (kind !== undefined && DEDUPLICABLE_BG_SOURCES.has(kind)) seenKinds.add(kind)
+  }
+  const superseded = new Set<number>()
+  for (let i = history.length - 1; i >= 0; i--) {
+    const message = history[i] as RequestMessage
+    if (message.role !== 'user') continue
+    const kind = messageSourceKind(message)
+    if (kind === undefined || !DEDUPLICABLE_BG_SOURCES.has(kind)) continue
+    if (seenKinds.has(kind)) superseded.add(i)
+    else seenKinds.add(kind)
+  }
+  return superseded
 }
 
 function selectPinnedAnchors(
@@ -772,6 +836,8 @@ function selectPinnedAnchors(
   let latestUserIdx: number | undefined
   let substantiveTaskIdx: number | undefined
   let checkpointIdx: number | undefined
+  const extraUserIndices: number[] = []
+  const conclusionIndices: number[] = []
 
   for (let i = history.length - 1; i >= 0; i--) {
     const message = history[i] as RequestMessage
@@ -786,42 +852,82 @@ function selectPinnedAnchors(
         }
       } else if (substantiveTaskIdx === undefined && renderBlocks(message.content).trim().length > SHORT_CONTINUATION_USER_CHARS) {
         substantiveTaskIdx = i
+      } else if (extraUserIndices.length < MAX_PINNED_EXTRA_USERS) {
+        extraUserIndices.push(i)
       }
+    } else if (
+      conclusionIndices.length < MAX_PINNED_ASSISTANT_CONCLUSIONS
+      && assistantConclusionText(message).length >= MIN_PINNED_ASSISTANT_CHARS
+    ) {
+      conclusionIndices.push(i)
     }
-    if (latestUserIdx !== undefined && substantiveTaskIdx !== undefined && checkpointIdx !== undefined) break
   }
 
-  const candidates: Array<{ index: number; capBytes: number }> = []
-  const seen = new Set<number>()
-  const pushCandidate = (index: number | undefined, capBytes: number): void => {
-    if (index === undefined || seen.has(index) || capBytes < 256) return
-    seen.add(index)
-    candidates.push({ index, capBytes })
-  }
-  const userCap = Math.floor(budget * 0.35)
-  const checkpointCap = Math.min(MAX_PINNED_CHECKPOINT_BYTES, Math.floor(budget * 0.25))
-  pushCandidate(substantiveTaskIdx, userCap)
-  pushCandidate(latestUserIdx, userCap)
-  pushCandidate(checkpointIdx, checkpointCap)
-
-  const maxAnchorPool = Math.max(0, budget - Math.floor(budget * 0.40))
+  const maxAnchorPool = Math.max(0, budget - Math.floor(budget * 0.45))
   let reserved = 0
-  for (const { index, capBytes } of candidates) {
-    const message = history[index] as Extract<RequestMessage, { role: 'user' }>
-    const raw = renderTranscript([message], cloak)
-    const rawBytes = utf8Bytes(raw)
-    const rendered = rawBytes <= capBytes ? raw : truncatedUserTranscript(message, capBytes, cloak)
-    if (rendered === undefined) continue
+  const tryPin = (index: number | undefined, rendered: string | undefined): number => {
+    if (index === undefined || rendered === undefined || pinned.has(index)) return 0
     const bytes = utf8Bytes(rendered)
     const cost = bytes + 2 + OMISSION_NOTICE_RESERVE_BYTES + 2
-    if (reserved + cost > maxAnchorPool) continue
+    if (reserved + cost > maxAnchorPool) return 0
     pinned.set(index, { rendered, bytes })
     reserved += cost
+    return cost
   }
+
+  // Priority 1: latest substantive human task + latest human user message.
+  const userCap = Math.floor(budget * 0.35)
+  for (const idx of [substantiveTaskIdx, latestUserIdx]) {
+    if (idx === undefined || pinned.has(idx)) continue
+    const message = history[idx] as Extract<RequestMessage, { role: 'user' }>
+    const raw = renderTranscript([message], cloak)
+    const rendered = utf8Bytes(raw) <= userCap ? raw : truncatedUserTranscript(message, userCap, cloak)
+    tryPin(idx, rendered)
+  }
+
+  // Priority 2: latest DSH compact-checkpoint summary.
+  if (checkpointIdx !== undefined && !pinned.has(checkpointIdx)) {
+    const checkpointCap = Math.min(MAX_PINNED_CHECKPOINT_BYTES, Math.floor(budget * 0.25))
+    const message = history[checkpointIdx] as Extract<RequestMessage, { role: 'user' }>
+    const raw = renderTranscript([message], cloak)
+    const rendered = utf8Bytes(raw) <= checkpointCap ? raw : truncatedUserTranscript(message, checkpointCap, cloak)
+    tryPin(checkpointIdx, rendered)
+  }
+
+  // Priority 3: additional recent concise human user messages (newest-first, up to 16 KB pool).
+  let extraUserUsed = 0
+  for (const idx of extraUserIndices) {
+    if (pinned.has(idx)) continue
+    const message = history[idx] as Extract<RequestMessage, { role: 'user' }>
+    const raw = renderTranscript([message], cloak)
+    const rawBytes = utf8Bytes(raw)
+    if (rawBytes > MAX_PINNED_EXTRA_USER_BYTES) continue
+    if (extraUserUsed + rawBytes > MAX_PINNED_EXTRA_USER_POOL_BYTES) continue
+    if (tryPin(idx, raw) > 0) extraUserUsed += rawBytes
+  }
+
+  // Priority 4: recent substantive assistant text conclusions (newest-first, up to 10 KB pool).
+  let conclusionUsed = 0
+  for (const idx of conclusionIndices) {
+    if (pinned.has(idx)) continue
+    const text = assistantConclusionText(history[idx] as RequestMessage)
+    const remaining = MAX_PINNED_ASSISTANT_POOL_BYTES - conclusionUsed
+    const cap = Math.min(MAX_PINNED_ASSISTANT_BYTES, remaining)
+    if (cap < 256) break
+    const rendered = truncatedAssistantConclusion(text, cap)
+    if (rendered === undefined) continue
+    if (tryPin(idx, rendered) > 0) conclusionUsed += utf8Bytes(rendered)
+  }
+
   return pinned
 }
 
-function historyTranscript(history: readonly RequestMessage[], budget: number, cloak = false): { text: string; kept: readonly RequestMessage[]; dropped: number } {
+function historyTranscript(
+  history: readonly RequestMessage[],
+  budget: number,
+  cloak = false,
+  input: readonly RequestMessage[] = [],
+): { text: string; kept: readonly RequestMessage[]; dropped: number } {
   const verbatim: string[] = []
   let totalBytes = 0
   let fitsVerbatim = true
@@ -842,6 +948,7 @@ function historyTranscript(history: readonly RequestMessage[], budget: number, c
   }
 
   const pinned = selectPinnedAnchors(history, budget, cloak)
+  const supersededBg = supersededBackgroundIndices(history, input)
   const unreached = new Set(pinned.keys())
   const reservedBytes = (): number => {
     let sum = 0
@@ -854,19 +961,25 @@ function historyTranscript(history: readonly RequestMessage[], budget: number, c
   const tail: Array<{ index: number; text: string }> = []
   let used = 0
   for (let index = history.length - 1; index >= 0; index--) {
+    if (supersededBg.has(index) && !pinned.has(index)) continue
     const message = history[index] as RequestMessage
     const wasPinned = unreached.delete(index)
     const available = Math.max(0, budget - reservedBytes())
     const separator = tail.length === 0 ? 0 : 2
     let rendered = renderTranscript([message], cloak)
     let bytes = utf8Bytes(rendered)
-    if (!wasPinned && message.role === 'tool' && index < history.length - 2 && bytes > COMPACT_OLD_TOOL_THRESHOLD_BYTES) {
-      const compacted = truncatedToolTranscript(message, COMPACT_OLD_TOOL_TARGET_BYTES, cloak)
-      if (compacted !== undefined) {
-        const compactedBytes = utf8Bytes(compacted)
-        if (compactedBytes < bytes) {
-          rendered = compacted
-          bytes = compactedBytes
+    if (!wasPinned && message.role === 'tool' && index < history.length - 2) {
+      const inRecentTier = index >= history.length - RECENT_TOOL_TIER_MESSAGES
+      const threshold = inRecentTier ? COMPACT_RECENT_TOOL_THRESHOLD_BYTES : COMPACT_OLDER_TOOL_THRESHOLD_BYTES
+      const target = inRecentTier ? COMPACT_RECENT_TOOL_TARGET_BYTES : COMPACT_OLDER_TOOL_TARGET_BYTES
+      if (bytes > threshold) {
+        const compacted = truncatedToolTranscript(message, target, cloak)
+        if (compacted !== undefined) {
+          const compactedBytes = utf8Bytes(compacted)
+          if (compactedBytes < bytes) {
+            rendered = compacted
+            bytes = compactedBytes
+          }
         }
       }
     } else if (wasPinned && used + separator + bytes > available) {
@@ -896,12 +1009,15 @@ function historyTranscript(history: readonly RequestMessage[], budget: number, c
   const parts: string[] = []
   let prevIndex = -1
   for (const entry of merged) {
-    const gap = entry.index - prevIndex - 1
-    if (gap > 0) {
+    let omitted = 0
+    for (let j = prevIndex + 1; j < entry.index; j++) {
+      if (!supersededBg.has(j)) omitted++
+    }
+    if (omitted > 0) {
       parts.push(
         prevIndex === -1
-          ? `[Earlier ${gap} history messages omitted to fit the context replay budget]`
-          : `[${gap} history messages omitted to fit the context replay budget]`,
+          ? `[Earlier ${omitted} history messages omitted to fit the context replay budget]`
+          : `[${omitted} history messages omitted to fit the context replay budget]`,
       )
     }
     parts.push(entry.text)

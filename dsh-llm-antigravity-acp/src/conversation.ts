@@ -331,6 +331,8 @@ export class AcpTurn {
   }
   /** Usage read from the session DB for the step that is ending, not yet reported. */
   private stagedUsage: StepUsageSample | undefined
+  /** Whether at least one visible reasoning chunk has already been forwarded for this turn. */
+  private sawThought = false
   /** Built-in non-MCP toolCallIds already traced to `reasoning` in `native` mode. */
   private readonly tracedToolCallIds = new Set<string>()
   private nextCall = 0
@@ -458,7 +460,10 @@ export class AcpTurn {
     if (update.sessionUpdate === 'agent_thought_chunk') {
       const held = this.recoverNoticeHold()
       if (held.length > 0 && !this.relaying) this.events.push({ kind: 'text', text: held })
-      if (text.length > 0 && !this.relaying) this.events.push({ kind: 'thought', text })
+      if (text.length > 0 && !this.relaying) {
+        this.sawThought = true
+        this.events.push({ kind: 'thought', text })
+      }
       return
     }
     if (
@@ -495,6 +500,7 @@ export class AcpTurn {
     this.noticeHold = ''
     if (verdict.kind === 'drop') {
       this.retryNotices++
+      this.noteRetryInThought(combined)
       return
     }
     if (verdict.kind === 'error') {
@@ -522,6 +528,7 @@ export class AcpTurn {
     const verdict = classifyAgentNotice(held, true)
     if (verdict.kind === 'drop') {
       this.retryNotices++
+      this.noteRetryInThought(held)
       return ''
     }
     if (verdict.kind === 'error') {
@@ -538,6 +545,14 @@ export class AcpTurn {
       this.lastMcpDenial = undefined
     }
     return this.relaying ? '' : held
+  }
+
+  /** Mark an internal `agy` transport retry inside the thinking stream so restarted thoughts never look like a single stalled loop. */
+  private noteRetryInThought(raw: string): void {
+    if (!this.sawThought || this.relaying) return
+    const match = /^\s*⚠\s*(?:Error:\s*)?API error \(attempt (\d+)\)/i.exec(raw.trim())
+    if (match === null) return
+    this.events.push({ kind: 'thought', text: `\n\n[agy 网络断流，正在自动重试 (attempt ${match[1]})…]\n\n` })
   }
 
   /**
