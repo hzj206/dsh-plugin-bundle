@@ -409,6 +409,23 @@ test('time ranges filter the ledger: today, this week, this month, and the rolli
   }
 })
 
+test('isolated pools do not scan or claim personal CLI usage; changing sources invalidates the scan TTL', t => {
+  const f = fixture()
+  t.after(() => rmSync(f.root, { recursive: true, force: true }))
+  const store = new UsageLedgerStore(f.ledgerPath, { now: () => NOW, scanTtlMs: 60_000, standaloneHomeDir: f.home })
+  const isolated = f.accounts.slice(1)
+  const first = store.query(isolated)
+  assert.equal(first.scannedFiles, 1)
+  assert.equal(first.hasStandaloneCli, true, 'the opt-in control must remain discoverable without opening personal databases')
+  assert.equal(first.totals.totalTokens, HYDROGEN_WORK.total)
+  const personal = store.query(isolated, { includeStandaloneCli: true })
+  assert.equal(personal.scannedFiles, 1)
+  assert.equal(personal.totals.totalTokens, HYDROGEN_WORK.total + CLI_NEON.total)
+  const work = store.query(isolated, { includeStandaloneCli: true, accountId: 'acc-work' })
+  assert.equal(work.totals.totalTokens, HYDROGEN_WORK.total)
+  assert.equal(store.query(f.accounts).totals.totalTokens, ALL_WEEK.total)
+})
+
 test('account filters isolate one subscription, and the standalone CLI history is opt-in for the machine account', () => {
   const f = fixture()
   try {

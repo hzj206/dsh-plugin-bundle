@@ -464,9 +464,9 @@ export function apply(ctx: Context, config: Config): void {
   })
 
   if (config.warmup) {
-    warmupTask = runtime.warmup().catch((error: unknown) => {
+    warmupTask = runtime.warmup(undefined, false).catch((error: unknown) => {
       if (!disposed) {
-        ctx.logger.warn(`antigravity-acp: warmup failed: ${error instanceof Error ? error.message : String(error)}`)
+        ctx.logger.warn(`antigravity-acp: warmup failed: ${redactSecrets(error instanceof Error ? error.message : String(error))}`)
       }
     })
   }

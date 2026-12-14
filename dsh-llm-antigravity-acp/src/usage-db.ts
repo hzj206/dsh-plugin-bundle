@@ -620,9 +620,12 @@ export function hasGenMetadata(dbPath: string): boolean {
   return detectUsageTableSource(dbPath) === 'gen'
 }
 
+/** Exclusive lower bounds in two independent index spaces. */
+export interface UsageWatermark { gen: number; steps: number }
+
 // On a resumed trajectory, a busy DB is not an empty one. Never use -1 on
 // a failed snapshot: that would mistake old bills for this prompt's first bill.
-export function usageWatermark(dbPath: string): { gen: number; steps: number } | undefined {
+export function usageWatermark(dbPath: string): UsageWatermark | undefined {
   const Database = loadDatabaseSync()
   if (!Database || !existsSync(dbPath)) return undefined
   try {
@@ -636,6 +639,53 @@ export function usageWatermark(dbPath: string): { gen: number; steps: number } |
       db.exec('END')
       if (gen === undefined || steps === undefined || !Number.isSafeInteger(gen) || !Number.isSafeInteger(steps)) return undefined
       return { gen, steps }
+    } finally { db.close() }
+  } catch { return undefined }
+}
+
+/** Compare only this prompt's rows, in one read-only SQLite snapshot. A gap
+ * from before session/load or a prior tool loop is never this turn's bill.
+ * Missing tables, busy snapshots or ambiguous bills are not zero generations. */
+export function readTurnUsageGap(dbPath: string, start: UsageWatermark, billedCalls = 0): StepUsageBatch | undefined {
+  const Database = loadDatabaseSync()
+  if (!Database || !Number.isSafeInteger(start.steps) || !Number.isSafeInteger(start.gen)) return undefined
+  try {
+    const db = new Database(dbPath, { readOnly: true, timeout: 0 })
+    try {
+      db.exec('BEGIN')
+      // Normal case: we already emitted or staged every completed model call.
+      // No protobuf or large blob crosses the SQLite/JS boundary on this path.
+      const extra = db.prepare('SELECT 1 FROM steps WHERE idx > ? AND step_type = 15 AND status = 3 ORDER BY idx LIMIT 1 OFFSET ?').get(start.steps, billedCalls)
+      if (!extra) return undefined
+      const bills: DecodedModelUsage[] = []
+      for (const row of db.prepare('SELECT data FROM gen_metadata WHERE idx > ? ORDER BY idx').iterate(start.gen)) {
+        const bytes = asBytes(row.data)
+        const bill = bytes && decodeGenMetadata(bytes)
+        if (!bill) return undefined
+        if (billedTokenTotal(bill) > 0) bills.push(bill)
+      }
+      if (bills.length < billedCalls) return undefined
+      const rows = db.prepare(`${MODEL_STEP_ROWS} AND idx > ? ORDER BY idx`).iterate(start.steps)
+      const steps: DecodedStepRecord[] = []
+      for (const row of rows) {
+        const idx = asIndex(row.idx)
+        const bytes = asBytes(row.metadata)
+        const decoded = bytes && decodeStepMetadata(bytes)
+        if (idx === undefined || decoded === undefined) return undefined
+        if (billedTokenTotal(decoded) > 0) steps.push({ idx, ...decoded })
+      }
+      db.exec('END')
+      if (steps.length <= bills.length) return undefined
+      // Only repair a missing tail. Mismatched counters mean we cannot tell a
+      // missing middle row from reordering; never duplicate a later bill.
+      for (const [i, bill] of bills.entries()) {
+        const step = steps[i]!
+        if (bill.inputTokens !== step.inputTokens || bill.outputTokens !== step.outputTokens
+          || bill.cachedReadTokens !== step.cachedReadTokens || bill.cachedWriteTokens !== step.cachedWriteTokens
+          || bill.thoughtTokens !== step.thoughtTokens) return undefined
+      }
+      const tail = steps.slice(bills.length)
+      return { maxIdx: tail.at(-1)!.idx, calls: tail.length, steps: tail, usage: sumDecodedUsage(tail) }
     } finally { db.close() }
   } catch { return undefined }
 }

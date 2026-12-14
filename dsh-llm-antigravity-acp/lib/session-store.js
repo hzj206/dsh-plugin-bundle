@@ -37,6 +37,20 @@ const MAX_PERSISTED_SESSIONS = 128;
 export class SessionStore {
     filePath;
     entries = new Map();
+    batchDepth = 0;
+    pendingWrite = false;
+    /** Synchronous only: publish a group of shutdown/eviction changes as a
+     * single atomic snapshot, without a timer or a durability gap after return. */
+    batch(apply) {
+        this.batchDepth++;
+        try {
+            apply();
+        }
+        finally {
+            if (--this.batchDepth === 0 && this.pendingWrite)
+                this.flush();
+        }
+    }
     /** @param filePath - absolute path of `session-index.json`. */
     constructor(filePath) {
         this.filePath = filePath;
@@ -67,6 +81,18 @@ export class SessionStore {
         if (dshSessionId === undefined)
             return;
         if (this.entries.delete(dshSessionId))
+            this.flush();
+    }
+    /** A reused slot id is not proof of continuity across a home/identity change. */
+    forgetAccount(accountId) {
+        let changed = false;
+        for (const [sid, entry] of this.entries) {
+            if (entry.accountId !== accountId)
+                continue;
+            this.entries.delete(sid);
+            changed = true;
+        }
+        if (changed)
             this.flush();
     }
     load() {
@@ -130,6 +156,11 @@ export class SessionStore {
         }
     }
     flush() {
+        if (this.batchDepth) {
+            this.pendingWrite = true;
+            return;
+        }
+        this.pendingWrite = false;
         let tmp;
         try {
             if (this.entries.size > MAX_PERSISTED_SESSIONS) {
@@ -145,7 +176,7 @@ export class SessionStore {
             for (const [k, v] of this.entries.entries())
                 out[k] = v;
             tmp = `${this.filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-            writeFileSync(tmp, JSON.stringify(out));
+            writeFileSync(tmp, JSON.stringify(out), { encoding: 'utf8', mode: 0o600 });
             renameSync(tmp, this.filePath);
         }
         catch {

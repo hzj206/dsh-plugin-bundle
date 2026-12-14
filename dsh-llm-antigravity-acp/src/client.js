@@ -2230,7 +2230,7 @@ window.__ModuleLoader__.load({
             removeControl)),
         isTosSuspended ? h('div', { role: 'alert', className: 'dsh-agy-health-banner dsh-agy-health-banner-danger', 'data-agy-health-banner': 'tos' },
           h('span', { className: 'dsh-agy-health-banner-text' },
-            t('This account is suspended for Terms of Service violation. Switch to another account or submit an appeal.', '该账号因违反服务条款（ToS）已被停用，请切换其他账号或提交申诉。')),
+            t('Account suspended under the Terms of Service. After appeal, Recheck may send one short test prompt and consume quota.', '账号因服务条款（ToS）停用。申诉后可重新检测，可能发送 1 次简短测试并消耗额度。')),
           h('span', { className: 'dsh-agy-health-banner-actions' },
             h('a', {
               href: row.tosAppealUrl || DEFAULT_TOS_APPEAL_URL,
@@ -2340,7 +2340,9 @@ window.__ModuleLoader__.load({
             })) : null,
           h('div', { className: 'dsh-agy-inline-row-wrap' },
             h('input', {
-              type: 'text',
+              type: 'password',
+              autoComplete: 'off',
+              spellCheck: false,
               className: 'dsh-agy-input',
               value: props.code,
               placeholder: t('Paste authorization code or callback URL', '粘贴授权码或回调完整链接'),
@@ -2488,15 +2490,28 @@ window.__ModuleLoader__.load({
         h('label', { className: 'dsh-agy-inline-row' },
           h('span', { className: 'dsh-agy-label' }, t('Proxy', '代理')),
           h('input', {
-            type: 'text',
+            type: draft.proxy.includes('@') ? 'password' : 'text',
+            autoComplete: 'off',
+            spellCheck: false,
             className: 'dsh-agy-input',
-            value: draft.proxy,
+            value: draft.proxy.startsWith('dsh-private:') ? '' : draft.proxy,
             'aria-label': t('Proxy', '代理'),
-            placeholder: t('http://host:port or socks5://host:port', 'http://主机:端口 或 socks5://主机:端口'),
+            placeholder: draft.proxy.startsWith('dsh-private:')
+              ? t('Saved privately · type to replace', '已隐藏保存的代理，输入新地址可替换')
+              : t('http://host:port or socks5://host:port', 'http://主机:端口 或 socks5://主机:端口'),
             disabled: busy,
-            onChange: (event) => setDraft({ proxy: event.target.value ?? '' }),
+            onChange: (event) => {
+              const value = event.target.value ?? ''
+              // Erasing a partial replacement is not consent to remove the
+              // stored proxy. Only the dedicated action requests removal.
+              const saved = proxyFrom(row.env)
+              setDraft({ proxy: !value.trim() && saved.startsWith('dsh-private:') ? saved : value })
+            },
             style: { flex: '1 1 160px', height: 34 },
           })),
+        draft.proxy.startsWith('dsh-private:') ? h(SmallButton, {
+          disabled: busy, onClick: () => setDraft({ proxy: '' }),
+        }, t('Remove saved proxy on save', '保存时移除已存代理')) : null,
         h('div', { className: 'dsh-agy-inline-row-wrap' },
           h('span', { className: 'dsh-agy-label' }, t('Window', '上下文')),
           ...windowOptions().map((option) => h('button', {
@@ -2574,6 +2589,14 @@ window.__ModuleLoader__.load({
       const [quotas, setQuotas] = React.useState({})
       const [openQuotas, setOpenQuotas] = React.useState({})
       const [quotaLoading, setQuotaLoading] = React.useState({})
+      const drawerReads = React.useRef(new Map())
+      const rowKey = (row) => JSON.stringify([row?.id, row?.home, row?.email, row?.enabled, row?.system])
+      const beginRead = (row) => {
+        const key = rowKey(row)
+        const token = { key }
+        drawerReads.current.set(row.id, token)
+        return () => drawerReads.current.get(row.id) === token && rowsRef.current.some(r => rowKey(r) === key)
+      }
       // The machine row asks for a second click before its login leaves the list.
       const [confirmRemoveId, setConfirmRemoveId] = React.useState(null)
       const editingRef = React.useRef(null)
@@ -2738,6 +2761,7 @@ window.__ModuleLoader__.load({
             remember(setRowNotices, row.id, result.email ? t(`Signed in as ${result.email}`, `已登录 ${result.email}`) : t('Signed in', '已登录'))
             const status = await props.client.status()
             if (typeof props.onStatus === 'function') props.onStatus(status)
+            resetDrawer(row.id, status)
           } else {
             remember(setRowErrors, row.id, (result && result.error) || t('The sign-in did not finish', '登录未完成'))
           }
@@ -2771,29 +2795,39 @@ window.__ModuleLoader__.load({
       })
 
       const loadAccountQuota = (row, force) => {
+        const current = beginRead(row)
         remember(setQuotaLoading, row.id, true)
         props.client.quota({ accountId: row.id, force: force === true }).then((snapshot) => {
-          setQuotas((prev) => ({ ...prev, [row.id]: snapshot }))
+          if (!current() || (snapshot?.accountId && snapshot.accountId !== row.id)) return
+          remember(setQuotas, row.id, { key: rowKey(row), snapshot })
           if (snapshot && ((snapshot.status === 'ok' && (snapshot.subscriptionTier || snapshot.availableModels))
             || snapshot.status === 'error'
             || snapshot.verificationRequired === true
             || snapshot.tosSuspended === true
             || snapshot.downgradeAlert !== undefined)) {
             props.client.status().then((next) => {
-              if (typeof props.onStatus === 'function') props.onStatus(next)
+              if (current() && typeof props.onStatus === 'function') props.onStatus(next)
             }).catch(() => undefined)
           }
         }).catch((error) => {
-          setQuotas((prev) => ({ ...prev, [row.id]: { status: 'error', groups: [], error: messageOf(error) } }))
+          if (current()) remember(setQuotas, row.id, { key: rowKey(row), snapshot: { status: 'error', groups: [], error: messageOf(error) } })
         }).finally(() => {
-          remember(setQuotaLoading, row.id, false)
+          if (current()) remember(setQuotaLoading, row.id, false)
         })
+      }
+
+      const resetDrawer = (id, status) => {
+        drawerReads.current.delete(id)
+        remember(setQuotas, id, null)
+        remember(setQuotaLoading, id, false)
+        const next = status?.accounts?.find?.(item => item.id === id)
+        if (next && openQuotasRef.current[id] && next.enabled !== false) loadAccountQuota(next, false)
       }
 
       const toggleAccountQuota = (row) => {
         const nextOpen = !openQuotas[row.id]
         remember(setOpenQuotas, row.id, nextOpen)
-        if (nextOpen && quotas[row.id] === undefined) {
+        if (nextOpen && quotas[row.id]?.key !== rowKey(row)) {
           loadAccountQuota(row, false)
         }
       }
@@ -2815,7 +2849,9 @@ window.__ModuleLoader__.load({
         }
         let env
         try {
-          env = envWithProxy(row.env, draft.proxy)
+          // Editing a remark must not normalize, flatten or replace the
+          // account's existing per-protocol proxy settings and exclusions.
+          env = draft.proxy === proxyFrom(row.env) ? { ...row.env } : envWithProxy(row.env, draft.proxy)
         } catch (error) {
           remember(setRowErrors, row.id, messageOf(error))
           return
@@ -2894,6 +2930,8 @@ window.__ModuleLoader__.load({
             ...(remark.length > 0 ? { displayName: remark } : {}),
           })
           if (result && result.status && typeof props.onStatus === 'function') props.onStatus(result.status)
+          if (result?.accountId) resetDrawer(result.accountId, result.status)
+          if (result?.status?.error) setPanelError(result.status.error)
           setImportContent('')
           setImportRemark('')
           setImportOpen(false)
@@ -2931,24 +2969,32 @@ window.__ModuleLoader__.load({
         setPending({ id: row.id, kind: 'recheck' })
         remember(setRowErrors, row.id, null)
         remember(setRowNotices, row.id, null)
+        const current = beginRead(row)
         try {
+          remember(setQuotaLoading, row.id, false)
           const result = await props.client.recheckAccount({ accountId: row.id })
+          if (!current()) return
+          if (result?.quota?.accountId && result.quota.accountId !== row.id) {
+            remember(setRowErrors, row.id, t('Account changed. Refresh and retry.', '账号已变化，请刷新后重试。'))
+            return
+          }
           if (result && result.status && typeof props.onStatus === 'function') props.onStatus(result.status)
           if (result && result.quota) {
-            setQuotas((prev) => ({ ...prev, [row.id]: result.quota }))
+            remember(setQuotas, row.id, { key: rowKey(row), snapshot: result.quota })
           }
-          const q = result && result.quota
-          if (q && q.tosSuspended === true) {
+          const q = result?.quota
+          const checked = result?.status?.accounts?.find?.(item => item.id === row.id)
+          if (q?.tosSuspended || checked?.tosSuspended) {
             remember(setRowErrors, row.id, t('Account is still suspended for ToS violation', '该账号仍处于服务条款（ToS）停用状态'))
-          } else if (q && q.verificationRequired === true) {
+          } else if (q?.verificationRequired || checked?.verificationRequired) {
             remember(setRowErrors, row.id, t('Verification is still required — complete it in your browser first', '仍需完成浏览器验证，请先点击「前往验证」'))
-          } else if (q && q.status === 'error') {
-            remember(setRowErrors, row.id, q.error || t('Recheck failed', '重新检测失败'))
+          } else if (q?.status !== 'ok' || !checked || checked.authError) {
+            remember(setRowErrors, row.id, checked?.authError || q?.error || t('Could not confirm this account. Refresh and retry.', '未能确认该账号状态，请刷新后重试。'))
           } else {
-            remember(setRowNotices, row.id, t('Recheck passed — account is healthy', '重新检测通过，账号状态正常'))
+            remember(setRowNotices, row.id, t('Recheck passed — quota updated', '重新检测通过，额度已更新'))
           }
         } catch (error) {
-          remember(setRowErrors, row.id, messageOf(error))
+          if (current()) remember(setRowErrors, row.id, messageOf(error))
         } finally {
           setPending(null)
         }
@@ -2973,13 +3019,29 @@ window.__ModuleLoader__.load({
       openQuotasRef.current = openQuotas
       const rowsRef = React.useRef(rows)
       rowsRef.current = rows
+      const identityKey = JSON.stringify(rows.map(rowKey))
+      React.useEffect(() => {
+        for (const [id, token] of drawerReads.current) {
+          if (rowsRef.current.some(row => rowKey(row) === token.key)) continue
+          drawerReads.current.delete(id)
+          remember(setQuotas, id, null)
+          remember(setQuotaLoading, id, false)
+          remember(setRowNotices, id, null)
+          if (openQuotasRef.current[id]) remember(setOpenQuotas, id, false)
+        }
+      }, [identityKey])
+      React.useEffect(() => () => drawerReads.current.clear(), [])
       React.useEffect(() => {
         if (!props.refreshNonce) return
+        drawerReads.current.clear()
+        setQuotaLoading({})
         setQuotas({})
         const openMap = openQuotasRef.current || {}
         for (const item of rowsRef.current) {
           if (item && openMap[item.id]) {
-            loadAccountQuota(item, true)
+            // The parent just refreshed live quotas; reuse that result instead
+            // of forcing a second CLI request for each expanded account.
+            loadAccountQuota(item, false)
           }
         }
       }, [props.refreshNonce])
@@ -2990,7 +3052,10 @@ window.__ModuleLoader__.load({
         if (!listLoaded) return undefined
         if (typeof props.client.accounts !== 'function') return undefined
         let live = true
+        let reading = false
         const syncEmails = async () => {
+          if (reading || !live || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
+          reading = true
           try {
             const freshAccounts = await props.client.accounts()
             if (!live || !Array.isArray(freshAccounts)) return
@@ -3012,6 +3077,7 @@ window.__ModuleLoader__.load({
             const status = await props.client.status()
             if (live && typeof props.onStatus === 'function') props.onStatus(status)
           } catch { /* ignore transient poll errors */ }
+          finally { reading = false }
         }
         void syncEmails()
         if (openTicketIds.length === 0) return () => { live = false }
@@ -3100,8 +3166,8 @@ window.__ModuleLoader__.load({
           editing: editingId === row.id,
           editValue,
           quotaOpen: !!openQuotas[row.id],
-          quota: quotas[row.id],
-          quotaLoading: !!quotaLoading[row.id],
+          quota: quotas[row.id]?.key === rowKey(row) ? quotas[row.id]?.snapshot : undefined,
+          quotaLoading: drawerReads.current.get(row.id)?.key === rowKey(row) && !!quotaLoading[row.id],
           ticket: tickets[row.id],
           code: codes[row.id] || '',
           error: editorId === row.id ? null : (rowErrors[row.id] || null),
@@ -3401,7 +3467,9 @@ window.__ModuleLoader__.load({
         ? runtimeStatus.accounts.filter((a) => a && typeof a === 'object')
         : []
       const pinnedAccountId = forSession(runtimeStatus?.pinnedSessions, props.sessionId)
-      const boundAccountId = pinnedAccountId || forSession(runtimeStatus?.sessionAccounts, props.sessionId)
+      const boundAccountId = forSession(runtimeStatus?.sessionAccounts, props.sessionId) || pinnedAccountId
+      const servingFallback = pinnedAccountId && boundAccountId !== pinnedAccountId
+      const preferred = servingFallback ? statusAccounts.find(a => a.id === pinnedAccountId) : null
       // A status-only update can move the session before its next quota read.
       // Never attribute the old account's quota, errors or actions to the new one.
       const scoped = answer?.route === route ? answer : null
@@ -3461,9 +3529,15 @@ window.__ModuleLoader__.load({
         }
       }, [props.client, props.sessionId, route, syncStatus])
 
+      // Serialize switch/recheck synchronously, even before React repaints.
+      const accountAction = React.useRef(null)
       const switchSessionAccount = React.useCallback(async (targetId) => {
-        if (typeof props.client.switchAccount !== 'function' || switchingId !== null || (!targetId && !props.sessionId)) return
+        if (typeof props.client.switchAccount !== 'function' || accountAction.current !== null || (!targetId && !props.sessionId)) return
         const source = generation.current
+        accountAction.current = source
+        statusSeq.current++
+        seqRef.current++
+        setBusy(false)
         setSwitchingId(targetId || '__auto__')
         setSwitchError(null)
         try {
@@ -3476,31 +3550,44 @@ window.__ModuleLoader__.load({
           // verification, suspension, or plan alerts while the new read is pending.
           setAnswer(null)
           if (nextStatus && typeof nextStatus === 'object') setRuntimeStatus(nextStatus)
+          if (nextStatus?.error) setSwitchError(nextStatus.error)
           await refresh(false)
         } catch (e) {
           if (source === generation.current) setSwitchError(e instanceof Error ? e.message : String(e))
         } finally {
-          if (source === generation.current) setSwitchingId(null)
+          if (source === generation.current) { accountAction.current = null; setSwitchingId(null) }
         }
-      }, [props.client, props.sessionId, switchingId, refresh])
+      }, [props.client, props.sessionId, refresh])
 
       const recheckCurrentAccount = React.useCallback(async (targetId) => {
-        if (typeof props.client.recheckAccount !== 'function' || !targetId || rechecking) return
+        if (typeof props.client.recheckAccount !== 'function' || !targetId || accountAction.current !== null) return
         const source = generation.current
+        accountAction.current = source
+        statusSeq.current++
+        seqRef.current++
+        setBusy(false)
         setRechecking(true)
         setSwitchError(null)
         try {
           const result = await props.client.recheckAccount({ accountId: targetId })
           if (source !== generation.current) return
-          if (result && result.status && typeof result.status === 'object') setRuntimeStatus(result.status)
+          const checked = result?.status?.accounts?.find?.(item => item.id === targetId)
+          if (!checked || !result?.quota || (result.quota.accountId && result.quota.accountId !== targetId)) {
+            setSwitchError(t('Could not confirm this account. Refresh and retry.', '未能确认该账号状态，请刷新后重试。'))
+            return
+          }
+          setRuntimeStatus(result.status)
+          if (checked.authError || result.quota.status === 'error') {
+            setSwitchError(checked.authError || result.quota.error || t('Recheck failed', '重新检测失败'))
+          }
           // `recheckAccount` already performed a live forced refresh and populated host cache.
           await refresh(false)
         } catch (e) {
           if (source === generation.current) setSwitchError(e instanceof Error ? e.message : String(e))
         } finally {
-          if (source === generation.current) setRechecking(false)
+          if (source === generation.current) { accountAction.current = null; setRechecking(false) }
         }
-      }, [props.client, rechecking, refresh])
+      }, [props.client, refresh])
 
       // ── Usage tab: lazy, local-only token analytics ────────────────────────
       const [tab, setTab] = React.useState('quota')
@@ -3579,9 +3666,11 @@ window.__ModuleLoader__.load({
       }, [active, props.openTurn, props.sessionId, syncStatus])
 
       React.useEffect(() => {
+        accountAction.current = null
         setSwitchingId(null)
         setSwitchError(null)
         setRechecking(false)
+        setBusy(false)
         setAnswer(null)
         if (!active) { setOpen(false); setRuntimeStatus(null); return undefined }
         lastActivityAtRef.current = Date.now()
@@ -3726,10 +3815,12 @@ window.__ModuleLoader__.load({
         if (modelFamily === 'claude') return typeof qs.claude === 'number' ? qs.claude : null
         if (modelFamily === 'argon') {
           if (typeof qs.argon === 'number') return qs.argon
-          if ((acc.subscriptionTier === 'ULTRA' || acc.argonSharedWithGemini === true) && typeof qs.gemini === 'number') return qs.gemini
+          if ((acc.subscriptionTier === 'ULTRA' || acc.subscriptionTier === 'ENTERPRISE' || acc.argonSharedWithGemini === true) && typeof qs.gemini === 'number') return qs.gemini
           return null
         }
-        return typeof qs.gemini === 'number' ? qs.gemini : (typeof qs.primary === 'number' ? qs.primary : null)
+        if (typeof qs.gemini === 'number') return qs.gemini
+        if (typeof qs.claude === 'number' || typeof qs.argon === 'number') return null
+        return typeof qs.primary === 'number' ? qs.primary : null
       }
       const rawBuckets = group ? group.buckets : []
       const buckets = sortBuckets(rawBuckets)
@@ -3914,7 +4005,7 @@ window.__ModuleLoader__.load({
             className: 'dsh-agy-popover-alert dsh-agy-popover-alert-danger',
             'data-agy-popover-tos': 'true',
           },
-            h('span', null, t('This account is suspended for Terms of Service violation. Switch accounts below or submit an appeal.', '当前账号因违反服务条款（ToS）已被停用，可在下方切换其他账号或提交申诉。')),
+            h('span', null, t('Account suspended under the Terms of Service. After appeal, Recheck may send one short test prompt and consume quota.', '账号因服务条款（ToS）停用。申诉后可重新检测，可能发送 1 次简短测试并消耗额度。')),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
               h('a', {
                 href: accountHealth.tosAppealUrl || DEFAULT_TOS_APPEAL_URL,
@@ -3926,7 +4017,7 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 className: 'dsh-agy-session-unpin',
                 'data-agy-popover-recheck': currentAccountId,
-                disabled: rechecking,
+                disabled: rechecking || switchingId !== null,
                 onClick: () => void recheckCurrentAccount(currentAccountId),
               }, rechecking ? '…' : t('Recheck', '重新检测')) : null)) : null,
           needsVerify ? h('div', {
@@ -3946,7 +4037,7 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 className: 'dsh-agy-session-unpin',
                 'data-agy-popover-recheck': currentAccountId,
-                disabled: rechecking,
+                disabled: rechecking || switchingId !== null,
                 onClick: () => void recheckCurrentAccount(currentAccountId),
               }, rechecking ? '…' : t('Recheck', '已验证，重新检测')) : null)) : null,
           downgradeAlert ? h('div', {
@@ -4033,15 +4124,21 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dsh-agy-session-switcher-head' },
               h('span', { className: 'dsh-agy-session-switcher-title' },
                 props.sessionId
-                  ? (pinnedAccountId ? t('Session account (pinned)', '当前会话账号（已指定）') : t('Session account', '当前会话账号'))
+                  ? (servingFallback ? t('Session account (fallback)', '当前会话账号（已自动切换）')
+                    : pinnedAccountId ? t('Session account (pinned)', '当前会话账号（已指定）') : t('Session account', '当前会话账号'))
                   : t('Default account', '默认账号')),
               pinnedAccountId && props.sessionId ? h('button', {
                 type: 'button',
                 className: 'dsh-agy-session-unpin',
                 'data-agy-session-unpin': 'true',
-                disabled: switchingId !== null,
+                disabled: switchingId !== null || rechecking,
                 onClick: () => void switchSessionAccount(null),
               }, switchingId === '__auto__' ? '…' : t('Auto', '恢复自动')) : null),
+            preferred ? h('div', {
+              role: 'status', 'data-agy-fallback-notice': 'true',
+              style: { fontSize: 12, lineHeight: 1.5, whiteSpace: 'normal', overflowWrap: 'anywhere' },
+            }, t(`Preferred: ${accountTitle(preferred)}. Quota shown for ${accountText}.`,
+              `首选账号：${accountTitle(preferred)}。当前显示 ${accountText} 的额度。`)) : null,
             h('div', { className: 'dsh-agy-session-acc-list', role: 'group', 'aria-label': t('Switch session account', '切换当前会话账号') },
               ...statusAccounts.map((acc) => {
                 const isSelected = acc.id === currentAccountId
@@ -4062,7 +4159,7 @@ window.__ModuleLoader__.load({
                   className: 'dsh-agy-session-acc-row',
                   'data-agy-pill-switch-account': acc.id,
                   'data-agy-pill-account-selected': isSelected ? 'true' : 'false',
-                  disabled: !canSelect || switchingId !== null,
+                  disabled: !canSelect || switchingId !== null || rechecking,
                   style: statusAccounts.length < 2 && isSelected ? { cursor: 'default' } : undefined,
                   title: [displayName, rowSubtitle, acc.subscriptionName || rowTier, hasAuthError ? acc.authError : ''].filter(Boolean).join(' · '),
                   onClick: () => {
@@ -4099,7 +4196,7 @@ window.__ModuleLoader__.load({
             switchError ? h('div', {
               role: 'alert',
               'data-agy-switch-error': 'true',
-              style: { color: '#d9534f', fontSize: 11, whiteSpace: 'normal' },
+              style: { color: 'var(--aui-red)', fontSize: 12, whiteSpace: 'normal', overflowWrap: 'anywhere' },
             }, switchError) : null)
             : attribution ? h('div', {
               className: 'dsh-agy-quota-attr',

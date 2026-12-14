@@ -155,6 +155,24 @@ const mountRemote = (currentRows) => {
   return { remote: new AntigravityRemote(ctx, { runtime, settingsNs: 'llm-antigravity-acp' }), patches, writes }
 }
 
+test('remote settings never echo private environment values and keep same-row references intact across edits', async () => {
+  const env = { HTTPS_PROXY: 'https://sample:EXAMPLE_PRIVATE@proxy.example:8080', CUSTOM_FIELD: 'EXAMPLE_VALUE', HTTP_PROXY:'http://127.0.0.1:1234' }
+  const current = row('work', { env, proxyUrl: env.HTTPS_PROXY })
+  const { remote, writes } = mountRemote([current])
+  const result = await remote.configure({ accounts:[profileFromStatus(current)] })
+  assert.doesNotMatch(JSON.stringify(result), /EXAMPLE_PRIVATE|EXAMPLE_VALUE/)
+  const masked = result.accounts[0]
+  assert.equal(masked.env.HTTP_PROXY, env.HTTP_PROXY)
+  assert.match(masked.env.HTTPS_PROXY, /^dsh-private:/)
+  await remote.configure({ accounts:[{...profileFromStatus(masked), displayName:'Changed'}] })
+  assert.deepEqual(writes.at(-1).accounts[0].env, env)
+  await assert.rejects(remote.configure({ accounts:[{...profileFromStatus(masked), id:'other'}] }), /Refresh before saving/)
+  await assert.rejects(remote.configure({ accounts:[{...profileFromStatus(masked), home:'other'}] }), /Refresh before saving/)
+  current.env.CUSTOM_FIELD = 'updated'
+  await assert.rejects(remote.configure({ accounts:[profileFromStatus(masked)] }), /Refresh before saving/)
+  assert.equal(writes.length,2)
+})
+
 test('remote.configure applies and persists the whole list, machine row included', async () => {
   const { remote, patches, writes } = mountRemote([machineRow(), row('work', { label: 'Work' })])
   await remote.configure({
@@ -187,6 +205,16 @@ test('remote.configure stores a list without the machine row when the page remov
 
   assert.deepEqual(patches[0].accounts.map(entry => entry.id), ['work'], 'the runtime drops the machine account')
   assert.deepEqual(writes[0].accounts.map(entry => entry.id), ['work'], 'the stored list drops it too')
+})
+
+test('failed persistence reports temporary settings and does not echo a raw host error or environment', async () => {
+  const ctx = new Context()
+  ctx.provide('settings', { writable:true, update:async()=>{throw new Error('PRIVATE_DIAGNOSTIC')} })
+  const runtime = { configure: patch=>statusOf(patch.accounts) }
+  const remote = new AntigravityRemote(ctx,{runtime,settingsNs:'test'})
+  const result = await remote.configure({ accounts:[profile('sample', {env:{CUSTOM:'PRIVATE_SETTING'}})] })
+  assert.match(result.error,/未能持久保存/)
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_DIAGNOSTIC|PRIVATE_SETTING/)
 })
 
 test('remote.configure persists nothing when the request touches no account', async () => {

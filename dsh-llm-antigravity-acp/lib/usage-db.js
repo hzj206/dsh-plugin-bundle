@@ -528,6 +528,67 @@ export function usageWatermark(dbPath) {
         return undefined;
     }
 }
+/** Compare only this prompt's rows, in one read-only SQLite snapshot. A gap
+ * from before session/load or a prior tool loop is never this turn's bill.
+ * Missing tables, busy snapshots or ambiguous bills are not zero generations. */
+export function readTurnUsageGap(dbPath, start, billedCalls = 0) {
+    const Database = loadDatabaseSync();
+    if (!Database || !Number.isSafeInteger(start.steps) || !Number.isSafeInteger(start.gen))
+        return undefined;
+    try {
+        const db = new Database(dbPath, { readOnly: true, timeout: 0 });
+        try {
+            db.exec('BEGIN');
+            // Normal case: we already emitted or staged every completed model call.
+            // No protobuf or large blob crosses the SQLite/JS boundary on this path.
+            const extra = db.prepare('SELECT 1 FROM steps WHERE idx > ? AND step_type = 15 AND status = 3 ORDER BY idx LIMIT 1 OFFSET ?').get(start.steps, billedCalls);
+            if (!extra)
+                return undefined;
+            const bills = [];
+            for (const row of db.prepare('SELECT data FROM gen_metadata WHERE idx > ? ORDER BY idx').iterate(start.gen)) {
+                const bytes = asBytes(row.data);
+                const bill = bytes && decodeGenMetadata(bytes);
+                if (!bill)
+                    return undefined;
+                if (billedTokenTotal(bill) > 0)
+                    bills.push(bill);
+            }
+            if (bills.length < billedCalls)
+                return undefined;
+            const rows = db.prepare(`${MODEL_STEP_ROWS} AND idx > ? ORDER BY idx`).iterate(start.steps);
+            const steps = [];
+            for (const row of rows) {
+                const idx = asIndex(row.idx);
+                const bytes = asBytes(row.metadata);
+                const decoded = bytes && decodeStepMetadata(bytes);
+                if (idx === undefined || decoded === undefined)
+                    return undefined;
+                if (billedTokenTotal(decoded) > 0)
+                    steps.push({ idx, ...decoded });
+            }
+            db.exec('END');
+            if (steps.length <= bills.length)
+                return undefined;
+            // Only repair a missing tail. Mismatched counters mean we cannot tell a
+            // missing middle row from reordering; never duplicate a later bill.
+            for (const [i, bill] of bills.entries()) {
+                const step = steps[i];
+                if (bill.inputTokens !== step.inputTokens || bill.outputTokens !== step.outputTokens
+                    || bill.cachedReadTokens !== step.cachedReadTokens || bill.cachedWriteTokens !== step.cachedWriteTokens
+                    || bill.thoughtTokens !== step.thoughtTokens)
+                    return undefined;
+            }
+            const tail = steps.slice(bills.length);
+            return { maxIdx: tail.at(-1).idx, calls: tail.length, steps: tail, usage: sumDecodedUsage(tail) };
+        }
+        finally {
+            db.close();
+        }
+    }
+    catch {
+        return undefined;
+    }
+}
 function usageTableSource(db) {
     const rows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gen_metadata', 'steps')").all();
     if (rows.some(row => row['name'] === 'gen_metadata'))

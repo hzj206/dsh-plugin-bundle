@@ -1476,6 +1476,27 @@ test('removing a declared account submits the list with the machine row still in
   view.unmount()
 })
 
+test('account editor keeps a private proxy on a cancelled replacement; only explicit removal deletes it', async () => {
+  const secretRef = 'dsh-private:' + 'a'.repeat(64)
+  const env = { HTTPS_PROXY: secretRef, HTTP_PROXY: 'http://localhost:5555', CUSTOM: secretRef }
+  for (const remove of [false, true]) {
+    const { view, patches } = await mountAccounts([machineRow({ env })])
+    findOne(accountCards(view)[0], n => n.tag === 'button' && textOf(n) === '编辑').props.onClick()
+    await flush()
+    const input = () => findOne(view.tree, n => n.tag === 'input' && n.props['aria-label'] === '代理')
+    assert.equal(input().props.value, '')
+    assert.match(input().props.placeholder, /已隐藏/)
+    input().props.onChange({ target: { value: 'example.test:1234' } })
+    input().props.onChange({ target: { value: '' } })
+    await flush()
+    if (remove) findOne(view.tree, n => n.tag === 'button' && textOf(n).includes('移除已存代理')).props.onClick()
+    findOne(view.tree, n => n.tag === 'button' && textOf(n) === '保存').props.onClick()
+    await flush()
+    assert.deepEqual({ ...patches[0].accounts[0].env }, remove ? { CUSTOM: secretRef } : env)
+    view.unmount()
+  }
+})
+
 test('editing the machine account submits the whole list through accounts', async () => {
   const { view, patches } = await mountAccounts([
     machineRow(),
@@ -2292,6 +2313,25 @@ test('Windows AccountsPanel shows single-active toolbar, hot-switch button, snap
   assert.equal(calls[2].method, 'importCredential')
   assert.equal(calls[2].req.content, 'C:\\backups\\carol.json')
   assert.equal(findOne(view.tree, (n) => n.props && n.props['data-agy-import-box'] === 'true'), null, 'import box closes after success')
+  view.unmount()
+})
+
+test('AccountCard rejects ambiguous rechecks, including status rows with a current auth error', async () => {
+  const account = machineRow({ verificationRequired: true })
+  let reply = {}
+  const { registered, mount } = loadClientPlugin({ language: 'zh-CN', remoteService: {
+    status: () => accountsStatus([account]), accounts:async()=>[account], recheckAccount: async()=>reply,
+  } })
+  const slot = registered.get('settings.section')
+  const view = mount(slot.Component, slot.meta.inject())
+  await flush()
+  const click = () => findOne(view.tree,n=>n.props['data-agy-recheck-btn'] === 'default').props.onClick()
+  click(); await flush()
+  assert.match(textOf(view.tree),/未能确认该账号状态/)
+  reply = { status: accountsStatus([machineRow({authError:'test expired'})]),quota:{status:'ok',groups:[]} }
+  click(); await flush()
+  assert.doesNotMatch(textOf(view.tree),/重新检测通过/)
+  assert.match(textOf(view.tree),/test expired/)
   view.unmount()
 })
 
@@ -3662,6 +3702,51 @@ test('Console stylesheet defines DSH dark-theme luminous tokens and UsageTabPane
   mixSegs()[0].props.onPointerLeave()
   await flush()
   assert.equal(findOne(panel(), (n) => n.props && n.props.className === 'dsh-agy-u-hover-pill'), null)
+  view.unmount()
+})
+
+test('QuotaPill shows the real serving account separately from its saved preference on failover', async () => {
+  const rows = [machineRow({ label:'A-Preferred' }),accountRow('b',{label:'B-Serving', email:'b@example.com'})]
+  const status = { ...accountsStatus(rows), sessionAccounts:{s:'b'}, pinnedSessions:{s:'default'} }
+  const { registered, mount } = loadClientPlugin({ language:'zh-CN', remoteService:{
+    status: () => status, switchAccount: async()=>status,
+    quota: async req => ({ status:'ok',accountId:'b',model:req.model,accountLabel:'B-Serving',groups:[] }),
+  } })
+  const slot=registered.get('conversation.input.right')
+  const view=mount(slot.Component,slot.meta.inject('s'))
+  await flush()
+  const trigger=findOne(view.tree, n=>n.props['data-agy-quota-model'])
+  assert.match(textOf(trigger), /B-Serving/)
+  trigger.props.onClick();await flush()
+  assert.match(textOf(view.tree),/已自动切换/)
+  assert.match(textOf(findOne(view.tree,n=>n.props['data-agy-fallback-notice'])),/A-Preferred/)
+  assert.equal(findOne(view.tree,n=>n.props['data-agy-pill-switch-account']==='b').props['aria-pressed'],'true')
+  view.unmount()
+})
+
+test('QuotaPill serializes switch and recheck before repaint and rejects repeated clicks', async () => {
+  const held = Promise.withResolvers()
+  let checks = 0, switches = 0
+  const status = { ...accountsStatus([machineRow({ verificationRequired:true }), accountRow('b',{ email:'b@example.com' })]), sessionAccounts: { s: 'default' } }
+  const { registered, mount } = loadClientPlugin({ remoteService: {
+    status: () => status,
+    quota: async () => ({ status:'error', verificationRequired:true, accountId:'default', groups:[] }),
+    recheckAccount: () => { checks++; return held.promise },
+    switchAccount: async () => { switches++; return status },
+  } })
+  const slot = registered.get('conversation.input.right')
+  const view = mount(slot.Component, slot.meta.inject('s'))
+  await flush()
+  findOne(view.tree, n => n.props['data-agy-quota-model']).props.onClick()
+  await flush()
+  const button = findOne(view.tree,n=>n.props['data-agy-popover-recheck'] === 'default')
+  const other = () => findOne(view.tree,n=>n.props['data-agy-pill-switch-account'] === 'b')
+  const switchOld = other().props.onClick
+  button.props.onClick(); button.props.onClick(); switchOld()
+  await flush()
+  assert.equal(checks,1);assert.equal(switches,0);assert.equal(other().props.disabled,true)
+  held.resolve({ status, quota:{status:'error', verificationRequired:true} })
+  await flush();assert.equal(other().props.disabled,false)
   view.unmount()
 })
 

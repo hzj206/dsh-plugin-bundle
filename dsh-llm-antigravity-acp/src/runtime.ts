@@ -29,7 +29,7 @@ import {
   type Conversation,
 } from './acp-session.ts'
 import {
-  AccountPool, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, loginCommand, pluginHome, proxyUrlFromEnv, readAccountEmail, readAccountIdentity,
+  AccountPool, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, loginCommand, parseResetTime, pluginHome, proxyUrlFromEnv, readAccountEmail, readAccountIdentity,
   SYSTEM_ACCOUNT_ID, TRANSIENT_COOLDOWN_MS, type AccountAdmin, type AccountLayout, type AccountStatus,
   type CooldownKey, type Family, type LoginResult, type LoginTicket,
 } from './accounts.ts'
@@ -51,7 +51,7 @@ import {
   updateWindowPreset, presetContextWindowFor, readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW,
   type CommandOutput, type CommandRunner, type PreflightResult,
 } from './preflight.ts'
-import { groupForModel, isWeeklyBucket, QuotaReader, resolveModelQuota, type QuotaSnapshot } from './quota.ts'
+import { isWeeklyBucket, QuotaReader, resolveModelQuota, type QuotaSnapshot } from './quota.ts'
 import { RouteHealth, type RouteHealthSnapshot } from './route-health.ts'
 import { computeBinaryDigest, RunFingerprintCache } from './run-fingerprint.ts'
 import { binarySignature, ContextJournal, contextLoss, runningBuild, type RunningBuild, type ContextPolicy, type ContextNotice, type ContextReason } from './context-policy.ts'
@@ -63,7 +63,7 @@ import {
 } from './tool-bridge.ts'
 import {
   readContextProbe, detectUsageTableSource, isGemini4Flagship, isHighReasoningEffort, usageWatermark,
-  readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath,
+  readGenUsageAfter, readTurnUsageGap, readModelStepsAfter, sessionDbPath,
   type DegradeFingerprintResult, type FastDecodeCeilings, type StepUsageSample,
 } from './usage-db.ts'
 import {
@@ -288,6 +288,7 @@ export class AntigravityRuntime implements AccountAdmin {
   private readonly pool: AccountPool
   private readonly slots = new Map<string, AccountSlot>()
   private readonly logins = new Map<string, LoginSession>()
+  private readonly completingLogins = new WeakSet<LoginSession>()
   /** Per-account login lifecycle generation bumped on every cancel/restart to invalidate superseded in-flight logins. */
   private readonly loginGenerations = new Map<string, number>()
   /** In-flight `agy acp --login` children spawned before `readLoginUrl` settles so cancel/dispose terminates them immediately. */
@@ -391,9 +392,14 @@ export class AntigravityRuntime implements AccountAdmin {
       cacheFile: join(this.primaryHome, 'quota-cache.json'),
     })
     for (const slot of this.slots.values()) {
+      const rec = this.health.get(slot.layout.id)
+      slot.verificationRequired = rec?.verificationRequired === true
+      // Historical successes must never clear a later failure or create a
+      // subscription observation before the local identity has been checked.
       const persistedSnap = this.quota.peekFor(slot.layout.id)
-      if (persistedSnap !== undefined && persistedSnap.status === 'ok') {
-        this.applyQuotaToSlot(slot, persistedSnap)
+      if (persistedSnap?.status === 'ok') {
+        this.applyQuotaToSlot(slot, persistedSnap, true)
+        this.acceptedQuota.set(slot, persistedSnap)
       }
     }
     void this.refreshAccountEmails()
@@ -480,20 +486,15 @@ export class AntigravityRuntime implements AccountAdmin {
     })
   }
 
-  /**
-   * Build the account layouts, degrading to the machine account when the
-   * declared list is malformed: one bad entry must not take the provider down.
-   */
+  /** Invalid profiles stay repairable but never opt into the machine login. */
   private resolveLayouts(config: Config): AccountLayout[] {
     const accounts = this.overrides.accounts ?? current(config.accounts) ?? []
     try {
       return buildLayouts({ home: config.home, accounts })
     } catch (error) {
-      this.host.log.warn(`antigravity-acp: ${error instanceof Error ? error.message : String(error)}; falling back to the machine account only`)
-      return buildLayouts({
-        home: config.home,
-        accounts: [{ id: SYSTEM_ACCOUNT_ID, displayName: '', home: '', enabled: true, env: {}, contextWindow: 0, system: true, visibleModels: [] }],
-      })
+      this.lastError = redactSecrets(`Invalid account settings: ${error instanceof Error ? error.message : String(error)}`)
+      this.host.log.warn(`antigravity-acp: ${this.lastError}; no account selected`)
+      return []
     }
   }
 
@@ -774,6 +775,7 @@ export class AntigravityRuntime implements AccountAdmin {
 
   private stopSlotProcess(slot: AccountSlot, reason: string): void {
     slot.generation += 1
+    slot.preflightPromise = undefined
     const proc = slot.process
     const startingProc = slot.startingProcess
     for (const conv of this.conversations.values()) {
@@ -799,7 +801,9 @@ export class AntigravityRuntime implements AccountAdmin {
 
   private applyAccounts(): void {
     const layouts = this.resolveLayouts(this.host.config)
+    this.identityEpoch++
     this.pool.sync(layouts)
+    if (this.lastError?.startsWith('Invalid account settings:')) this.lastError = undefined
     const live = new Set(layouts.map(layout => layout.id))
     for (const [id, slot] of [...this.slots]) {
       if (live.has(id)) continue
@@ -810,6 +814,9 @@ export class AntigravityRuntime implements AccountAdmin {
         conv.accountId = undefined
       }
       this.slots.delete(id)
+      this.sessions.forgetAccount(id)
+      this.quota.clearAccount(id)
+      if (this.lastAccount === id) this.lastAccount = undefined
       this.health.delete(id)
     }
     let pinsChanged = false
@@ -826,8 +833,21 @@ export class AntigravityRuntime implements AccountAdmin {
         this.slots.set(layout.id, newSlot(layout, this.platform))
         continue
       }
-      if (rebaseSlot(slot, layout, this.platform) && (slot.process !== undefined || slot.starting !== undefined)) {
-        this.stopSlotProcess(slot, 'Account environment changed; restarting ACP front.')
+      if (slot.layout.system !== layout.system || slot.layout.geminiDir !== layout.geminiDir || slot.layout.homeDir !== layout.homeDir) {
+        this.cancelLogin(layout.id)
+        this.stopSlotProcess(slot, 'Account directory changed; rebuilding from the DSH history.')
+        this.quota.clearAccount(layout.id)
+        this.pool.clear(layout.id)
+        this.sessions.forgetAccount(layout.id)
+        this.health.delete(layout.id)
+        this.slots.set(layout.id, newSlot(layout, this.platform))
+        continue
+      }
+      const disabled = slot.layout.enabled && !layout.enabled
+      const changed = rebaseSlot(slot, layout, this.platform)
+      if (changed || disabled) {
+        this.quota.clearAccount(layout.id)
+        this.stopSlotProcess(slot, disabled ? 'Account disabled.' : 'Account environment changed; restarting ACP front.')
       }
     }
     if (this.activeAccountId !== undefined && !this.slots.has(this.activeAccountId)) {
@@ -842,12 +862,32 @@ export class AntigravityRuntime implements AccountAdmin {
     } else if (this.activeAccountId === undefined && this.platform === 'win32') {
       this.activeAccountId = this.resolveInitialActiveAccount(layouts)
     }
-    this.quota.clear()
+    // Labels, ordering and weights do not change identities. Retain each
+    // unaffected account's quota, healthy model cache and error backoff.
     this.recomputeUnionCatalog()
     void this.refreshAccountEmails()
   }
 
+  /** A verified change of owner is different from a same-owner refresh. */
+  private refreshIdentityBoundary(slot: AccountSlot, email?: string, previous?: string): void {
+    const id = slot.layout.id
+    const before = previous ?? slot.email ?? this.health.get(id)?.email
+    if (!email || !before || before.trim().toLowerCase() === email.trim().toLowerCase()) return
+    this.stopSlotProcess(slot, 'The account identity changed. Rebuilding from the DSH history.')
+    this.sessions.forgetAccount(id)
+    this.health.delete(id)
+    this.quota.clearAccount(id)
+    this.pool.clear(id)
+    this.acceptedQuota.delete(slot)
+    // Retain the monotonic generation so an old startup cannot take ownership.
+    Object.assign(slot, newSlot(slot.layout, this.platform), { generation: slot.generation, email })
+    if (this.recomputeUnionCatalog()) this.notifyModelsChanged()
+  }
+
   private noteQuotaHealth(slot: AccountSlot, snapshot: QuotaSnapshot, observedModels?: readonly CatalogModel[]): void {
+    if (snapshot.verificationRequired || snapshot.status === 'ok') {
+      this.health.setVerificationRequired(slot.layout.id, snapshot.verificationRequired === true, slot.email)
+    }
     if (snapshot.verificationRequired === true) {
       slot.verificationRequired = true
       slot.verificationUrl = snapshot.verificationUrl ?? slot.verificationUrl
@@ -941,8 +981,7 @@ export class AntigravityRuntime implements AccountAdmin {
     return merged
   }
 
-  private applyQuotaToSlot(slot: AccountSlot, snapshot: QuotaSnapshot): void {
-    slot.authError = undefined
+  private applyQuotaToSlot(slot: AccountSlot, snapshot: QuotaSnapshot, historical = false): void {
     if (snapshot.subscriptionTier !== undefined) slot.subscriptionTier = snapshot.subscriptionTier
     if (snapshot.subscriptionName !== undefined) slot.subscriptionName = snapshot.subscriptionName
     if (slot.subscriptionTier === undefined) {
@@ -968,17 +1007,21 @@ export class AntigravityRuntime implements AccountAdmin {
       mergedModels = this.mergeSlotOrchestrators(slot, snapshot.availableModels, snapshot.disabledModels ?? [])
       slot.availableModels = mergedModels
     }
-    this.noteQuotaHealth(slot, snapshot, mergedModels)
+    if (!historical) this.noteQuotaHealth(slot, snapshot, mergedModels)
+    const deadlines = new Map<CooldownKey, number>()
+    const now = Date.now()
     for (const group of snapshot.groups) {
-      const weekly = group.buckets.find(b => isWeeklyBucket(b) && !b.disabled)
-      if (weekly !== undefined && weekly.remainingFraction <= 0.005 && weekly.resetTime.length > 0) {
-        const key: CooldownKey = group.kind === 'argon'
-          ? 'argon'
-          : (group.kind === 'claude' ? 'claude' : 'gemini')
-        this.pool.exhaustFor(slot.layout.id, key, weekly.resetTime)
-        if (key === 'claude') this.pool.exhaustFor(slot.layout.id, 'gpt-oss', weekly.resetTime)
+      const key: CooldownKey = group.kind ?? (/argon/i.test(group.name) ? 'argon' : /claude|gpt|3p/i.test(group.name) ? 'claude' : 'gemini')
+      for (const b of group.buckets) {
+        if (b.disabled || b.remainingFraction > (isWeeklyBucket(b) ? 0.005 : 0)) continue
+        const reset = parseResetTime(b.resetTime)
+        // A cached window with an elapsed/unknown deadline cannot renew a hold.
+        if (!reset || reset <= now || reset <= (deadlines.get(key) ?? 0)) continue
+        deadlines.set(key, reset)
+        if (key === 'claude') deadlines.set('gpt-oss', reset)
       }
     }
+    this.pool.setReportedWindows(slot.layout.id, deadlines)
     if (this.recomputeUnionCatalog()) this.notifyModelsChanged()
   }
 
@@ -1078,6 +1121,7 @@ export class AntigravityRuntime implements AccountAdmin {
         raw: undefined,
       }))
       if (this.disposed || this.identityEpoch !== epoch) return
+      this.refreshIdentityBoundary(slot, identity.email)
       slot.email = identity.email
       slot.hasRefreshToken = identity.hasRefreshToken
       // Auto-heal stale `authError` records when the slot's local token file has
@@ -1101,15 +1145,7 @@ export class AntigravityRuntime implements AccountAdmin {
       // Anti-risk hygiene: never auto-probe disabled or ToS-suspended accounts in the background.
       // Only fetch Cloud Code quota when explicitly requested (`fetchQuota = true`) for active accounts;
       // QuotaReader's TTL + error-backoff cache ensures rapid polls (e.g. during sign-in) incur zero upstream storm.
-      const isSuspended = this.health.get(slot.layout.id)?.tosSuspended === true
-      if (fetchQuota && slot.layout.enabled && !isSuspended && identity.email !== undefined && identity.email.length > 0) {
-        const snap = await this.quota.readFor(slot.layout.id, slot.env, false, slot.layout, credOpts).catch(() => undefined)
-        if (this.disposed || this.identityEpoch !== epoch) return
-        if (snap !== undefined) {
-          if (snap.status === 'ok') this.applyQuotaToSlot(slot, snap)
-          else this.noteQuotaHealth(slot, snap)
-        }
-      }
+      if (fetchQuota && slot.layout.enabled && identity.email) await this.quotaFor(slot.layout.id).catch(() => undefined)
     }))
   }
 
@@ -1223,8 +1259,10 @@ export class AntigravityRuntime implements AccountAdmin {
         out[conv.dshSessionId] = conv.accountId
       }
     }
+    // A manual preference survives failover, but must not overwrite the
+    // account that actually owns the current ACP session and its bill.
     for (const [sid, entry] of this.sessionAccountPins.entries()) {
-      if (this.slots.has(entry.accountId)) out[sid] = entry.accountId
+      if (this.slots.has(entry.accountId)) out[sid] ??= entry.accountId
     }
     return out
   }
@@ -1264,24 +1302,54 @@ export class AntigravityRuntime implements AccountAdmin {
    * @returns the quota snapshot.
    */
   async quotaFor(accountId: string | undefined, force = false): Promise<QuotaSnapshot> {
-    const id = accountId ?? this.lastAccount ?? this.activeAccountId ?? SYSTEM_ACCOUNT_ID
-    const slot = this.slots.get(id)
-    if (this.binary === undefined) {
-      const target = slot ?? this.slots.get(SYSTEM_ACCOUNT_ID) ?? [...this.slots.values()][0]
-      if (target !== undefined) await this.runPreflightSlot(target).catch(() => undefined)
+    const id = accountId ?? [this.lastAccount, this.activeAccountId, SYSTEM_ACCOUNT_ID]
+      .find(key => key !== undefined && this.slots.get(key)?.layout.enabled)
+      ?? this.pool.list().find(layout => layout.enabled)?.id
+    const slot = id === undefined ? undefined : this.slots.get(id)
+    if (!slot || !id || this.disposed) return this.unavailableQuota()
+    const hold = this.quotaHold(slot, force)
+    if (hold) return hold
+    const scope = this.quota.scopeFor(id)
+    if (!slot.layout.system && this.platform === 'darwin' && (force || !this.quota.isFresh(id))) {
+      await unlockAccountKeychain(slot.layout, this.host.runCommand)
     }
-    if (slot === undefined) return this.quota.read(force)
-    if (!slot.layout.system && this.platform === 'darwin') await unlockAccountKeychain(slot.layout, this.host.runCommand)
-    const credOpts = this.credentialOptionsFor(slot)
-    const snapshot = await this.quota.readFor(id, slot.env, force, slot.layout, credOpts)
-    if (snapshot.status === 'ok') this.applyQuotaToSlot(slot, snapshot)
-    else this.noteQuotaHealth(slot, snapshot)
+    if (scope.aborted) return this.unavailableQuota()
+    const snapshot = await this.quota.readFor(id, slot.env, force, slot.layout, this.credentialOptionsFor(slot))
+    if (scope.aborted || this.slots.get(id) !== slot) return this.unavailableQuota()
+    this.acceptQuota(slot, snapshot)
     const effective = snapshot.status === 'ok'
       ? this.withSlotEntitlements(id, slot.availableModels !== undefined && slot.availableModels.length > 0
         ? { ...snapshot, availableModels: slot.availableModels.map(m => ({ ...m })) }
         : snapshot)
       : snapshot
     return this.decorateQuotaHealth(id, effective)
+  }
+
+  private unavailableQuota(error = 'No matching account. Check your Antigravity account settings.'): QuotaSnapshot {
+    return { status: 'error', updatedAt: new Date().toISOString(), groups: [], error }
+  }
+
+  /** Periodic UI reads cannot clear a hold. Only an explicit recheck can
+   * re-evaluate verification and suspension. Disabled rows stay local. */
+  private quotaHold(slot: AccountSlot, manual = false): QuotaSnapshot | undefined {
+    const id = slot.layout.id
+    const record = this.health.get(id)
+    const error = record?.tosSuspended ? 'Account suspended. Use Recheck after your appeal.'
+      : slot.verificationRequired ? 'Account verification required. Verify and recheck.'
+        : this.logins.has(id) || this.startingLogins.has(id) ? 'Account sign-in in progress.'
+          : !manual ? slot.authError ?? record?.authError ?? (!slot.layout.enabled ? 'Account disabled.' : undefined) : undefined
+    if (!error) return undefined
+    return this.decorateQuotaHealth(id, { ...this.unavailableQuota(redactSecrets(error)), accountId: id })
+  }
+
+  private readonly acceptedQuota = new WeakMap<AccountSlot, QuotaSnapshot>()
+
+  private acceptQuota(slot: AccountSlot, snapshot: QuotaSnapshot): void {
+    // Cache hits and coalesced callers are not new account observations.
+    if (this.acceptedQuota.get(slot) === snapshot) return
+    if (snapshot.status === 'ok') this.applyQuotaToSlot(slot, snapshot)
+    else this.noteQuotaHealth(slot, snapshot)
+    this.acceptedQuota.set(slot, snapshot)
   }
 
   private decorateQuotaHealth(accountId: string, snapshot: QuotaSnapshot): QuotaSnapshot {
@@ -1322,7 +1390,7 @@ export class AntigravityRuntime implements AccountAdmin {
   async quotaForModel(model: string, force = false, sessionId?: string): Promise<QuotaSnapshot> {
     const layout = this.accountForModel(model, sessionId)
     if (layout === undefined) {
-      const snapshot = await this.quota.read(force)
+      const snapshot = this.unavailableQuota()
       return { ...snapshot, model, focus: resolveModelQuota(snapshot, model) }
     }
     const snapshot = this.withSlotEntitlements(layout.id, await this.quotaFor(layout.id, force))
@@ -1407,15 +1475,19 @@ export class AntigravityRuntime implements AccountAdmin {
    * @returns the account layout, or undefined when no account serves the model.
    */
   private accountForModel(model: string, sessionId?: string): AccountLayout | undefined {
-    // Explicit per-session pin always owns this conversation's quota pill so the
-    // user sees that exact account's numbers (and truthful entitlement notice if
-    // the pinned account does not offer the currently chosen model).
+    // Distinguish the saved preference from the account actually serving the
+    // current conversation after an automatic handoff. Do not query both.
     const pinnedId = sessionId !== undefined ? this.sessionAccountPins.get(sessionId)?.accountId : undefined
     if (pinnedId !== undefined) {
+      const live = this.conversations.get(`${sessionId}|${MAIN_PURPOSE}`)
+      if (live?.sessionId && live.accountId && live.accountId !== pinnedId && !live.dirty) {
+        const serving = this.slots.get(live.accountId)
+        if (serving?.layout.enabled) return serving.layout
+      }
       const pinnedSlot = this.slots.get(pinnedId)
       if (pinnedSlot !== undefined) return pinnedSlot.layout
     }
-    const family = familyForModel(model)
+    const family = (layout: AccountLayout) => this.schedulingBucket(layout.id, model)
     const now = Date.now()
     // The session that already ran keeps its account, so the number belongs to
     // the subscription this conversation actually spends; a fresh conversation
@@ -1689,60 +1761,55 @@ export class AntigravityRuntime implements AccountAdmin {
    * @param accountId - optional single account to refresh.
    * @returns resolves when discovery finished.
    */
-  async warmup(accountId?: string): Promise<void> {
-    // Nothing to discover while the account list is empty; the provider stays
-    // idle until the settings page adds an account.
-    if (this.pool.list().length === 0) return
-    if (accountId !== undefined) {
-      const target = this.slotFor(accountId)
-      target.email = await readAccountEmail(target.layout, this.runCmd, this.platform, this.credentialOptionsFor(target)).catch(() => undefined)
-      if (target.email !== undefined && target.email.length > 0) {
-        const snap = await this.quotaFor(target.layout.id, true)
-        await this.refreshPreflightUnlock(target)
-        if (snap.status === 'ok' && snap.availableModels !== undefined && snap.availableModels.length > 0) {
-          this.lastError = undefined
-          return
-        }
-      }
-      await this.warmupSlotViaAcp(target)
-      return
-    }
-
-    // Hydrate local credential metadata first (zero network calls), then inspect each enabled,
-    // non-suspended signed-in account ONCE instead of double-fetching on boot.
-    await this.refreshAccountEmails(false)
-    const signedIn = [...this.slots.values()].filter(
-      c => c.layout.enabled
-        && this.health.get(c.layout.id)?.tosSuspended !== true
-        && typeof c.email === 'string'
-        && c.email.length > 0,
-    )
-    if (signedIn.length > 0) {
-      const snapshots = await Promise.all(signedIn.map(s => this.quotaFor(s.layout.id, true).catch(() => undefined)))
-      const primarySlot = this.slots.get(SYSTEM_ACCOUNT_ID) ?? signedIn[0]
-      if (primarySlot !== undefined) await this.refreshPreflightUnlock(primarySlot)
-      if (snapshots.some(s => s !== undefined && s.status === 'ok' && s.availableModels !== undefined && s.availableModels.length > 0)) {
+  async warmup(accountId?: string, force = true): Promise<void> {
+    if (this.disposed || !this.slots.size) return
+    const requested = accountId === undefined ? undefined : this.slotFor(accountId)
+    if (requested) {
+      if (this.quotaHold(requested)) return
+      const scope = this.quota.scopeFor(requested.layout.id)
+      const email = await readAccountEmail(requested.layout, this.runCmd, this.platform, this.credentialOptionsFor(requested)).catch(() => undefined)
+      if (scope.aborted) return
+      this.refreshIdentityBoundary(requested, email)
+      requested.email = email
+    } else await this.refreshAccountEmails(false)
+    if (this.disposed) return
+    const eligible = (requested ? [requested] : [...this.slots.values()]).filter(s => !this.quotaHold(s))
+    const signedIn = eligible.filter(s => s.email)
+    let target = eligible[0]
+    if (signedIn.length) {
+      const snapshots = await Promise.all(signedIn.map(s => this.quotaFor(s.layout.id, force).catch(() => undefined)))
+      const index = snapshots.findIndex(s => s?.status === 'ok')
+      // Never follow a failed quota check with another automatic ACP probe.
+      if (this.disposed || index < 0) return
+      target = signedIn[index]
+      if (!target || this.slots.get(target.layout.id) !== target || this.quotaHold(target)) return
+      if (force || !target.preflight) await this.refreshPreflightUnlock(target)
+      if (snapshots.some(s => s?.status === 'ok' && s.availableModels?.length)) {
         this.lastError = undefined
         return
       }
     }
-    const slot = signedIn[0] ?? this.defaultSlot()
-    await this.warmupSlotViaAcp(slot)
+    if (target && !this.disposed && this.slots.get(target.layout.id) === target && !this.quotaHold(target)) {
+      await this.warmupSlotViaAcp(target)
+    }
   }
 
   private async warmupSlotViaAcp(slot: AccountSlot, silent = false): Promise<void> {
+    const scope = this.quota.scopeFor(slot.layout.id)
     try {
       const proc = await this.ensureSlotReady(slot)
-      this.pool.touch(slot.layout.id)
+      if (scope.aborted || slot.process !== proc || this.quotaHold(slot, silent)) return
       const result = await proc.newSession({
         cwd: slot.preflight?.workspace ?? slot.layout.workspace,
         mcpServers: [],
       }, { onUpdate: () => undefined }, 120_000)
-      this.observeSlotCatalog(slot, result.configOptions, result.models?.availableModels, result._meta)
-      if (!silent) this.lastError = undefined
-      await proc.closeSession(result.sessionId)
+      try {
+        if (scope.aborted || slot.process !== proc || this.quotaHold(slot, silent)) return
+        this.observeSlotCatalog(slot, result.configOptions, result.models?.availableModels, result._meta)
+        if (!silent) this.lastError = undefined
+      } finally { await proc.closeSession(result.sessionId) }
     } catch (error) {
-      if (!silent) this.lastError = error instanceof Error ? error.message : String(error)
+      if (!silent) this.lastError = redactSecrets(error instanceof Error ? error.message : String(error))
       throw error
     }
   }
@@ -1755,6 +1822,8 @@ export class AntigravityRuntime implements AccountAdmin {
 
   private async disposeOnce(): Promise<void> {
     this.disposed = true
+    this.quota.dispose()
+    this.invalidateWinCredCache()
     if (this.sweeper !== undefined) clearInterval(this.sweeper)
     const pendingExits: Promise<unknown>[] = []
     const awaitBoundedChildExit = (child: { exited: Promise<unknown> }): Promise<void> => new Promise<void>((resolve) => {
@@ -1776,10 +1845,12 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     this.logins.clear()
     this.loginGenerations.clear()
-    for (const conv of this.conversations.values()) {
-      if (conv.turn === undefined) this.persistConversation(conv)
-      else conv.turn.abandon('The harness provider was unloaded.')
-    }
+    this.sessions.batch(() => {
+      for (const conv of this.conversations.values()) {
+        if (conv.turn === undefined) this.persistConversation(conv)
+        else conv.turn.abandon('The harness provider was unloaded.')
+      }
+    })
     this.conversations.clear()
     this.tenants.clear()
     for (const [key, draining] of this.closingTenants.entries()) {
@@ -1823,11 +1894,23 @@ export class AntigravityRuntime implements AccountAdmin {
     slot.usage.totalTokens += Math.max(0, Math.round(usage.totalTokens ?? input + output))
   }
 
+  /** Only an explicitly separate Argon window is independent of Gemini's
+   * reported reset. Unknown and shared plans retain the common family gate. */
+  private schedulingBucket(accountId: string, model: string): CooldownKey {
+    if (/argon/i.test(model)) {
+      const quota = this.quota.peekFor(accountId)
+      if (quota?.argonSharedWithGemini !== true && quota?.groups.some(g => g.kind === 'argon')
+        && quota.groups.some(g => g.kind === 'gemini')) return 'argon'
+    }
+    return familyForModel(model)
+  }
+
   private slotCanServeModel(accountId: string, model: string, now = Date.now()): boolean {
     if (!this.servesModel(accountId, model)) return false
     if (/argon/i.test(model) && this.pool.cooldownMs(accountId, 'argon', now) > 0) return false
     const slot = this.slots.get(accountId)
-    if (slot === undefined) return true
+    if (slot === undefined || !slot.layout.enabled || this.logins.has(accountId) || this.startingLogins.has(accountId)) return false
+    if (this.pool.cooldownMs(accountId, this.schedulingBucket(accountId, model), now) > 0) return false
     const healthRec = this.health.get(accountId)
     if (
       healthRec?.tosSuspended === true
@@ -1849,12 +1932,11 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     const cachedQuota = this.quota.peekFor(accountId)
     if (cachedQuota?.status === 'ok' && cachedQuota.groups.length > 0) {
-      const group = groupForModel(cachedQuota.groups, model)
-      const weekly = group?.buckets.find(b => isWeeklyBucket(b) && !b.disabled)
-      if (weekly !== undefined && weekly.remainingFraction <= 0.005) {
-        const resetMs = Date.parse(weekly.resetTime)
-        if (!Number.isFinite(resetMs) || resetMs > now) return false
-      }
+      // Never borrow another family's first bucket. Without a known reset,
+      // an empty window only blocks while the observation itself is fresh.
+      const group = resolveModelQuota(cachedQuota, model).group
+      if (group?.buckets.some(b => !b.disabled && b.remainingFraction <= (isWeeklyBucket(b) ? 0.005 : 0)
+        && ((parseResetTime(b.resetTime) ?? (this.quota.isFresh(accountId) ? Infinity : 0)) > now))) return false
     }
     return true
   }
@@ -1904,7 +1986,7 @@ export class AntigravityRuntime implements AccountAdmin {
           ?? conv.accountId
           ?? this.activeAccountId
         const layout = this.pool.choose(
-          family,
+          candidate => this.schedulingBucket(candidate.id, options.model),
           sticky,
           now,
           candidate => !attempted.has(candidate.id)
@@ -2009,7 +2091,7 @@ export class AntigravityRuntime implements AccountAdmin {
     if (outcome.reject !== undefined && !this.hasAnotherAccount(slot.layout.id, attempted, model)) throw outcome.reject()
     attempted.add(slot.layout.id)
     outcome.cool?.()
-    this.host.log.warn(outcome.log)
+    this.host.log.warn(redactSecrets(outcome.log))
     this.dropTurn(conv, outcome.reason)
     await this.resetSession(conv)
     conv.accountId = undefined
@@ -2272,8 +2354,6 @@ export class AntigravityRuntime implements AccountAdmin {
       // Tag the replayed system text so the fresh session's first 2048-token block hashes
       // differently upstream: the fallback pool's prefix cache no longer matches this request.
       await this.openSession(conv, slot, engineMode, promptCloak, effectiveCwd, `[reanswer:${conv.tag}:${state.granted}]\n\n${system}`, activeSchemas, tools, proc)
-      const freshDb = sessionDbPath(slot.layout.geminiDir, conv.sessionId as string)
-      this.pinUsageCursors(conv, freshDb)
       await this.select(conv, proc, options.model, effort)
       blocks = await this.renderBounded(conv, slot, proc, plan.history, plan.input, promptCloak)
     } else {
@@ -2286,6 +2366,7 @@ export class AntigravityRuntime implements AccountAdmin {
     conv.sandboxMode = sandboxMode
     conv.writableRoots = writableRoots
     conv.turn = new AcpTurn(this.nextTurnTag(messages), engineMode === 'native')
+    if (conv.sessionId !== undefined) this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId))
     this.lastAccount = slot.layout.id
     this.pool.touch(slot.layout.id)
     this.startPrompt(conv, proc, blocks)
@@ -2452,7 +2533,7 @@ export class AntigravityRuntime implements AccountAdmin {
         throw new LlmError(labeled('TRANSPORT', error.message), 'TRANSPORT', { cause: error })
       }
       this.sessions.forget(dshId)
-      this.host.log.info(`antigravity-acp: session/load unavailable for ${persisted.acpSessionId} (${error instanceof Error ? error.message : String(error)}); falling back to session/new`)
+      this.host.log.info(`antigravity-acp: session/load unavailable for ${persisted.acpSessionId} (${redactSecrets(error instanceof Error ? error.message : String(error))}); falling back to session/new`)
       return false
     }
   }
@@ -2472,7 +2553,7 @@ export class AntigravityRuntime implements AccountAdmin {
       if (!this.servesModel(layout.id, model) || this.accountDeniesModel(layout.id, model)) {
         return `${layout.id} not entitled to ${model}${failed}`
       }
-      const familyRemaining = this.pool.cooldownMs(layout.id, family, now)
+      const familyRemaining = this.schedulingBucket(layout.id, model) === 'argon' ? 0 : this.pool.cooldownMs(layout.id, family, now)
       const argonRemaining = cooldownKey === 'argon' || /argon/i.test(model) ? this.pool.cooldownMs(layout.id, 'argon', now) : 0
       const remaining = Math.max(familyRemaining, argonRemaining)
       if (remaining <= 0) return `${layout.id} unavailable${failed}`
@@ -2566,7 +2647,7 @@ export class AntigravityRuntime implements AccountAdmin {
       usageSource: undefined,
       genMetaCursor: -1,
       usageCursor: -1,
-      backfilledSteps: 0,
+      turnUsageStart: undefined,
       checkpointCursor: undefined,
       buildId: undefined,
       userPrefixHash: undefined,
@@ -2670,7 +2751,7 @@ export class AntigravityRuntime implements AccountAdmin {
         slot.engineMode = undefined
         slot.frontCwd = undefined
         slot.state = 'error'
-        slot.error = error instanceof Error ? error.message : String(error)
+        slot.error = redactSecrets(error instanceof Error ? error.message : String(error))
         this.lastError = slot.error
       } else if (this.disposed) {
         slot.engineMode = undefined
@@ -2726,10 +2807,18 @@ export class AntigravityRuntime implements AccountAdmin {
 
   private runPreflightSlot(slot: AccountSlot, engineMode: EngineMode = this.engineMode()): Promise<PreflightResult> {
     // Coalesce only concurrent starts. A prior account probe is never a launch certificate.
-    slot.preflightPromise ??= (async () => {
+    if (slot.preflightPromise) return slot.preflightPromise
+    const generation = slot.generation
+    const assertCurrent = () => {
+      if (this.disposed || generation !== slot.generation || this.slots.get(slot.layout.id) !== slot) {
+        throw new LlmError(labeled('TRANSPORT', 'Account changed during preflight; retry.'), 'TRANSPORT')
+      }
+    }
+    const pending = (async () => {
       const binary = resolveAgyBinary(this.host.config.command)
       this.binary = binary
       const facts = await this.inspectBuild(binary)
+      assertCurrent()
       const { unlock } = facts
       this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`)
       const desiredPreset = this.effectiveSlotContextPreset(slot, unlock.status === 'unlocked')
@@ -2739,6 +2828,9 @@ export class AntigravityRuntime implements AccountAdmin {
         hasRefreshToken: false,
         raw: undefined,
       }))
+      assertCurrent()
+      this.refreshIdentityBoundary(slot, identity.email)
+      assertCurrent()
       slot.email = identity.email
       slot.hasRefreshToken = identity.hasRefreshToken
       if (facts.signature !== binarySignature(binary)) throw new Error('Antigravity CLI changed before launch; retry')
@@ -2750,8 +2842,9 @@ export class AntigravityRuntime implements AccountAdmin {
       slot.preflightBinarySig = facts.signature
       this.notifyModelsChanged()
       return result
-    })().finally(() => { slot.preflightPromise = undefined })
-    return slot.preflightPromise
+    })().finally(() => { if (slot.preflightPromise === pending) slot.preflightPromise = undefined })
+    slot.preflightPromise = pending
+    return pending
   }
 
   private async refreshPreflightUnlock(slot: AccountSlot): Promise<void> {
@@ -2771,9 +2864,9 @@ export class AntigravityRuntime implements AccountAdmin {
       slot.frontCwd = undefined
       if (!this.disposed) {
         slot.state = 'error'
-        slot.error = error.message
-        this.lastError = error.message
-        this.host.log.warn(`antigravity-acp: [${slot.layout.id}] ${error.message}`)
+        slot.error = redactSecrets(error.message)
+        this.lastError = slot.error
+        this.host.log.warn(`antigravity-acp: [${slot.layout.id}] ${slot.error}`)
       }
     }
     for (const conv of this.conversations.values()) {
@@ -3141,6 +3234,7 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     conv.genMetaCursor = Math.max(conv.genMetaCursor, cursors?.gen ?? -1)
     conv.usageCursor = Math.max(conv.usageCursor, cursors?.steps ?? -1)
+    conv.turnUsageStart = cursors ?? (!existsSync(dbPath) ? { gen: -1, steps: -1 } : undefined)
     // Keep a durable checkpoint watermark across prompts. A late commit after
     // the previous bill must still be seen when the next request begins.
     const slot = conv.accountId ? this.slots.get(conv.accountId) : undefined
@@ -3156,7 +3250,7 @@ export class AntigravityRuntime implements AccountAdmin {
     conv.usageSource = undefined
     conv.genMetaCursor = -1
     conv.usageCursor = -1
-    conv.backfilledSteps = 0
+    conv.turnUsageStart = undefined
     conv.checkpointCursor = undefined
     conv.lastReportedContextTokens = 0
   }
@@ -3277,17 +3371,16 @@ export class AntigravityRuntime implements AccountAdmin {
    * @param effort - resolved reasoning effort.
    */
   private reconcileTurnUsage(conv: Conversation, dbPath: string, model: string, effort: Effort): void {
-    const stepsDone = readModelStepsAfter(dbPath, -1)?.calls ?? 0
-    const genBilled = readGenUsageAfter(dbPath, -1)?.calls ?? 0
-    const missing = stepsDone - genBilled - conv.backfilledSteps
-    if (missing <= 0) return
-    const gap = readModelStepTail(dbPath, missing)
-    if (gap === undefined) return
-    conv.backfilledSteps += gap.calls
-    conv.turn?.stageStepUsage(gap)
+    const start = conv.turnUsageStart
+    conv.turnUsageStart = undefined
+    if (!start || !conv.turn) return
+    const gap = readTurnUsageGap(dbPath, start, conv.turn.accountedCalls)
+    if (!gap) return
+    // A backfill is billing only, not evidence for a pending replay check.
+    conv.turn.stageStepUsage(gap)
     conv.health.observeStepBatchHealth(model, effort, gap)
     this.host.log.warn(
-      `antigravity-acp: usage-gap ${basename(dbPath)}: back-filled ${gap.usage.totalTokens ?? 0} tokens from ${gap.calls} completed step(s) that gen_metadata never billed (${stepsDone} steps, ${genBilled} billed generations)`,
+      `antigravity-acp: usage-gap ${basename(dbPath)}: back-filled ${gap.usage.totalTokens ?? 0} tokens from ${gap.calls} completed step(s) that gen_metadata never billed`,
     )
   }
 
@@ -3478,7 +3571,8 @@ export class AntigravityRuntime implements AccountAdmin {
       this.observeRuntimeFailure(slot, error)
       throw mapError(error)
     }
-    this.observeRuntimeSuccess(slot)
+    // Cancellation, failed turns and delayed completions must not erase a
+    // concurrent account hold. Recovery is explicit through account recheck.
     if (finishKind === 'tool-calls') {
       conv.knownIds = messageIds(ctx.messages)
       conv.userPrefixHash = userPrefixHash(ctx.messages)
@@ -3972,14 +4066,16 @@ export class AntigravityRuntime implements AccountAdmin {
     const procTtl = this.host.config.idleProcessTtlMs ?? DEFAULT_IDLE_PROCESS_TTL_MS
     const effectiveProcTtl = lowMem ? Math.min(procTtl, LOW_MEMORY_IDLE_TTL_MS) : procTtl
     const now = Date.now()
-    for (const conv of [...this.conversations.values()]) {
-      const ttl = conv.isSubagent === true ? Math.min(effectiveMainTtl, subTtl) : effectiveMainTtl
-      if (this.isIdle(conv) && now - conv.lastUsed > ttl) {
-        this.persistConversation(conv)
-        void this.resetSession(conv, true)
-        this.conversations.delete(conv.key)
+    this.sessions.batch(() => {
+      for (const conv of [...this.conversations.values()]) {
+        const ttl = conv.isSubagent === true ? Math.min(effectiveMainTtl, subTtl) : effectiveMainTtl
+        if (this.isIdle(conv) && now - conv.lastUsed > ttl) {
+          this.persistConversation(conv)
+          void this.resetSession(conv, true)
+          this.conversations.delete(conv.key)
+        }
       }
-    }
+    })
     const busy = new Set<string>()
     for (const conv of this.conversations.values()) {
       if (conv.accountId !== undefined && (conv.sessionId !== undefined || conv.opening || conv.turn !== undefined)) {
@@ -4000,28 +4096,23 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   private observeRuntimeFailure(slot: AccountSlot, error: unknown): void {
-    const msg = error instanceof Error ? error.message : String(error)
+    if (this.disposed || this.slots.get(slot.layout.id) !== slot) return
+    const msg = redactSecrets(error instanceof Error ? error.message : String(error))
     if (isVerificationText(msg)) {
+      this.quota.clearAccount(slot.layout.id)
+      this.health.setVerificationRequired(slot.layout.id, true, slot.email)
       slot.verificationRequired = true
       const link = /https:\/\/accounts\.google\.com\/[^\s"'<>\\]+/.exec(msg)
       if (link !== null) slot.verificationUrl = link[0]
-      void this.quotaFor(slot.layout.id, true).catch(() => undefined)
       return
     }
     if (isTosSuspensionText(msg)) {
+      this.quota.clearAccount(slot.layout.id)
       this.health.recordTosSuspended(slot.layout.id, {
         ...(slot.email !== undefined ? { email: slot.email } : {}),
         error: msg,
       })
     }
-  }
-
-  private observeRuntimeSuccess(slot: AccountSlot): void {
-    if (slot.verificationRequired) {
-      slot.verificationRequired = false
-      slot.verificationUrl = undefined
-    }
-    this.health.clearTosSuspended(slot.layout.id)
   }
 
   private async saveCurrentWinCredToOwningSlot(): Promise<{ raw?: string; email?: string }> {
@@ -4115,6 +4206,9 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   private assertAccountSwitchable(slot: AccountSlot): void {
+    if (this.disposed || this.slots.get(slot.layout.id) !== slot || this.logins.has(slot.layout.id) || this.startingLogins.has(slot.layout.id)) {
+      throw new Error('antigravity-acp: 目标账号已变化或正在登录，请刷新后再试。')
+    }
     const healthRec = this.health.get(slot.layout.id)
     if (healthRec?.tosSuspended === true) {
       throw new Error(`antigravity-acp: 账号 "${slot.layout.id}" 因违反服务条款（ToS）已被停用，无法切换。请先申诉并在设置中点击「重新检测」。`)
@@ -4177,6 +4271,8 @@ export class AntigravityRuntime implements AccountAdmin {
             this.platform,
             this.credentialOptionsFor(target),
           ).catch(() => ({ email: undefined, hasRefreshToken: false, raw: undefined }))
+          this.assertAccountSwitchable(target)
+          this.refreshIdentityBoundary(target, identity.email)
           target.email = identity.email
           target.hasRefreshToken = identity.hasRefreshToken
           if (identity.email === undefined && !identity.hasRefreshToken) {
@@ -4246,6 +4342,8 @@ export class AntigravityRuntime implements AccountAdmin {
           this.platform,
           this.credentialOptionsFor(target),
         ).catch(() => ({ email: undefined, hasRefreshToken: false, raw: undefined }))
+        this.assertAccountSwitchable(target)
+        this.refreshIdentityBoundary(target, identity.email)
         target.email = identity.email
         target.hasRefreshToken = identity.hasRefreshToken
         if (identity.email === undefined && !identity.hasRefreshToken) {
@@ -4398,11 +4496,11 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     targetSlot.email = parsed.email ?? targetSlot.email
     targetSlot.hasRefreshToken = true
-    targetSlot.verificationRequired = false
-    targetSlot.verificationUrl = undefined
+    targetSlot.verificationRequired = this.health.get(targetSlot.layout.id)?.verificationRequired === true
+    if (!targetSlot.verificationRequired) targetSlot.verificationUrl = undefined
     targetSlot.authError = undefined
     this.health.clearAuthError(targetSlot.layout.id)
-    this.pool.clear(targetSlot.layout.id)
+    // Updating credentials for the same account does not reset rate limits.
     if (!created && (targetSlot.process !== undefined || targetSlot.starting !== undefined)) {
       this.stopSlotProcess(targetSlot, `Imported credential for account "${targetSlot.layout.id}"; restarting ACP front.`)
     }
@@ -4484,13 +4582,36 @@ export class AntigravityRuntime implements AccountAdmin {
    */
   async recheckAccount(accountId: string): Promise<{ status: RuntimeStatus; quota: QuotaSnapshot }> {
     const slot = this.slotFor(accountId)
+    const current = this.rechecks.get(slot)
+    if (current && !current.scope.aborted) return current.promise
+    if (this.disposed || this.logins.has(accountId) || this.startingLogins.has(accountId)) {
+      throw new Error('Account is not ready for recheck.')
+    }
     this.invalidateWinCredCache()
     this.quota.clearAccount(accountId)
+    const scope = this.quota.scopeFor(accountId)
+    const promise = this.checkAccountOnce(slot, scope).finally(() => {
+      if (this.rechecks.get(slot)?.scope === scope) this.rechecks.delete(slot)
+    })
+    this.rechecks.set(slot, { scope, promise })
+    return promise
+  }
+
+  private readonly rechecks = new WeakMap<AccountSlot, {
+    scope: AbortSignal
+    promise: Promise<{ status: RuntimeStatus; quota: QuotaSnapshot }>
+  }>()
+
+  private async checkAccountOnce(slot: AccountSlot, scope: AbortSignal): Promise<{ status: RuntimeStatus; quota: QuotaSnapshot }> {
+    const accountId = slot.layout.id
+    const assertCurrent = () => {
+      if (scope.aborted || this.slots.get(accountId) !== slot) throw new Error('Account changed during recheck. Refresh and retry.')
+    }
     if (!slot.layout.system && this.platform === 'darwin') await unlockAccountKeychain(slot.layout, this.runCmd)
-    const credOpts = this.credentialOptionsFor(slot)
-    const rawSnap = await this.quota.readFor(accountId, slot.env, true, slot.layout, credOpts, true)
-    if (rawSnap.status === 'ok') this.applyQuotaToSlot(slot, rawSnap)
-    else this.noteQuotaHealth(slot, rawSnap)
+    assertCurrent()
+    const rawSnap = await this.quota.readFor(accountId, slot.env, true, slot.layout, this.credentialOptionsFor(slot), true)
+    assertCurrent()
+    this.acceptQuota(slot, rawSnap)
     // In cliOnlyQuota mode, `/usage` does not include plan tier; when the slot
     // still has no known tier on an explicit user Recheck, probe official ACP
     // `session/new` (`_meta.antigravity.tier`) once without touching OAuth tokens.
@@ -4499,9 +4620,10 @@ export class AntigravityRuntime implements AccountAdmin {
       && rawSnap.status === 'ok'
       && rawSnap.verificationRequired !== true
       && rawSnap.tosSuspended !== true
-      && slot.subscriptionTier === undefined
+      && slot.subscriptionTier === undefined && this.health.get(accountId)?.tosSuspended !== true
     ) {
       await this.warmupSlotViaAcp(slot, true).catch(() => undefined)
+      assertCurrent()
     }
     const rec = this.health.get(accountId)
     if (
@@ -4520,6 +4642,7 @@ export class AntigravityRuntime implements AccountAdmin {
           35_000,
           nonInteractiveCliEnv(slot.env),
         ).catch(() => undefined)
+        assertCurrent()
         if (probe !== undefined) {
           const combined = redactSecrets(`${probe.stdout}\n${probe.stderr}`)
           if (isTosSuspensionText(combined)) {
@@ -4528,10 +4651,11 @@ export class AntigravityRuntime implements AccountAdmin {
               error: combined.trim().slice(0, 300),
             })
           } else if (isVerificationText(combined)) {
+            this.health.setVerificationRequired(accountId, true, slot.email)
             slot.verificationRequired = true
             const link = /https:\/\/accounts\.google\.com\/[^\s"'<>\\]+/.exec(combined)
             if (link !== null) slot.verificationUrl = link[0]
-          } else if (probe.code === 0 && probe.stdout.trim().length > 0) {
+          } else if (probe.code === 0 && /^ok[.!。]?$/i.test(probe.stdout.trim())) {
             this.health.clearTosSuspended(accountId)
           }
         }
@@ -4570,6 +4694,7 @@ export class AntigravityRuntime implements AccountAdmin {
     this.binary = binary
     // Cancel any active or in-flight sign-in for this account and capture the new generation.
     this.cancelLogin(accountId)
+    this.quota.clearAccount(accountId)
     const loginGen = this.loginGenerations.get(accountId) ?? 0
     const isLoginStale = (): boolean => this.disposed
       || this.slots.get(accountId) !== slot
@@ -4648,6 +4773,9 @@ export class AntigravityRuntime implements AccountAdmin {
     if (normalizedCode.length === 0) {
       return { ok: false, email: undefined, error: 'Paste the authorization code or callback URL first.' }
     }
+    if (this.completingLogins.has(session)) return { ok: false, email: undefined, error: 'Sign-in is already completing.' }
+    this.completingLogins.add(session)
+    const generation = this.loginGenerations.get(accountId)
     session.child.stdin.write(`${normalizedCode}\n`)
     let loginTimer: ReturnType<typeof setTimeout> | undefined
     const loginTimeout = new Promise<'timeout'>((resolve) => {
@@ -4656,10 +4784,16 @@ export class AntigravityRuntime implements AccountAdmin {
     const outcome = await Promise.race([session.child.exited, loginTimeout]).finally(() => {
       if (loginTimer !== undefined) clearTimeout(loginTimer)
     })
-    if (this.logins.get(accountId)?.child === session.child) this.logins.delete(accountId)
+    // child.exited also unregisters the ticket on normal completion. The
+    // generation, not ticket presence, distinguishes cancellation from success.
+    if (this.disposed || generation !== this.loginGenerations.get(accountId) || this.slots.get(accountId) !== slot) {
+      return { ok: false, email: undefined, error: 'Sign-in cancelled or superseded.' }
+    }
+    this.logins.delete(accountId)
     const failureDetail = (): string => {
-      const out = session.outputTail().trim()
-      const err = session.child.stderrTail().trim()
+      const safe = (detail: string) => redactSecrets(detail.split(normalizedCode).join('[REDACTED]')).trim()
+      const out = safe(session.outputTail())
+      const err = safe(session.child.stderrTail())
       if (out.length > 0 && err.length > 0 && !out.includes(err)) return `${out} ${err}`.trim()
       return out || err
     }
@@ -4671,13 +4805,10 @@ export class AntigravityRuntime implements AccountAdmin {
       return { ok: false, email: undefined, error: 'The sign-in did not finish within 120 seconds.' }
     }
     const finalizeSignedInSlot = async (email: string | undefined, hasRefreshToken: boolean): Promise<void> => {
-      const prevEmailLower = (session.previousEmail ?? this.health.get(slot.layout.id)?.email)?.toLowerCase()
-      const nextEmailLower = email?.toLowerCase()
-      if (prevEmailLower !== undefined && nextEmailLower !== undefined && prevEmailLower !== nextEmailLower) {
-        this.health.delete(slot.layout.id)
-      }
-      slot.verificationRequired = false
-      slot.verificationUrl = undefined
+      this.refreshIdentityBoundary(slot, email, session.previousEmail)
+      // A successful login alone is not proof that a verification hold ended.
+      slot.verificationRequired = this.health.get(slot.layout.id)?.verificationRequired === true
+      if (!slot.verificationRequired) slot.verificationUrl = undefined
       slot.authError = undefined
       this.health.clearAuthError(slot.layout.id)
       slot.email = email
@@ -4744,15 +4875,14 @@ export class AntigravityRuntime implements AccountAdmin {
       await delay(150)
       email = await readAccountEmail(slot.layout, this.host.runCommand, this.platform, this.credentialOptionsFor(slot)).catch(() => undefined)
     }
-    const ok = email !== undefined || outcome.code === 0
+    // A failed replacement may leave the previous address readable. It does
+    // not mean this sign-in succeeded.
+    const ok = outcome.code === 0
     if (ok) {
-      const prevEmailLower = (session.previousEmail ?? this.health.get(slot.layout.id)?.email)?.toLowerCase()
-      const nextEmailLower = email?.toLowerCase()
-      if (prevEmailLower !== undefined && nextEmailLower !== undefined && prevEmailLower !== nextEmailLower) {
-        this.health.delete(slot.layout.id)
-      }
-      slot.verificationRequired = false
-      slot.verificationUrl = undefined
+      this.refreshIdentityBoundary(slot, email, session.previousEmail)
+      // A successful login alone is not proof that a verification hold ended.
+      slot.verificationRequired = this.health.get(slot.layout.id)?.verificationRequired === true
+      if (!slot.verificationRequired) slot.verificationUrl = undefined
       slot.authError = undefined
       this.health.clearAuthError(slot.layout.id)
       slot.email = email
@@ -4762,7 +4892,7 @@ export class AntigravityRuntime implements AccountAdmin {
     } else {
       slot.email = email
     }
-    this.quota.clear()
+    this.quota.clearAccount(slot.layout.id)
     return {
       ok,
       email,
@@ -4900,7 +5030,7 @@ async function readLoginUrl(
         child.stdout.on('data', onPostData)
         void child.exited.then(() => { child.stdout.off('data', onPostData) }, () => { child.stdout.off('data', onPostData) })
       }
-      const diag = [child.stderrTail().trim(), buffer.trim()].filter(Boolean).join(' ').slice(0, 300)
+      const diag = redactSecrets([child.stderrTail().trim(), buffer.trim()].filter(Boolean).join(' ')).slice(0, 300)
       resolve({
         url,
         detail: foundUrl ? '' : diag,

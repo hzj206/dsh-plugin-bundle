@@ -79,8 +79,8 @@ export interface Conversation {
   genMetaCursor: number
   /** Exclusive lower-bound `steps.idx`, used only by the legacy fallback path. */
   usageCursor: number
-  /** Completed steps already back-filled from `steps` because `gen_metadata` never billed them. */
-  backfilledSteps: number
+  /** Immutable lower bounds for the current prompt, independent from advancing billing cursors. */
+  turnUsageStart: import('./usage-db.ts').UsageWatermark | undefined
   /** Last completed checkpoint idx; pinned once per ACP identity, not once per prompt. */
   checkpointCursor: number | undefined
   /** Durable generation and ordered human-message digest; ids alone cannot detect edited text. */

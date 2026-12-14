@@ -143,6 +143,23 @@ test('a quota failure on the chosen account fails the same step over to the next
   assert.deepEqual(cooldownsOf(runtime, 'b'), [])
 })
 
+test('a preferred account hitting quota keeps its pin but the live binding and quota reflect the actual serving account', async () => {
+  const a = account('a'), b = account('b')
+  const sessionId = 'MAC-FALLBACK', model = 'claude-opus-5-5'
+  const { runtime, adapter, prompts } = makeRuntime({ accounts:[a,b], quotaAccounts:[a], usageByHome: {
+    [b.homeDir]: [{name:'Claude', buckets:[{id:'weekly',window:'weekly',remaining_fraction:0.66}]}],
+  } })
+  runtime.sessionAccountPins.set(sessionId, { accountId: 'a', updatedAt: Date.now() })
+  const step = await collect(adapter.stream({provider:'antigravity', model, sessionId, messages:[sys, user('one','QUOTA test attribution')]}))
+  assert.equal(finishOf(step).reason.kind,'stop')
+  assert.equal(runtime.status().pinnedSessions[sessionId],'a')
+  assert.equal(runtime.status().sessionAccounts[sessionId],'b')
+  const q = await runtime.quotaForModel(model,false,sessionId)
+  assert.equal(q.accountId,'b')
+  assert.equal(q.focus.group.buckets[0].remainingFraction,0.66)
+  assert.equal(prompts(a).length,1); assert.equal(prompts(b).length,1)
+})
+
 test('a quota cooldown is scoped to the model family that reported it', async () => {
   const a = account('a')
   const b = account('b')

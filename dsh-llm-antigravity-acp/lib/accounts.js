@@ -14,7 +14,7 @@
  */
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { decodeStoredCredential, readStoredCredentialRaw } from './credential.js';
 import { defaultHome, prepareHome } from './preflight.js';
 import { parseOAuthBlob } from './wincred.js';
@@ -62,7 +62,14 @@ export function familyForModel(model) {
 export function parseResetTime(value) {
     if (value === undefined || value.trim().length === 0)
         return undefined;
-    const parsed = Date.parse(value);
+    const raw = value.trim();
+    if (/^\d+$/.test(raw)) {
+        // Never let Date.parse interpret a small integer as a year or month.
+        if (raw.length !== 10 && raw.length !== 13)
+            return undefined;
+        return Number(raw) * (raw.length === 10 ? 1000 : 1);
+    }
+    const parsed = Date.parse(raw);
     return Number.isFinite(parsed) ? parsed : undefined;
 }
 /**
@@ -254,6 +261,16 @@ export function buildLayouts(options) {
         } while (seen.has(assigned) || existsSync(join(poolRoot, assigned)));
         seen.add(assigned);
         layouts.push(profileLayout(assigned, named, poolRoot));
+    }
+    // Two rows pointing at the same data directory are the same CLI identity,
+    // not two independently schedulable accounts. Check before preparing homes.
+    const dirs = new Set();
+    for (const layout of layouts) {
+        const dir = resolve(layout.geminiDir);
+        const key = process.platform === 'win32' ? dir.toLowerCase() : dir;
+        if (dirs.has(key))
+            throw new Error('antigravity-acp: accounts must have distinct CLI directories');
+        dirs.add(key);
     }
     return layouts;
 }
@@ -606,8 +623,8 @@ export class AccountPool {
         for (const layout of layouts) {
             const existing = this.entries.get(layout.id);
             next.set(layout.id, existing !== undefined
-                ? { layout, cooldowns: existing.cooldowns, reasons: existing.reasons, lastUsed: existing.lastUsed, picks: existing.picks }
-                : { layout, cooldowns: new Map(), reasons: new Map(), lastUsed: 0, picks: 0 });
+                ? { ...existing, layout }
+                : { layout, cooldowns: new Map(), windows: new Map(), reasons: new Map(), lastUsed: 0, picks: 0 });
         }
         this.entries = next;
     }
@@ -632,16 +649,21 @@ export class AccountPool {
         const entry = this.entries.get(id);
         if (entry === undefined)
             return 0;
-        const until = entry.cooldowns.get(family);
-        if (until === undefined)
-            return 0;
-        const remaining = until - now;
-        if (remaining <= 0) {
+        const until = entry.cooldowns.get(family) ?? 0;
+        const window = entry.windows.get(family) ?? 0;
+        if (until && until <= now) {
             entry.cooldowns.delete(family);
             entry.reasons.delete(family);
-            return 0;
         }
-        return remaining;
+        if (window && window <= now)
+            entry.windows.delete(family);
+        return Math.max(0, Math.max(until, window) - now);
+    }
+    /** Replace only reported windows; an actual rejection may outlast the snapshot. */
+    setReportedWindows(id, deadlines) {
+        const entry = this.entries.get(id);
+        if (entry)
+            entry.windows = new Map(deadlines);
     }
     /**
      * @param id - account id.
@@ -667,13 +689,10 @@ export class AccountPool {
         if (entry === undefined)
             return [];
         const rows = [];
-        for (const [family, until] of entry.cooldowns) {
-            if (until - now > 0)
-                rows.push({ family, until: new Date(until).toISOString() });
-            else {
-                entry.cooldowns.delete(family);
-                entry.reasons.delete(family);
-            }
+        for (const family of new Set([...entry.cooldowns.keys(), ...entry.windows.keys()])) {
+            const remaining = this.cooldownMs(id, family, now);
+            if (remaining > 0)
+                rows.push({ family, until: new Date(now + remaining).toISOString() });
         }
         return rows;
     }
@@ -688,7 +707,11 @@ export class AccountPool {
         const entry = this.entries.get(id);
         if (entry === undefined)
             return;
-        entry.cooldowns.set(family, Math.max(until, Date.now() + 1_000));
+        // A concurrent shorter rejection must not undo an upstream reset deadline.
+        const deadline = Math.max(Number.isFinite(new Date(until).getTime()) ? until : Date.now() + DEFAULT_COOLDOWN_MS, Date.now() + 1_000);
+        if ((entry.cooldowns.get(family) ?? 0) > deadline)
+            return;
+        entry.cooldowns.set(family, deadline);
         if (reason !== undefined && reason.length > 0)
             entry.reasons.set(family, reason);
         else
@@ -718,10 +741,12 @@ export class AccountPool {
             return;
         if (family === undefined) {
             entry.cooldowns.clear();
+            entry.windows.clear();
             entry.reasons.clear();
         }
         else {
             entry.cooldowns.delete(family);
+            entry.windows.delete(family);
             entry.reasons.delete(family);
         }
     }
@@ -755,7 +780,7 @@ export class AccountPool {
      */
     choose(family, stickyId, now = Date.now(), accept, activeLoad) {
         const usable = this.list().filter(layout => layout.enabled
-            && this.cooldownMs(layout.id, family, now) === 0
+            && this.cooldownMs(layout.id, typeof family === 'function' ? family(layout) : family, now) === 0
             && (accept === undefined || accept(layout)));
         if (usable.length === 0)
             return undefined;

@@ -170,17 +170,23 @@ export class Semaphore {
     }
     async acquire() {
         if (this.active >= this.maxConcurrency) {
+            // The releaser hands us its reserved permit. Leaving a free slot until
+            // this continuation runs would let a later caller jump the queue.
             await new Promise(resolve => { this.waiters.push(resolve); });
         }
-        this.active += 1;
+        else {
+            this.active += 1;
+        }
         let released = false;
         return () => {
             if (released)
                 return;
             released = true;
-            this.active = Math.max(0, this.active - 1);
             const next = this.waiters.shift();
-            next?.();
+            if (next)
+                next();
+            else
+                this.active -= 1;
         };
     }
 }
@@ -258,7 +264,9 @@ export function redactSecrets(text) {
     if (text.length === 0)
         return text;
     return text
-        .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+        .replace(/((?:https?|socks5h?):\/\/)[^\s/"'<>]*@/gi, '$1[REDACTED]@')
+        .replace(/(\b(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+        .replace(/(\b(?:access_token|refresh_token|id_token|client_secret|oauth_token|api[_-]?key|code_verifier|code_challenge|password)\b["']?\s*[:=]\s*["']?)[^\s,;"'&<>}]+/gi, '$1[REDACTED]')
         .replace(/("(?:access_token|refresh_token|id_token|client_secret|token|oauth_token)"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2')
         .replace(/\b(ya29\.[A-Za-z0-9._-]{12,}|1\/\/[A-Za-z0-9._-]{12,})\b/g, '[REDACTED]')
         .replace(/(go-keyring-base64:)[A-Za-z0-9+/=]{12,}/gi, '$1[REDACTED]')

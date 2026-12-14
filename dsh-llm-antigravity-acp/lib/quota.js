@@ -12,9 +12,9 @@
  * @module dsh-llm-antigravity-acp/quota
  */
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { SYSTEM_ACCOUNT_ID } from './accounts.js';
+import { parseResetTime, SYSTEM_ACCOUNT_ID } from './accounts.js';
 import { inspectCloudCodeAccount, parseTosSuspended, parseVerificationRequired, summarizeClaudeGptLabel, summarizeGeminiLabel, TosSuspendedError, VerificationRequiredError, } from './cloudcode.js';
 import { EFFORTS } from './config.js';
 import { cliHomeCredentialDir, slotHasLocalRefreshToken, syncSlotCredentialMirror } from './credential.js';
@@ -119,11 +119,15 @@ function normalizeUsageResetTime(raw) {
     const value = String(raw ?? '').trim();
     if (value.length === 0)
         return '';
-    const ms = Date.parse(value);
+    if (/^0+$/.test(value))
+        return '';
+    const ms = parseResetTime(value);
+    if (ms !== undefined && /^\d+$/.test(value))
+        return new Date(ms).toISOString();
     // `agy -p /usage` serializes unset protobuf Timestamps as Unix epoch zero
     // (`1970-01-01T00:00:00Z`), whereas Cloud Code direct returns `""`. Normalize
     // epoch zero to empty so untouched buckets do not render as "Resets now".
-    if (Number.isFinite(ms) && ms <= 0)
+    if (ms !== undefined && ms <= 0)
         return '';
     return value;
 }
@@ -305,8 +309,9 @@ const AUTH_ERROR_BACKOFF_MS = 5 * 60_000;
 const DEFAULT_MODELS_TTL_MS = 30 * 60_000;
 /** Maximum age of persisted disk quota snapshots kept for instant cold-boot display. */
 const MAX_PERSISTED_CACHE_AGE_MS = 24 * 60 * 60_000;
-/** Window within which an in-flight live fetch is coalesced even for `force: true` callers. */
-const INFLIGHT_COALESCE_WINDOW_MS = 3_000;
+function superseded() {
+    return { status: 'error', updatedAt: new Date().toISOString(), groups: [], error: 'Account changed; refresh quota again.' };
+}
 /** Default maximum concurrent CLI quota probes across all accounts. */
 const DEFAULT_MAX_CLI_CONCURRENCY = 2;
 /** Default backoff before retrying once when `agy -p /usage` hits a transient OAuth refresh timeout/EOF. */
@@ -319,11 +324,18 @@ function readRecentCliLogTail(layout, sinceMs) {
         return '';
     const logPath = join(cliHomeCredentialDir(layout.homeDir), 'cli.log');
     try {
-        const st = statSync(logPath);
-        if (!st.isFile() || st.size <= 0 || st.mtimeMs < sinceMs - 2_000)
-            return '';
-        const raw = readFileSync(logPath, 'utf8');
-        return raw.length > 8_192 ? raw.slice(-8_192) : raw;
+        const fd = openSync(logPath, 'r');
+        try {
+            const st = fstatSync(fd);
+            if (!st.isFile() || st.size <= 0 || st.mtimeMs < sinceMs - 2_000)
+                return '';
+            const tail = Buffer.alloc(Math.min(8_192, st.size));
+            const bytes = readSync(fd, tail, 0, tail.length, st.size - tail.length);
+            return tail.toString('utf8', 0, bytes);
+        }
+        finally {
+            closeSync(fd);
+        }
     }
     catch {
         return '';
@@ -345,6 +357,27 @@ export class QuotaReader {
     modelsFetchedAt = new Map();
     errorBackoff = new Map();
     inflight = new Map();
+    scopes = new Map();
+    stopped = false;
+    /** Also covers any runtime preflight/recheck work surrounding readFor(). */
+    scopeFor(id) {
+        if (this.stopped)
+            return AbortSignal.abort();
+        let scope = this.scopes.get(id);
+        if (!scope)
+            this.scopes.set(id, scope = new AbortController());
+        return scope.signal;
+    }
+    /** Stop queued probes and late commits without erasing persistent good data. */
+    dispose() {
+        this.stopped = true;
+        this.invalidateScopes();
+    }
+    invalidateScopes() {
+        for (const c of this.scopes.values())
+            c.abort();
+        this.scopes.clear();
+    }
     unhealthyHosts = new Map();
     cliSemaphore;
     cacheFile;
@@ -387,7 +420,7 @@ export class QuotaReader {
                 const entry = value;
                 if (typeof entry.at !== 'number' || !Number.isFinite(entry.at))
                     continue;
-                if (now - entry.at > MAX_PERSISTED_CACHE_AGE_MS)
+                if (entry.at > now || now - entry.at > MAX_PERSISTED_CACHE_AGE_MS)
                     continue;
                 const snap = entry.snapshot;
                 if (snap === undefined || snap === null || typeof snap !== 'object' || Array.isArray(snap) || snap.status !== 'ok')
@@ -430,8 +463,27 @@ export class QuotaReader {
                         buckets,
                     });
                 }
-                this.cached.set(accountId, { snapshot: { ...snap, groups }, at: entry.at });
-                if (typeof entry.modelsFetchedAt === 'number' && Number.isFinite(entry.modelsFetchedAt)) {
+                // Never spread unchecked disk data into the runtime or the UI. A
+                // corrupt optional model field must not crash unrelated account rows.
+                const clean = { status: 'ok', updatedAt: new Date(entry.at).toISOString(), groups };
+                if (typeof snap.updatedAt === 'string')
+                    clean.updatedAt = snap.updatedAt;
+                if (['ULTRA', 'PRO', 'FREE', 'ENTERPRISE', 'UNKNOWN'].includes(snap.subscriptionTier ?? '') && snap.subscriptionTier)
+                    clean.subscriptionTier = snap.subscriptionTier;
+                if (typeof snap.subscriptionName === 'string')
+                    clean.subscriptionName = snap.subscriptionName;
+                if (typeof snap.argonSharedWithGemini === 'boolean')
+                    clean.argonSharedWithGemini = snap.argonSharedWithGemini;
+                if (Array.isArray(snap.disabledModels))
+                    clean.disabledModels = snap.disabledModels.filter(m => typeof m === 'string' && m.trim());
+                if (Array.isArray(snap.availableModels))
+                    clean.availableModels = snap.availableModels.flatMap(m => typeof m?.id === 'string' && m.id.trim() ? [{ id: m.id, name: typeof m.name === 'string' ? m.name : m.id }] : []);
+                if (snap.effortsByModel && typeof snap.effortsByModel === 'object')
+                    clean.effortsByModel = Object.fromEntries(Object.entries(snap.effortsByModel).filter(([, arr]) => Array.isArray(arr) && arr.every(e => EFFORTS.includes(e))));
+                if (snap.maxTokensByModel && typeof snap.maxTokensByModel === 'object')
+                    clean.maxTokensByModel = Object.fromEntries(Object.entries(snap.maxTokensByModel).filter(([, limit]) => Number.isSafeInteger(limit) && limit > 0));
+                this.cached.set(accountId, { snapshot: clean, at: entry.at });
+                if (typeof entry.modelsFetchedAt === 'number' && Number.isFinite(entry.modelsFetchedAt) && entry.modelsFetchedAt <= now) {
                     this.modelsFetchedAt.set(accountId, entry.modelsFetchedAt);
                 }
             }
@@ -485,7 +537,7 @@ export class QuotaReader {
      */
     isFresh(accountId) {
         const hit = this.cached.get(accountId);
-        return hit !== undefined && Date.now() - hit.at < this.ttlMs;
+        return hit !== undefined && !this.errorBackoff.has(accountId) && Date.now() - hit.at < this.ttlMs;
     }
     /**
      * Read the quota and entitlement snapshot of one account.
@@ -498,27 +550,40 @@ export class QuotaReader {
      * @returns the snapshot; failures resolve as `status: 'error'`.
      */
     async readFor(accountId, env, force = false, layout, credentialOptions, refreshModels = false) {
-        const now = Date.now();
-        const hit = this.cached.get(accountId);
-        if (!force && hit !== undefined && now - hit.at < this.ttlMs)
-            return hit.snapshot;
-        const backedOff = this.errorBackoff.get(accountId);
-        if (!force && backedOff !== undefined) {
-            if (now < backedOff.until)
-                return backedOff.snapshot;
-            this.errorBackoff.delete(accountId);
-        }
+        const scope = this.scopeFor(accountId);
+        if (scope.aborted)
+            return superseded();
         const running = this.inflight.get(accountId);
-        if (running !== undefined && (!force || now - running.startedAt < INFLIGHT_COALESCE_WINDOW_MS)) {
+        if (running?.scope === scope) {
+            running.refreshModels ||= refreshModels;
             return running.promise;
         }
-        const startedAt = now;
-        const pending = this.fetch(accountId, env, layout, credentialOptions, force, refreshModels).finally(() => {
-            if (this.inflight.get(accountId)?.promise === pending)
+        const now = Date.now();
+        const hit = this.cached.get(accountId);
+        const backedOff = this.errorBackoff.get(accountId);
+        if (!force) {
+            // A newer rejection takes precedence even over a still-fresh success.
+            // Retain strikes until a successful read, including after the timer expires.
+            if (backedOff && now < backedOff.until)
+                return backedOff.snapshot;
+            if (!backedOff && !refreshModels && hit && now - hit.at < this.ttlMs)
+                return hit.snapshot;
+        }
+        // A replacement must never race its predecessor in the same CLI home.
+        const start = async () => {
+            if (running)
+                await running.promise.catch(() => undefined);
+            if (scope.aborted)
+                return superseded();
+            const result = await this.fetch(accountId, env, layout, credentialOptions, scope);
+            return scope.aborted ? superseded() : result;
+        };
+        const promise = start().finally(() => {
+            if (this.inflight.get(accountId)?.promise === promise)
                 this.inflight.delete(accountId);
         });
-        this.inflight.set(accountId, { promise: pending, startedAt });
-        return pending;
+        this.inflight.set(accountId, { promise, scope, refreshModels });
+        return promise;
     }
     /**
      * Read the quota snapshot of the implicit account that uses this machine's login.
@@ -530,6 +595,7 @@ export class QuotaReader {
     }
     /** Forget every cached snapshot and error backoff, for example after the account list changed. */
     clear() {
+        this.invalidateScopes();
         this.cached.clear();
         this.modelsFetchedAt.clear();
         this.errorBackoff.clear();
@@ -538,10 +604,13 @@ export class QuotaReader {
     }
     /** Forget the cached snapshot and error backoff of one account. */
     clearAccount(accountId) {
-        this.cached.delete(accountId);
+        this.scopes.get(accountId)?.abort();
+        this.scopes.delete(accountId);
+        const changed = this.cached.delete(accountId);
         this.modelsFetchedAt.delete(accountId);
         this.errorBackoff.delete(accountId);
-        this.saveDiskCache();
+        if (changed)
+            this.saveDiskCache();
     }
     /**
      * Merge authoritative subscription tier metadata (for example observed from
@@ -570,7 +639,13 @@ export class QuotaReader {
         this.saveDiskCache();
     }
     recordError(accountId, snapshot, isAuthFailure) {
+        if (snapshot.error)
+            snapshot.error = redactSecrets(snapshot.error);
         const prevStrikes = this.errorBackoff.get(accountId)?.strikes ?? 0;
+        if (isAuthFailure && this.cached.delete(accountId)) {
+            this.modelsFetchedAt.delete(accountId);
+            this.saveDiskCache();
+        }
         const strikes = Math.min(prevStrikes + 1, 4);
         const base = isAuthFailure ? this.authErrorBackoffMs : this.errorBackoffMs;
         const duration = isAuthFailure
@@ -581,7 +656,7 @@ export class QuotaReader {
         }
         return snapshot;
     }
-    async fetch(accountId, env, layout, credentialOptions, _force = false, refreshModels = false) {
+    async fetch(accountId, env, layout, credentialOptions, scope = this.scopeFor(accountId)) {
         const cliOnly = credentialOptions?.cliOnlyQuota === true;
         const allowCliFallback = credentialOptions?.allowCliFallback !== false;
         if (!cliOnly && layout !== undefined) {
@@ -594,6 +669,8 @@ export class QuotaReader {
                     ...(this.transport !== undefined ? { transport: this.transport } : {}),
                     ...(credentialOptions !== undefined ? { credentialOptions } : {}),
                 });
+                if (scope.aborted)
+                    return superseded();
                 if (inspected !== undefined) {
                     const snapshot = {
                         status: 'ok',
@@ -625,6 +702,8 @@ export class QuotaReader {
                 }
             }
             catch (cloudError) {
+                if (scope.aborted)
+                    return superseded();
                 if (cloudError instanceof VerificationRequiredError) {
                     return this.recordError(accountId, {
                         status: 'error',
@@ -663,18 +742,15 @@ export class QuotaReader {
         const binary = this.binary();
         if (binary === undefined)
             return { status: 'error', updatedAt: new Date().toISOString(), groups: [], error: 'agy binary not resolved yet' };
-        if (layout !== undefined)
-            syncSlotCredentialMirror(layout);
-        const hasLocalRefresh = layout !== undefined && slotHasLocalRefreshToken(layout);
         const previous = this.cached.get(accountId)?.snapshot;
-        const lastModelsAt = this.modelsFetchedAt.get(accountId) ?? 0;
-        const hasCachedModels = previous?.availableModels !== undefined && previous.availableModels.length > 0;
-        const shouldFetchModels = cliOnly && (refreshModels
-            || !hasCachedModels
-            || (Date.now() - lastModelsAt >= this.modelsTtlMs));
         const probeEnv = nonInteractiveCliEnv(env);
         const release = await this.cliSemaphore.acquire();
         try {
+            if (scope.aborted)
+                return superseded();
+            if (layout !== undefined)
+                syncSlotCredentialMirror(layout);
+            const hasLocalRefresh = layout !== undefined && slotHasLocalRefreshToken(layout);
             // Run `/usage` first and `models` sequentially afterwards so two `agy`
             // processes never race to refresh/write the same OAuth credential file,
             // and error paths (ToS/auth/offline) skip the extra `models` spawn.
@@ -686,8 +762,12 @@ export class QuotaReader {
             let runStartedAt = Date.now();
             let elapsedMs = 0;
             for (let attempt = 0; attempt < 2; attempt += 1) {
+                if (scope.aborted)
+                    return superseded();
                 runStartedAt = Date.now();
                 result = await this.run([binary, '-p', '/usage', '--output-format', 'json'], 45_000, probeEnv);
+                if (scope.aborted)
+                    return superseded();
                 elapsedMs = Date.now() - runStartedAt;
                 if (result.code === 0)
                     break;
@@ -768,9 +848,14 @@ export class QuotaReader {
             if (layout !== undefined)
                 syncSlotCredentialMirror(layout);
             const rawGroups = parseUsage(result.stdout);
+            const lastModelsAt = this.modelsFetchedAt.get(accountId) ?? 0;
+            const shouldFetchModels = cliOnly && (this.inflight.get(accountId)?.refreshModels
+                || !previous?.availableModels?.length || Date.now() - lastModelsAt >= this.modelsTtlMs);
             const modelsResult = shouldFetchModels
                 ? await this.run([binary, 'models'], 30_000, probeEnv).catch(() => undefined)
                 : undefined;
+            if (scope.aborted)
+                return superseded();
             const parsedModels = modelsResult !== undefined && modelsResult.code === 0
                 ? parseCliModels(modelsResult.stdout)
                 : undefined;
@@ -808,6 +893,8 @@ export class QuotaReader {
             return snapshot;
         }
         catch (error) {
+            if (scope.aborted)
+                return superseded();
             const message = redactSecrets(error instanceof Error ? error.message : String(error));
             const tos = parseTosSuspended(message);
             if (tos !== undefined) {

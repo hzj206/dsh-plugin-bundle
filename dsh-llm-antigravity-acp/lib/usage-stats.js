@@ -622,14 +622,14 @@ function fileFreshness(dbPath) {
         const st = statSync(dbPath);
         if (!st.isFile() || st.size === 0)
             return undefined;
-        let mtimeMs = Math.trunc(st.mtimeMs);
+        let mtimeMs = st.mtimeMs;
         let size = st.size;
         const walPath = `${dbPath}-wal`;
         if (existsSync(walPath)) {
             try {
                 const wal = statSync(walPath);
                 if (wal.isFile() && wal.size > 0) {
-                    mtimeMs = Math.max(mtimeMs, Math.trunc(wal.mtimeMs));
+                    mtimeMs = Math.max(mtimeMs, wal.mtimeMs);
                     size += wal.size;
                 }
             }
@@ -653,7 +653,7 @@ function scanConversationDb(dbPath, fallbackMtimeMs, knownEnums) {
         // Every completed step that carries billing, regardless of `step_type`: the
         // plugin's own calibration reads `status = 3` only, and failed or refused
         // steps (`6` / `7`) are not counted as consumption here either.
-        const rows = db.prepare('SELECT metadata FROM steps WHERE status = 3 AND metadata IS NOT NULL AND length(metadata) > 0').all();
+        const rows = db.prepare('SELECT metadata FROM steps WHERE status = 3 AND metadata IS NOT NULL AND length(metadata) > 0').iterate();
         const decodedSteps = [];
         const seenReqIds = new Set();
         const unknownEnums = new Set();
@@ -679,7 +679,7 @@ function scanConversationDb(dbPath, fallbackMtimeMs, knownEnums) {
         let learnedEnums = false;
         if (unknownEnums.size > 0) {
             try {
-                const genRows = db.prepare('SELECT data FROM gen_metadata WHERE data IS NOT NULL AND length(data) > 0 AND length(data) <= ?').all(MAX_GEN_METADATA_INSPECT_BYTES);
+                const genRows = db.prepare('SELECT data FROM gen_metadata WHERE data IS NOT NULL AND length(data) > 0 AND length(data) <= ?').iterate(MAX_GEN_METADATA_INSPECT_BYTES);
                 for (const g of genRows) {
                     const bytes = asBytes(g['data']);
                     if (bytes === undefined)
@@ -958,6 +958,8 @@ export class UsageLedgerStore {
     options;
     ledger;
     lastScanAt = 0;
+    lastSources = '';
+    standaloneDetected = false;
     /**
      * @param ledgerPath - absolute path to `usage-ledger.json`.
      * @param options - injectable platform, scan TTL, clock, and standalone home directory for tests.
@@ -1003,8 +1005,12 @@ export class UsageLedgerStore {
         let scannedFiles = 0;
         let cachedFiles = 0;
         let dirty = false;
-        const shouldScan = request.force === true || this.lastScanAt === 0 || (nowMs - this.lastScanAt >= scanTtl);
+        const scanStandalone = includeStandaloneCli || accounts.some(a => a.system);
+        const sources = JSON.stringify([scanStandalone, accounts.map(a => [a.accountId, a.appDir, a.geminiDir, a.homeDir, a.system])]);
+        const shouldScan = request.force === true || this.lastScanAt === 0 || sources !== this.lastSources
+            || nowMs < this.lastScanAt || nowMs - this.lastScanAt >= scanTtl;
         if (shouldScan) {
+            this.lastSources = sources;
             const scanDirs = [];
             const seenDirKeys = new Set();
             for (const acc of accounts) {
@@ -1016,12 +1022,21 @@ export class UsageLedgerStore {
                     scanDirs.push({ sourceKey: acc.accountId, dir });
                 }
             }
+            // An isolated-only pool must never scan the machine's personal history
+            // by default, or charge the first unrelated profile for standalone use.
             const standaloneDir = standaloneCliDirFor(accounts, this.options.standaloneHomeDir);
-            if (standaloneDir !== undefined) {
-                const sk = normalizePathKey(standaloneDir, this.platform());
-                if (!seenDirKeys.has(sk)) {
-                    seenDirKeys.add(sk);
+            this.standaloneDetected = false;
+            if (standaloneDir !== undefined && !seenDirKeys.has(normalizePathKey(standaloneDir, this.platform()))) {
+                if (scanStandalone) {
                     scanDirs.push({ sourceKey: STANDALONE_CLI_SOURCE_KEY, dir: standaloneDir });
+                }
+                else {
+                    // Keep the opt-in switch discoverable without reading any personal
+                    // billing rows or adding them to this isolated account's disk ledger.
+                    try {
+                        this.standaloneDetected = readdirSync(standaloneDir).some(name => name.endsWith('.db'));
+                    }
+                    catch { /* personal CLI history is optional */ }
                 }
             }
             for (const { sourceKey, dir } of scanDirs) {
@@ -1080,7 +1095,7 @@ export class UsageLedgerStore {
             ? { filterStart: '', filterEnd: '\uffff', todayKey, chartDays: [], rangeLabel: '' }
             : resolveRangeBounds(range, nowMs);
         const chartDaySet = new Set(bounds.chartDays);
-        const systemAccountId = accounts.find(a => a.system)?.accountId ?? accounts[0]?.accountId ?? 'default';
+        const systemAccountId = accounts.find(a => a.system)?.accountId ?? STANDALONE_CLI_SOURCE_KEY;
         const totalsMut = createMutableCounters();
         const modelMap = new Map();
         const dailyMap = new Map();
@@ -1093,7 +1108,7 @@ export class UsageLedgerStore {
         for (const acc of accounts) {
             accountMutMap.set(acc.accountId, createMutableCounters());
         }
-        let hasStandaloneCli = false;
+        let hasStandaloneCli = this.standaloneDetected;
         const resolveFamilyName = (familyId, fallbackName) => {
             const alias = Object.hasOwn(modelDisplayNames, familyId) ? modelDisplayNames[familyId]?.trim() : '';
             return alias !== undefined && alias.length > 0 ? alias : fallbackName;

@@ -438,9 +438,9 @@ export function apply(ctx, config) {
         }), 'antigravity-acp: real-usage compaction calibrator');
     });
     if (config.warmup) {
-        warmupTask = runtime.warmup().catch((error) => {
+        warmupTask = runtime.warmup(undefined, false).catch((error) => {
             if (!disposed) {
-                ctx.logger.warn(`antigravity-acp: warmup failed: ${error instanceof Error ? error.message : String(error)}`);
+                ctx.logger.warn(`antigravity-acp: warmup failed: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
             }
         });
     }

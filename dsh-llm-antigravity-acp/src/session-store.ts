@@ -68,6 +68,18 @@ export interface PersistedSessionEntry {
 export class SessionStore {
   private readonly entries = new Map<string, PersistedSessionEntry>()
 
+  private batchDepth = 0
+  private pendingWrite = false
+
+  /** Synchronous only: publish a group of shutdown/eviction changes as a
+   * single atomic snapshot, without a timer or a durability gap after return. */
+  batch(apply: () => void): void {
+    this.batchDepth++
+    try { apply() } finally {
+      if (--this.batchDepth === 0 && this.pendingWrite) this.flush()
+    }
+  }
+
   /** @param filePath - absolute path of `session-index.json`. */
   constructor(private readonly filePath: string) {
     this.load()
@@ -99,6 +111,17 @@ export class SessionStore {
   forget(dshSessionId: string | undefined): void {
     if (dshSessionId === undefined) return
     if (this.entries.delete(dshSessionId)) this.flush()
+  }
+
+  /** A reused slot id is not proof of continuity across a home/identity change. */
+  forgetAccount(accountId: string): void {
+    let changed = false
+    for (const [sid, entry] of this.entries) {
+      if (entry.accountId !== accountId) continue
+      this.entries.delete(sid)
+      changed = true
+    }
+    if (changed) this.flush()
   }
 
   private load(): void {
@@ -162,6 +185,8 @@ export class SessionStore {
   }
 
   private flush(): void {
+    if (this.batchDepth) { this.pendingWrite = true; return }
+    this.pendingWrite = false
     let tmp: string | undefined
     try {
       if (this.entries.size > MAX_PERSISTED_SESSIONS) {
@@ -175,7 +200,7 @@ export class SessionStore {
       const out: Record<string, PersistedSessionEntry> = {}
       for (const [k, v] of this.entries.entries()) out[k] = v
       tmp = `${this.filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
-      writeFileSync(tmp, JSON.stringify(out))
+      writeFileSync(tmp, JSON.stringify(out), { encoding: 'utf8', mode: 0o600 })
       renameSync(tmp, this.filePath)
     } catch {
       if (tmp !== undefined) {

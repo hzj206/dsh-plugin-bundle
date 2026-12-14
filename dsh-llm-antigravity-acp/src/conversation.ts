@@ -394,6 +394,11 @@ export class AcpTurn {
     return this.stagedUsage !== undefined
   }
 
+  /** All calls accounted for since the ACP prompt started, including parked tools. */
+  get accountedCalls(): number {
+    return this.emittedCalls + (this.stagedUsage?.calls ?? 0)
+  }
+
   /**
    * Drop the usage staged for a step that will never be delivered, counting it as
    * already emitted so a later fallback subtraction never reports it twice.

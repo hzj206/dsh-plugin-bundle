@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import {
   countCheckpointSteps, decodeGenMetadata, detectUsageTableSource, readContextProbe, readGenUsageAfter,
+  readTurnUsageGap, usageWatermark,
 } from '../lib/usage-db.js'
 
 function fixture(t) {
@@ -124,6 +125,31 @@ test('the latest nonzero bill supplies input + cache reads + writes, not an aggr
   assert.deepEqual(readContextProbe(path, -1, false), empty)
   insert.run(6, generation({ output: 1 }))
   assert.deepEqual(readContextProbe(path), { ...empty, cwmMaxTokens: 512_000 })
+})
+
+test('turn reconciliation excludes gaps before resume and unrelated index spaces; refuses ambiguous or corrupt samples', t => {
+  const { db, path } = fixture(t)
+  db.exec(`${steps}; ${generations}`)
+  const step = db.prepare('INSERT INTO steps VALUES(?,15,3,?)')
+  const gen = db.prepare('INSERT INTO gen_metadata VALUES(?,?)')
+  const meta = input => Uint8Array.from(message(9, usage({ input })))
+  step.run(7000, meta(9900)) // historical gap must not be billed on reopen
+  gen.run(0, generation({ input:0 }))
+  const start = usageWatermark(path)
+  step.run(8001, meta(19)); gen.run(5, generation({input:19}))
+  assert.equal(readTurnUsageGap(path,start,1), undefined)
+  step.run(8150, meta(21)); gen.run(6,generation({input:0}))
+  const gap = readTurnUsageGap(path,start,1)
+  assert.deepEqual([gap.calls, gap.usage.inputTokens, gap.maxIdx], [1,21,8150])
+  step.run(8199, meta(33)); gen.run(8,generation({input:33}))
+  assert.equal(readTurnUsageGap(path,start,2),undefined, 'a missing middle is not a missing end')
+  gen.run(9,Buffer.from([0x0a,0xff]));step.run(8200,meta(55))
+  assert.equal(readTurnUsageGap(path,start,2),undefined)
+  const fresh = usageWatermark(path)
+  step.run(8201,meta(0));step.run(8202,meta(44))
+  assert.equal(readTurnUsageGap(path,fresh,0)?.usage.inputTokens,44)
+  db.exec('BEGIN EXCLUSIVE')
+  try { assert.equal(readTurnUsageGap(path,fresh,0),undefined) } finally { db.exec('ROLLBACK') }
 })
 
 test('bounded tail looks back to startup for a window only, never an old context or estimate', (t) => {

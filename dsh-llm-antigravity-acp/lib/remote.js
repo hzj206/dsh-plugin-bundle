@@ -4,8 +4,9 @@
  * and quota pill.
  * @module dsh-llm-antigravity-acp/remote
  */
+import { createHmac, randomBytes } from 'node:crypto';
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
-import { SYSTEM_ACCOUNT_LABEL } from './accounts.js';
+import { proxyUrlFromEnv, SYSTEM_ACCOUNT_LABEL } from './accounts.js';
 import { asDegradeAction, asEffort, asEngineMode } from './config.js';
 /** Package name used for Typert descriptor identities. */
 export const PACKAGE_NAME = 'dsh-llm-antigravity-acp';
@@ -552,12 +553,44 @@ export class AntigravityRemote extends TypertRemoteService {
         super(ctx, SERVICE_NAME);
         this.options = options;
     }
-    /**
-     * Provider status.
-     * @returns the status snapshot.
-     */
+    // The editor saves the entire account list, but does not need environment
+    // values. Keep opaque references bound to the original field and CLI home.
+    viewKey = randomBytes(32);
+    publicAccount(row) {
+        const env = Object.fromEntries(Object.entries(row.env ?? {}).map(([key, value]) => {
+            // Plain proxy endpoints remain editable; a login, path, query string or
+            // an unrecognized environment setting is never reflected to the client.
+            if (!value || (/^(?:https?|all)_proxy$/i.test(key) && /^(?:https?|socks5h?):\/\/[\w.\[\]:-]+\/?$/i.test(value)))
+                return [key, value];
+            const tag = createHmac('sha256', this.viewKey).update(JSON.stringify([row.id, row.home, row.system, key, value])).digest('hex');
+            return [key, `dsh-private:${tag}`];
+        }));
+        return { ...row, env, proxyUrl: proxyUrlFromEnv(env) };
+    }
+    publicStatus(status) {
+        return Array.isArray(status.accounts) ? { ...status, accounts: status.accounts.map(row => this.publicAccount(row)) } : status;
+    }
+    resolveReferences(accounts) {
+        if (!accounts.some(a => Object.values(a.env).some(v => v.includes('dsh-private:'))))
+            return;
+        // Resolve only against the live row, never another account or a moved home.
+        const rows = new Map(this.options.runtime.accounts().map(row => [row.id, row]));
+        for (const a of accounts) {
+            const row = rows.get(a.id);
+            const view = row && this.publicAccount(row);
+            for (const [key, value] of Object.entries(a.env)) {
+                if (!value.includes('dsh-private:'))
+                    continue;
+                if (!row || !view || a.home !== row.home || !!a.system !== row.system || value !== view.env[key] || !value.startsWith('dsh-private:')) {
+                    throw new Error('Account settings changed. Refresh before saving. / 账号配置已变化，请刷新后再保存。');
+                }
+                a.env[key] = row.env[key];
+            }
+        }
+    }
+    /** Provider status, projected for the client rather than persistence. */
     status() {
-        return this.options.runtime.status();
+        return this.publicStatus(this.options.runtime.status());
     }
     /**
      * Plan quota for every model group.
@@ -584,7 +617,7 @@ export class AntigravityRemote extends TypertRemoteService {
         catch (_warmupFailure) {
             // The failure is reported through the returned status.
         }
-        return this.options.runtime.status();
+        return this.status();
     }
     /**
      * Apply live settings and persist them into the profile settings when writable.
@@ -604,6 +637,10 @@ export class AntigravityRemote extends TypertRemoteService {
                 throw new Error('Display aliases require writable profile settings');
             await settings.update(this.options.settingsNs, { ...aliases });
         }
+        // Resolve after any async settings write so references are checked against
+        // the same live rows used by the synchronous configure call.
+        if (patch.accounts)
+            this.resolveReferences(patch.accounts);
         const status = this.options.runtime.configure(patch);
         if (settings?.writable === true && typeof settings.update === 'function') {
             const { displayName: _displayName, modelDisplayNames: _modelDisplayNames, ...stored } = patch;
@@ -618,10 +655,11 @@ export class AntigravityRemote extends TypertRemoteService {
                     await settings.update(this.options.settingsNs, { ...stored });
             }
             catch (_persistSkipped) {
-                // Ephemeral or overlay-mounted entries may not exist in the profile patch; in-memory override still applies.
+                // The live operation succeeded. Never tell the user it is durable.
+                return this.publicStatus({ ...status, error: 'Settings applied for this run only. Save failed. / 设置仅本次生效，未能持久保存。' });
             }
         }
-        return status;
+        return this.publicStatus(status);
     }
     /**
      * Every configured account with its live process state, cooldowns, and sign-in.
@@ -631,7 +669,7 @@ export class AntigravityRemote extends TypertRemoteService {
      */
     async accounts() {
         await this.options.runtime.refreshAccountEmails(false);
-        return this.options.runtime.accounts();
+        return this.options.runtime.accounts().map(row => this.publicAccount(row));
     }
     /**
      * Create the account sandbox and start an interactive sign-in.
@@ -657,7 +695,7 @@ export class AntigravityRemote extends TypertRemoteService {
      */
     cancelLogin(request) {
         this.options.runtime.cancelLogin(parseLoginRequest(request).accountId);
-        return this.options.runtime.status();
+        return this.status();
     }
     /**
      * Bind a specific DSH conversation/session to a chosen account (or clear its
@@ -673,10 +711,10 @@ export class AntigravityRemote extends TypertRemoteService {
             ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
             ...(parsed.clear === true ? { clear: true } : {}),
         });
-        if (wasDisabled) {
-            await this.persistAccounts(status.accounts);
+        if (wasDisabled && !await this.persistAccounts(status.accounts)) {
+            return this.publicStatus({ ...status, error: 'Enabled for this run only. / 账号仅本次启用，未能持久保存。' });
         }
-        return status;
+        return this.publicStatus(status);
     }
     /**
      * Snapshot the current Windows Credential Manager login into a permanent slot
@@ -688,7 +726,7 @@ export class AntigravityRemote extends TypertRemoteService {
         const parsed = parseSnapshotRequest(request);
         const result = await this.options.runtime.snapshotCurrentAccount(parsed?.displayName);
         await this.persistAccountsIfCreated(result);
-        return result;
+        return { ...result, status: this.publicStatus(result.status) };
     }
     /**
      * Import a permanent OAuth credential backup (JSON content or local file path)
@@ -700,7 +738,7 @@ export class AntigravityRemote extends TypertRemoteService {
         const parsed = parseImportCredentialRequest(request);
         const result = await this.options.runtime.importAccountCredential(parsed);
         await this.persistAccountsIfCreated(result);
-        return result;
+        return { ...result, status: this.publicStatus(result.status) };
     }
     /**
      * Safely export one account's permanent OAuth credential to a local 0600 backup
@@ -717,7 +755,8 @@ export class AntigravityRemote extends TypertRemoteService {
      * @returns updated status and quota snapshot.
      */
     recheckAccount(request) {
-        return this.options.runtime.recheckAccount(parseLoginRequest(request).accountId);
+        return this.options.runtime.recheckAccount(parseLoginRequest(request).accountId)
+            .then(result => ({ ...result, status: this.publicStatus(result.status) }));
     }
     /**
      * Dismiss an account's subscription downgrade banner while retaining tier history.
@@ -725,7 +764,7 @@ export class AntigravityRemote extends TypertRemoteService {
      * @returns updated status snapshot.
      */
     ackDowngrade(request) {
-        return this.options.runtime.acknowledgeDowngrade(parseLoginRequest(request).accountId);
+        return this.publicStatus(this.options.runtime.acknowledgeDowngrade(parseLoginRequest(request).accountId));
     }
     /**
      * Read local per-account and per-model token usage analytics plus reference
@@ -737,19 +776,20 @@ export class AntigravityRemote extends TypertRemoteService {
         return this.options.runtime.usageStats(parseUsageStatsRequest(request));
     }
     async persistAccountsIfCreated(result) {
-        if (!result.created)
-            return;
-        await this.persistAccounts(result.status.accounts);
+        if (result.created && !await this.persistAccounts(result.status.accounts)) {
+            result.status = { ...result.status, error: 'Account list not saved. / 账号列表未能持久保存，请检查设置。' };
+        }
     }
     async persistAccounts(rows) {
         const settings = this.ctx.get('settings');
         if (settings?.writable !== true || typeof settings.update !== 'function')
-            return;
+            return false;
         try {
             await settings.update(this.options.settingsNs, { accounts: storedAccounts(rows) });
+            return true;
         }
         catch {
-            // Ephemeral/overlay settings may skip persistence; runtime state still applies.
+            return false;
         }
     }
 }

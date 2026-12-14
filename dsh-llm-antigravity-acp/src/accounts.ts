@@ -15,7 +15,7 @@
 
 import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { TierDowngradeAlert, TierHistoryEntry } from './account-health.ts'
 import type { AccountProfile, EngineMode } from './config.ts'
 import { decodeStoredCredential, readStoredCredentialRaw, type ReadCredentialOptions } from './credential.ts'
@@ -71,7 +71,13 @@ export function familyForModel(model: string): Family {
  */
 export function parseResetTime(value: string | undefined): number | undefined {
   if (value === undefined || value.trim().length === 0) return undefined
-  const parsed = Date.parse(value)
+  const raw = value.trim()
+  if (/^\d+$/.test(raw)) {
+    // Never let Date.parse interpret a small integer as a year or month.
+    if (raw.length !== 10 && raw.length !== 13) return undefined
+    return Number(raw) * (raw.length === 10 ? 1000 : 1)
+  }
+  const parsed = Date.parse(raw)
   return Number.isFinite(parsed) ? parsed : undefined
 }
 
@@ -409,6 +415,15 @@ export function buildLayouts(options: LayoutOptions): AccountLayout[] {
     } while (seen.has(assigned) || existsSync(join(poolRoot, assigned)))
     seen.add(assigned)
     layouts.push(profileLayout(assigned, named, poolRoot))
+  }
+  // Two rows pointing at the same data directory are the same CLI identity,
+  // not two independently schedulable accounts. Check before preparing homes.
+  const dirs = new Set<string>()
+  for (const layout of layouts) {
+    const dir = resolve(layout.geminiDir)
+    const key = process.platform === 'win32' ? dir.toLowerCase() : dir
+    if (dirs.has(key)) throw new Error('antigravity-acp: accounts must have distinct CLI directories')
+    dirs.add(key)
   }
   return layouts
 }
@@ -792,6 +807,8 @@ export async function readAccountIdentity(
 interface PoolEntry {
   layout: AccountLayout
   cooldowns: Map<CooldownKey, number>
+  /** Latest reported windows, separate from actual prompt rejections. */
+  windows: Map<CooldownKey, number>
   /** Last upstream error that parked each bucket, kept beside its cooldown. */
   reasons: Map<CooldownKey, string>
   lastUsed: number
@@ -825,8 +842,8 @@ export class AccountPool {
       next.set(
         layout.id,
         existing !== undefined
-          ? { layout, cooldowns: existing.cooldowns, reasons: existing.reasons, lastUsed: existing.lastUsed, picks: existing.picks }
-          : { layout, cooldowns: new Map(), reasons: new Map(), lastUsed: 0, picks: 0 },
+          ? { ...existing, layout }
+          : { layout, cooldowns: new Map(), windows: new Map(), reasons: new Map(), lastUsed: 0, picks: 0 },
       )
     }
     this.entries = next
@@ -854,15 +871,20 @@ export class AccountPool {
   cooldownMs(id: string, family: CooldownKey, now = Date.now()): number {
     const entry = this.entries.get(id)
     if (entry === undefined) return 0
-    const until = entry.cooldowns.get(family)
-    if (until === undefined) return 0
-    const remaining = until - now
-    if (remaining <= 0) {
+    const until = entry.cooldowns.get(family) ?? 0
+    const window = entry.windows.get(family) ?? 0
+    if (until && until <= now) {
       entry.cooldowns.delete(family)
       entry.reasons.delete(family)
-      return 0
     }
-    return remaining
+    if (window && window <= now) entry.windows.delete(family)
+    return Math.max(0, Math.max(until, window) - now)
+  }
+
+  /** Replace only reported windows; an actual rejection may outlast the snapshot. */
+  setReportedWindows(id: string, deadlines: ReadonlyMap<CooldownKey, number>): void {
+    const entry = this.entries.get(id)
+    if (entry) entry.windows = new Map(deadlines)
   }
 
   /**
@@ -887,12 +909,9 @@ export class AccountPool {
     const entry = this.entries.get(id)
     if (entry === undefined) return []
     const rows: { family: CooldownKey; until: string }[] = []
-    for (const [family, until] of entry.cooldowns) {
-      if (until - now > 0) rows.push({ family, until: new Date(until).toISOString() })
-      else {
-        entry.cooldowns.delete(family)
-        entry.reasons.delete(family)
-      }
+    for (const family of new Set([...entry.cooldowns.keys(), ...entry.windows.keys()])) {
+      const remaining = this.cooldownMs(id, family, now)
+      if (remaining > 0) rows.push({ family, until: new Date(now + remaining).toISOString() })
     }
     return rows
   }
@@ -907,7 +926,10 @@ export class AccountPool {
   exhaust(id: string, family: CooldownKey, until: number, reason?: string): void {
     const entry = this.entries.get(id)
     if (entry === undefined) return
-    entry.cooldowns.set(family, Math.max(until, Date.now() + 1_000))
+    // A concurrent shorter rejection must not undo an upstream reset deadline.
+    const deadline = Math.max(Number.isFinite(new Date(until).getTime()) ? until : Date.now() + DEFAULT_COOLDOWN_MS, Date.now() + 1_000)
+    if ((entry.cooldowns.get(family) ?? 0) > deadline) return
+    entry.cooldowns.set(family, deadline)
     if (reason !== undefined && reason.length > 0) entry.reasons.set(family, reason)
     else entry.reasons.delete(family)
   }
@@ -936,9 +958,11 @@ export class AccountPool {
     if (entry === undefined) return
     if (family === undefined) {
       entry.cooldowns.clear()
+      entry.windows.clear()
       entry.reasons.clear()
     } else {
       entry.cooldowns.delete(family)
+      entry.windows.delete(family)
       entry.reasons.delete(family)
     }
   }
@@ -974,7 +998,7 @@ export class AccountPool {
    * @returns the chosen layout, or undefined when every account is parked or disabled.
    */
   choose(
-    family: Family,
+    family: Family | ((layout: AccountLayout) => CooldownKey),
     stickyId?: string,
     now = Date.now(),
     accept?: (layout: AccountLayout) => boolean,
@@ -982,7 +1006,7 @@ export class AccountPool {
   ): AccountLayout | undefined {
     const usable = this.list().filter(layout =>
       layout.enabled
-      && this.cooldownMs(layout.id, family, now) === 0
+      && this.cooldownMs(layout.id, typeof family === 'function' ? family(layout) : family, now) === 0
       && (accept === undefined || accept(layout)))
     if (usable.length === 0) return undefined
     const sticky = usable.find(layout => layout.id === stickyId)

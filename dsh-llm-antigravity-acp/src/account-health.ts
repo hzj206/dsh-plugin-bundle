@@ -10,6 +10,7 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { redactSecrets } from './util.ts'
 
 /** Official Google Antigravity ToS suspension appeal form URL. */
 export const DEFAULT_TOS_APPEAL_URL = 'https://forms.gle/hGzM9MEUv2azZsrb9'
@@ -51,6 +52,8 @@ export interface AccountHealthRecord {
   lastArgonSharedWithGemini?: boolean
   downgradeAlert?: TierDowngradeAlert
   tierHistory: TierHistoryEntry[]
+  /** Persist only the hold, never a personalized verification URL. */
+  verificationRequired?: boolean
   tosSuspended?: boolean
   tosSuspendedAt?: string
   tosAppealUrl?: string
@@ -162,7 +165,7 @@ export class AccountHealthStore {
     const prevRank = tierRank(prevTier)
     const prevModels = rec.lastModelCount ?? 0
 
-    let changed = !sameIdentity || existing === undefined
+    let changed = !sameIdentity || existing === undefined || rec.email !== existing.email
     if (nextTier !== undefined && nextRank > 0) {
       if (prevRank > 0 && nextRank < prevRank && prevTier !== undefined) {
         // Confirmed tier drop (e.g. PRO -> FREE or ULTRA -> PRO/FREE).
@@ -194,7 +197,7 @@ export class AccountHealthStore {
         }
         changed = true
       }
-      if (rec.lastTier !== nextTier || rec.lastModelCount !== obs.modelCount || rec.lastSubscriptionName !== obs.subscriptionName) {
+      if (rec.lastTier !== nextTier || rec.lastModelCount !== obs.modelCount || (obs.subscriptionName !== undefined && rec.lastSubscriptionName !== obs.subscriptionName)) {
         rec.lastTier = nextTier
         if (obs.subscriptionName !== undefined) rec.lastSubscriptionName = obs.subscriptionName
         rec.lastModelCount = obs.modelCount
@@ -252,11 +255,14 @@ export class AccountHealthStore {
   ): AccountHealthRecord {
     const now = detail.at ?? new Date().toISOString()
     const rec: AccountHealthRecord = this.records.get(accountId) ?? { tierHistory: [] }
+    const safe = redactSecrets(detail.error)
+    if (rec.tosSuspended && rec.tosError === safe && (!detail.email || detail.email === rec.email)
+      && (!detail.appealUrl || detail.appealUrl === rec.tosAppealUrl)) return this.get(accountId)!
     if (detail.email !== undefined && detail.email.trim().length > 0) rec.email = detail.email.trim()
     rec.tosSuspended = true
     rec.tosSuspendedAt = rec.tosSuspendedAt ?? now
     rec.tosAppealUrl = detail.appealUrl ?? rec.tosAppealUrl ?? DEFAULT_TOS_APPEAL_URL
-    rec.tosError = detail.error
+    rec.tosError = safe
     rec.updatedAt = now
     this.records.set(accountId, rec)
     this.flush()
@@ -295,8 +301,8 @@ export class AccountHealthStore {
       ? { ...existing, tierHistory: [...existing.tierHistory] }
       : { tierHistory: [] }
     if (detail.email !== undefined && detail.email.trim().length > 0) rec.email = detail.email.trim()
-    const trimmed = detail.error.trim()
-    const changed = rec.authError !== trimmed || existing === undefined
+    const trimmed = redactSecrets(detail.error.trim())
+    const changed = rec.authError !== trimmed || existing === undefined || rec.email !== existing.email
     rec.authError = trimmed
     rec.authErrorAt = rec.authErrorAt ?? now
     if (changed) {
@@ -335,6 +341,17 @@ export class AccountHealthStore {
   /** Remove state of a deleted account. */
   delete(accountId: string): void {
     if (this.records.delete(accountId)) this.flush()
+  }
+
+  setVerificationRequired(id: string, required: boolean, email?: string): void {
+    const rec = this.records.get(id) ?? { tierHistory: [] }
+    if (!!rec.verificationRequired === required) return
+    if (required) rec.verificationRequired = true
+    else delete rec.verificationRequired
+    if (email) rec.email = email
+    rec.updatedAt = new Date().toISOString()
+    this.records.set(id, rec)
+    this.flush()
   }
 
   private load(): void {
@@ -391,11 +408,12 @@ export class AccountHealthStore {
           ...(typeof obj.lastArgonSharedWithGemini === 'boolean' ? { lastArgonSharedWithGemini: obj.lastArgonSharedWithGemini } : {}),
           ...(downgradeAlert !== undefined ? { downgradeAlert } : {}),
           tierHistory,
+          ...(obj.verificationRequired === true ? { verificationRequired: true } : {}),
           ...(obj.tosSuspended === true ? { tosSuspended: true } : {}),
           ...(typeof obj.tosSuspendedAt === 'string' ? { tosSuspendedAt: obj.tosSuspendedAt } : {}),
           ...(typeof obj.tosAppealUrl === 'string' ? { tosAppealUrl: obj.tosAppealUrl } : {}),
-          ...(typeof obj.tosError === 'string' ? { tosError: obj.tosError } : {}),
-          ...(typeof obj.authError === 'string' && obj.authError.trim().length > 0 ? { authError: obj.authError.trim() } : {}),
+          ...(typeof obj.tosError === 'string' ? { tosError: redactSecrets(obj.tosError) } : {}),
+          ...(typeof obj.authError === 'string' && obj.authError.trim().length > 0 ? { authError: redactSecrets(obj.authError.trim()) } : {}),
           ...(typeof obj.authErrorAt === 'string' ? { authErrorAt: obj.authErrorAt } : {}),
           ...(typeof obj.updatedAt === 'string' ? { updatedAt: obj.updatedAt } : {}),
         })
