@@ -4383,3 +4383,47 @@ test('Context policy: unknown is not locked; a configured window does not prove 
   assert.doesNotMatch(textOf(view.tree), /未解锁|已锁定|internal-check-failure/)
   view.unmount()
 })
+
+test('Context policy: chat dialog resolves friendly model and account labels alongside configured ceiling, observed window, and byte budget', async () => {
+  const model = 'gemini-4-neon'
+  const at = isoAfterHours(-1)
+  const status = {
+    engineMode: 'bridge',
+    configuredContextWindow: 1048576,
+    models: [{ id: model, name: 'Gemini 4 Neon' }],
+    accounts: [{ id: 'acc-pro', label: 'Pro Work' }],
+    sessionContextPolicies: {
+      chat1: {
+        model,
+        accountId: 'acc-pro',
+        contextWindow: 512000,
+        observedWindow: 512000,
+        windowSource: 'bill',
+        version: '1.5.30',
+        mode: 'unverified',
+        replayBytes: 160000,
+      },
+    },
+    contextNotices: {
+      chat1: [{ kind: 'capacity', reason: 'observed-window', fromTokens: 1048576, toTokens: 512000, at }],
+    },
+  }
+  const { registered, mount } = loadClientPlugin({
+    initialModel: { provider: 'antigravity', model },
+    remoteService: { status: () => status },
+  })
+  const slot = registered.get('conversation.input.right')
+  const view = mount(slot.Component, slot.meta.inject('chat1'))
+  await flush()
+  contextButton(view).props.onClick()
+  await flush()
+  const policyNode = findOne(contextDialog(view), n => n.props['data-agy-context-policy'] === 'unverified')
+  const text = textOf(policyNode)
+  assert.match(text, /Gemini 4 Neon \/ Pro Work/)
+  assert.match(text, /设置上限 1M/)
+  assert.match(text, /声明窗口 512K tokens/)
+  assert.match(text, /CLI 观测 512K tokens/)
+  assert.match(text, /回放预算 160 KB/)
+  assert.doesNotMatch(text, /acc-pro|gemini-4-neon/)
+  view.unmount()
+})

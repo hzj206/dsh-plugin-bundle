@@ -2712,16 +2712,10 @@ export class AntigravityRuntime implements AccountAdmin {
         }, mount.listener, 60_000)
         loadedSessionId = loaded.sessionId || persisted.acpSessionId
         const modelOption = loaded.configOptions?.find(o => o.category === 'model' || o.id === 'model')
-        if (modelOption?.options !== undefined && modelOption.options.length === 0 && (loaded.models?.availableModels?.length ?? 0) === 0) {
-          this.closeAndDrainTenant(proc, loadedSessionId, conv.tenantKey, conv.tenantSecret)
-          conv.tenantKey = undefined
-          conv.tenantSecret = undefined
-          throw new LlmError(
-            labeled('TRANSPORT', 'Antigravity loaded the ACP session with an empty model catalog (likely a transient upstream timeout).'),
-            'TRANSPORT',
-          )
-        }
-        const bootHealth = inspectSessionBootHealth(slot.layout.logFile, loadedSessionId, engineMode)
+        const emptyModelCatalog = modelOption?.options !== undefined && modelOption.options.length === 0 && (loaded.models?.availableModels?.length ?? 0) === 0
+        const bootHealth = emptyModelCatalog
+          ? { ok: false as const, reason: 'empty-model-catalog' as const, detail: 'session/load returned an empty model catalog' }
+          : inspectSessionBootHealth(slot.layout.logFile, loadedSessionId, engineMode)
         if (!bootHealth.ok) {
           this.host.log.warn(
             `antigravity-acp: [${slot.layout.id}] session/load worker for ${loadedSessionId} booted degraded (${bootHealth.reason}: ${bootHealth.detail}; attempt ${attempt + 1}/${maxAttempts})`,
@@ -2734,7 +2728,9 @@ export class AntigravityRuntime implements AccountAdmin {
             continue
           }
           throw new SessionBootDegradedError(
-            `Antigravity session/load failed to initialize customization flags (${bootHealth.reason}: ${bootHealth.detail}); retry shortly.`,
+            bootHealth.reason === 'empty-model-catalog' || bootHealth.reason === 'fetch-models-failed'
+              ? `Antigravity loaded the ACP session with an empty model catalog (${bootHealth.reason}: ${bootHealth.detail}); retry shortly.`
+              : `Antigravity session/load failed to initialize customization flags (${bootHealth.reason}: ${bootHealth.detail}); retry shortly.`,
           )
         }
         result = loaded
@@ -3214,16 +3210,10 @@ export class AntigravityRuntime implements AccountAdmin {
           _meta: { antigravity: { systemPrompt: { append: mount.systemAppend } } },
         }, mount.listener, 120_000)
         const modelOption = opened.configOptions?.find(o => o.category === 'model' || o.id === 'model')
-        if (modelOption?.options !== undefined && modelOption.options.length === 0 && (opened.models?.availableModels?.length ?? 0) === 0) {
-          this.closeAndDrainTenant(proc, opened.sessionId, conv.tenantKey, conv.tenantSecret)
-          conv.tenantKey = undefined
-          conv.tenantSecret = undefined
-          throw new LlmError(
-            labeled('TRANSPORT', 'Antigravity initialized the ACP session with an empty model catalog (likely a transient upstream timeout); retrying with a fresh session.'),
-            'TRANSPORT',
-          )
-        }
-        const bootHealth = inspectSessionBootHealth(slot.layout.logFile, opened.sessionId, engineMode)
+        const emptyModelCatalog = modelOption?.options !== undefined && modelOption.options.length === 0 && (opened.models?.availableModels?.length ?? 0) === 0
+        const bootHealth = emptyModelCatalog
+          ? { ok: false as const, reason: 'empty-model-catalog' as const, detail: 'session/new returned an empty model catalog' }
+          : inspectSessionBootHealth(slot.layout.logFile, opened.sessionId, engineMode)
         if (!bootHealth.ok) {
           this.host.log.warn(
             `antigravity-acp: [${slot.layout.id}] session/new worker for ${opened.sessionId} booted degraded (${bootHealth.reason}: ${bootHealth.detail}; attempt ${attempt + 1}/${maxAttempts}); discarding session before prompt`,
@@ -3236,7 +3226,12 @@ export class AntigravityRuntime implements AccountAdmin {
             continue
           }
           throw new LlmError(
-            labeled('TRANSPORT', `Antigravity session/new failed to initialize customization flags (${bootHealth.reason}: ${bootHealth.detail}); retry shortly.`),
+            labeled(
+              'TRANSPORT',
+              bootHealth.reason === 'empty-model-catalog' || bootHealth.reason === 'fetch-models-failed'
+                ? `Antigravity initialized the ACP session with an empty model catalog (${bootHealth.reason}: ${bootHealth.detail}); retry shortly.`
+                : `Antigravity session/new failed to initialize customization flags (${bootHealth.reason}: ${bootHealth.detail}); retry shortly.`,
+            ),
             'TRANSPORT',
           )
         }
@@ -3344,8 +3339,17 @@ export class AntigravityRuntime implements AccountAdmin {
         fail: mapError,
       })
     } catch (error) {
-      if (error instanceof LlmError && error.code === 'TRANSPORT' && /empty model catalog/i.test(error.message)) {
+      const modelOption = conv.configOptions.find(o => o.category === 'model' || o.id === 'model')
+      const message = error instanceof Error ? error.message : String(error)
+      if (error instanceof LlmError && error.code === 'TRANSPORT' && /empty model catalog/i.test(message)) {
         await this.resetSession(conv)
+      } else if (error instanceof LlmError && error.code === 'SERVER' && /Unknown model ID/i.test(message) && !(modelOption?.options && modelOption.options.length > 0)) {
+        await this.resetSession(conv)
+        throw new LlmError(
+          labeled('TRANSPORT', `Antigravity worker booted without a populated model catalog (${message}); retrying with a fresh session.`),
+          'TRANSPORT',
+          { cause: error },
+        )
       }
       throw error
     }

@@ -3958,7 +3958,13 @@ window.__ModuleLoader__.load({
     function sessionPolicyStatus(status, sessionId, model) {
       if (!status || !Object.prototype.hasOwnProperty.call(status, 'sessionContextPolicies')) return status
       const policy = forSession(status.sessionContextPolicies, sessionId)
-      return model && policy?.model === model ? { contextWindow: policy.contextWindow, contextPolicy: policy } : null
+      return model && policy?.model === model ? {
+        contextWindow: policy.contextWindow,
+        configuredContextWindow: status.configuredContextWindow,
+        models: status.models,
+        accounts: status.accounts,
+        contextPolicy: policy,
+      } : null
     }
 
     function ContextPolicy({ status }) {
@@ -3968,6 +3974,9 @@ window.__ModuleLoader__.load({
       const account = scope && status?.accounts?.find(row => row.id === policy.accountId)
       const model = scope && (status?.models?.find(row => row.id === policy.model)?.name || policy.model)
       if (model) parts.push([model, account?.label || policy.accountId].filter(Boolean).join(' / '))
+      if (scope && positive(status?.configuredContextWindow)) {
+        parts.push(t(`Configured ceiling: ${tokens(status.configuredContextWindow)}`, `设置上限 ${tokens(status.configuredContextWindow)}`))
+      }
       if (positive(status?.contextWindow)) {
         const size = tokens(status.contextWindow)
         parts.push(scope === 'estimate' ? t(`Estimated window: ${size} tokens (no bill yet)`, `预估窗口 ${size} tokens（暂无匹配账单）`)

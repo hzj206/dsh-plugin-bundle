@@ -331,3 +331,23 @@ test('one indivisible oversized receipt is never shortened or admitted to a part
   await assert.rejects(big.handoff.before(big.event,async()=>({kind:'enter', messages:[user('live','x'.repeat(200000))]})),/当前指令/)
   assert.equal(big.calls.length,0)
 })
+
+test('estimateSegments accounts for checkpoint overhead and guides direct continuation when remaining work fits the default cap', async () => {
+  // Large session where raw minimumSegments undercounts checkpoint rollup overhead
+  const large = fixture(initial(90))
+  large.handoff.registerCommand({ register() { return () => {} } })
+  const plan = planHandoff(large.session, [], false)
+  const rawMin = Math.ceil((plan.bytes - (160000 - 8192)) / (160000 - 12288))
+  assert.ok(plan.estimatedSegments > rawMin, `expected simulated estimate (${plan.estimatedSegments}) to exceed naive lower bound (${rawMin})`)
+  const preview = large.command('')
+  assert.equal(preview.kind, 'success')
+  assert.match(preview.text, new RegExp(`至少 ${rawMin} 段.*预计约 ${plan.estimatedSegments} 段`))
+  await assert.rejects(large.handoff.before(large.event, large.next), new RegExp(`预计至少需 ${rawMin} 段（计入摘要合并预计约 ${plan.estimatedSegments} 段）`))
+
+  // Small session within default limit tells user they can continue directly without extra approval
+  const small = fixture(initial(24))
+  small.handoff.registerCommand({ register() { return () => {} } })
+  const smallPreview = small.command('')
+  assert.equal(smallPreview.kind, 'success')
+  assert.match(smallPreview.text, /当前预计未超默认上限（4 段），可直接继续原任务/)
+})

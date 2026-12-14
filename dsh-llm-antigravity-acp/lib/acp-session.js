@@ -337,6 +337,7 @@ export function inspectSessionBootHealth(logFile, sessionId, engineMode) {
     const relevant = reqStart >= 0 ? workerText.slice(reqStart) : workerText;
     let experimentFailureDetail;
     let bridgeFallbackDetail;
+    let modelCatalogFailureDetail;
     for (const rawLine of relevant.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (line.length === 0)
@@ -354,12 +355,23 @@ export function inspectSessionBootHealth(logFile, sessionId, engineMode) {
             // Background ListExperiments retry succeeded and hydrated flags.
             experimentFailureDetail = undefined;
         }
+        if (line.includes('Failed to poll FetchAvailableModels:') || line.includes('failed to get model config:')) {
+            if (!line.includes('You are not logged into Antigravity')) {
+                modelCatalogFailureDetail = line.slice(-200);
+            }
+        }
+        else if (line.includes('Advertising available models to client:') && /count=[1-9]\d*/.test(line)) {
+            modelCatalogFailureDetail = undefined;
+        }
     }
     if (bridgeFallbackDetail !== undefined) {
         return { ok: false, reason: 'bridge-agent-fallback', detail: bridgeFallbackDetail };
     }
     if (experimentFailureDetail !== undefined) {
         return { ok: false, reason: 'list-experiments-failed', detail: experimentFailureDetail };
+    }
+    if (modelCatalogFailureDetail !== undefined) {
+        return { ok: false, reason: 'fetch-models-failed', detail: modelCatalogFailureDetail };
     }
     return { ok: true };
 }

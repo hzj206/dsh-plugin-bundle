@@ -16,6 +16,7 @@ const SUMMARY_RESERVE = 12_288 // DSH's instruction, image labels, delimiters an
 const REPLAY_RESERVE = 8_192 // new runtime context, tool registry and framing
 const SLICE = LOCKED_REPLAY_BUDGET_BYTES - SUMMARY_RESERVE
 const TARGET = LOCKED_REPLAY_BUDGET_BYTES - REPLAY_RESERVE
+const ESTIMATED_CHECKPOINT_BYTES = 16_384 // typical UTF-8 size of a real CJK/mixed DSH checkpoint
 const minimumSegments = (bytes: number) => Math.max(0, Math.ceil((bytes - TARGET) / SLICE))
 const MAX_APPROVED = 64
 
@@ -149,6 +150,101 @@ function groupsOf(session: Surface, nodes: readonly number[], cloak: boolean, ad
   return groups
 }
 
+interface GroupSelection {
+  startIdx: number
+  endIdx: number
+  size: number
+}
+
+function selectGroupRange(
+  groups: readonly Group[],
+  incomingBytes: number,
+  bytes: number,
+  options: { throwOnBlocked: boolean },
+): GroupSelection | undefined {
+  const pinned = groups.map(g => g.pinned)
+  const originalIdx = groups.findIndex(g => g.checkpoint)
+  const required = groups.reduce((n, g, i) => n + (pinned[i] ? g.bytes : 0), incomingBytes)
+  if (originalIdx >= 0) {
+    const original = groups[originalIdx]!
+    if (original.bytes <= 32_768 && original.bytes + required < TARGET - 32_768) pinned[originalIdx] = true
+  }
+  if (required >= TARGET) {
+    if (options.throwOnBlocked) throw handoffError('当前指令或最近的完整工具组超出安全交接预算。请缩短本次输入，或用可容纳该范围的模型整理。')
+    return undefined
+  }
+  const indivisible = groups.reduce((n, g, i) => n + (!pinned[i] && (g.bytes > SLICE || g.images > MAX_REPLAY_HISTORY_IMAGES) ? g.bytes : 0), 0)
+  if (required + indivisible >= TARGET) {
+    if (options.throwOnBlocked) throw handoffError('没有可完整压缩的连续历史区间。单个工具组或附件过大，请保留原会话并改用能处理该范围的摘要模型。')
+    return undefined
+  }
+  // Retain a short verbatim suffix when several older chunks will later
+  // need merging. Do not sacrifice the only available reduction for it.
+  const recent = new Set<number>()
+  let tail = 16_384
+  for (let i = groups.length - 1; i >= 0; --i) {
+    const g = groups[i]!
+    if (g.checkpoint || g.bytes > tail) break
+    tail -= g.bytes
+    recent.add(i)
+  }
+  // Prefer raw regions over repeatedly re-summarizing the same checkpoint.
+  // Adjacent checkpoints can subsequently be consolidated by DSH itself.
+  const choose = (merge: boolean, keepRecent = true): GroupSelection | undefined => {
+    const desired = Math.min(SLICE, bytes - TARGET + 32_768)
+    let startIdx = -1, endIdx = -1, used = 0, images = 0, count = 0
+    let best: GroupSelection | undefined
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i]!
+      const skip = pinned[i] || (!merge && g.checkpoint) || (keepRecent && recent.has(i))
+      if (skip || used + g.bytes > SLICE || images + g.images > MAX_REPLAY_HISTORY_IMAGES) {
+        startIdx = endIdx = -1
+        used = images = count = 0
+      }
+      if (skip || g.bytes > SLICE || g.images > MAX_REPLAY_HISTORY_IMAGES) continue
+      if (startIdx < 0) startIdx = i
+      endIdx = i
+      used += g.bytes
+      images += g.images
+      count += g.end - g.start + 1
+      if ((count === 1 && g.checkpoint) || used < 4096) continue
+      if (used >= desired || used >= SLICE * 0.9) return { startIdx, endIdx, size: used }
+      if (!best || best.size < used) best = { startIdx, endIdx, size: used }
+    }
+    return best
+  }
+  const raw = choose(false)
+  // A short remainder can be tens of KB yet price below a normal checkpoint
+  // (e.g. two repetitive CJK messages). Prefer a larger balanced merge to
+  // spending a transaction DSH must reject as non-shrinking.
+  const selected = raw && raw.size >= SLICE / 2 ? raw : choose(true) ?? choose(true, false)
+  if (!selected && options.throwOnBlocked) {
+    throw handoffError('没有可完整压缩的连续历史区间。请保留原会话，使用能容纳该工具组或附件的摘要模型。')
+  }
+  return selected
+}
+
+/** Local zero-model simulation of how many segments the current surface will
+ * realistically need once typical checkpoint sizes and rollups are included. */
+function estimateSegments(groups: readonly Group[], incomingBytes: number, initialBytes: number): number {
+  const min = minimumSegments(initialBytes)
+  if (min <= 0) return 0
+  const sim = groups.map(g => ({ ...g }))
+  let steps = 0
+  let total = initialBytes
+  while (total > TARGET && steps <= MAX_APPROVED) {
+    const selected = selectGroupRange(sim, incomingBytes, total, { throwOnBlocked: false })
+    if (!selected || selected.size <= ESTIMATED_CHECKPOINT_BYTES) break
+    sim.splice(selected.startIdx, selected.endIdx - selected.startIdx + 1, {
+      start: 0, end: 0, bytes: ESTIMATED_CHECKPOINT_BYTES, images: 0,
+      task: false, tool: false, system: false, pinned: false, checkpoint: true,
+    })
+    total = total - selected.size + ESTIMATED_CHECKPOINT_BYTES
+    steps++
+  }
+  return Math.max(min, steps)
+}
+
 /** Select one complete contiguous span. DSH may already have shadowed most of
  * the original log. Never expand a prior checkpoint back into those messages.
  * A protected prompt can be in the middle of a long tool loop, so ranges on
@@ -159,7 +255,7 @@ export function planHandoff(session: Surface, incoming: readonly RequestMessage[
   const groups = groupsOf(session, nodes, cloak, admitted)
   const incomingBytes = incoming.reduce((n, m) => n + sizeOf(m, cloak), 0)
   const bytes = groups.reduce((n, g) => n + g.bytes, incomingBytes)
-  if (bytes <= triggerBytes) return { bytes, nodes, range: undefined }
+  if (bytes <= triggerBytes) return { bytes, nodes, range: undefined, estimatedSegments: 0 }
   // Prefer to keep a recent tail in addition to the last atomic step.
   const last = groups.at(-1)
   if (last) last.pinned = true
@@ -173,56 +269,9 @@ export function planHandoff(session: Surface, incoming: readonly RequestMessage[
   if (task) task.pinned = true
   const receipt = groups.findLast(g => g.tool)
   if (receipt && (!task || receipt.end >= task.start)) receipt.pinned = true
-  // Keep a normal-sized original checkpoint verbatim even when many newly
-  // generated adjacent checkpoints need consolidation. Do not reserve so
-  // much space that this prevents progress on a large protected task.
-  const original = groups.find(g => g.checkpoint)
-  const required = groups.reduce((n, g) => n + (g.pinned ? g.bytes : 0), incomingBytes)
-  if (original && original.bytes <= 32_768 && original.bytes + required < TARGET - 32_768) original.pinned = true
-  if (required >= TARGET) throw handoffError('当前指令或最近的完整工具组超出安全交接预算。请缩短本次输入，或用可容纳该范围的模型整理。')
-  const indivisible = groups.reduce((n, g) => n + (!g.pinned && (g.bytes > SLICE || g.images > MAX_REPLAY_HISTORY_IMAGES) ? g.bytes : 0), 0)
-  if (required + indivisible >= TARGET) throw handoffError('没有可完整压缩的连续历史区间。单个工具组或附件过大，请保留原会话并改用能处理该范围的摘要模型。')
-  // Retain a short verbatim suffix when several older chunks will later
-  // need merging. Do not sacrifice the only available reduction for it.
-  const recent = new Set<Group>()
-  let tail = 16_384
-  for (let i = groups.length - 1; i >= 0; --i) {
-    const g = groups[i]!
-    if (g.checkpoint || g.bytes > tail) break
-    tail -= g.bytes
-    recent.add(g)
-  }
-  // Prefer raw regions over repeatedly re-summarizing the same checkpoint.
-  // Adjacent checkpoints can subsequently be consolidated by DSH itself.
-  const choose = (merge: boolean, keepRecent = true) => {
-    const desired = Math.min(SLICE, bytes - TARGET + 32_768)
-    let start = -1, end = -1, used = 0, images = 0, count = 0
-    let best: { start: number; end: number; size: number } | undefined
-    for (const g of groups) {
-      const skip = g.pinned || (!merge && g.checkpoint) || (keepRecent && recent.has(g))
-      if (skip || used + g.bytes > SLICE || images + g.images > MAX_REPLAY_HISTORY_IMAGES) {
-        start = end = -1
-        used = images = count = 0
-      }
-      if (skip || g.bytes > SLICE || g.images > MAX_REPLAY_HISTORY_IMAGES) continue
-      if (start < 0) start = g.start
-      end = g.end
-      used += g.bytes
-      images += g.images
-      count += g.end - g.start + 1
-      if ((count === 1 && g.checkpoint) || used < 4096) continue
-      if (used >= desired || used >= SLICE * 0.9) return { start, end, size: used }
-      if (!best || best.size < used) best = { start, end, size: used }
-    }
-    return best
-  }
-  const raw = choose(false)
-  // A short remainder can be tens of KB yet price below a normal checkpoint
-  // (e.g. two repetitive CJK messages). Prefer a larger balanced merge to
-  // spending a transaction DSH must reject as non-shrinking.
-  const range = raw && raw.size >= SLICE / 2 ? raw : choose(true) ?? choose(true, false)
-  if (!range) throw handoffError('没有可完整压缩的连续历史区间。请保留原会话，使用能容纳该工具组或附件的摘要模型。')
-  return { bytes, nodes, range }
+  const selected = selectGroupRange(groups, incomingBytes, bytes, { throwOnBlocked: true })!
+  const range = { start: groups[selected.startIdx]!.start, end: groups[selected.endIdx]!.end, size: selected.size }
+  return { bytes, nodes, range, estimatedSegments: estimateSegments(groups, incomingBytes, bytes) }
 }
 
 /** One controller per provider registration. No history, outputs or account
@@ -300,17 +349,22 @@ export class DshHandoff {
       return { kind: 'error', text: '用法：/agy-handoff 预估；/agy-handoff 1–64 授权下一轮段数；/agy-handoff cancel 取消。' }
     }
     try {
-      const { bytes, range } = planHandoff(session, [], this.policy.cloak())
+      const { bytes, range, estimatedSegments } = planHandoff(session, [], this.policy.cloak())
       const label = `当前有效历史约 ${bytes.toLocaleString('zh-CN')} 字节`
       if (!range) {
         this.approvals.delete(session)
         return { kind: 'success', text: `${label}，暂不需要额外分段。未调用模型，未保留额外授权。` }
       }
       if (!arg) {
+        const min = minimumSegments(bytes)
         const grant = this.validApproval(session, service)
         const pending = grant ? `下一轮上限 ${grant.limit} 段，剩余 ${Math.ceil((grant.expires - Date.now()) / 60_000)} 分钟。`
           : this.approvals.has(session) ? '原授权已过期或历史已变化，请重新授权或撤销。' : '当前无待用授权。'
-        return { kind: 'success', text: `${label}。如需重建，按保守预算估计至少 ${minimumSegments(bytes)} 段，实际可能更多。${pending}默认每轮最多 ${this.policy.limit} 段。每段会调用模型并消耗额度。输入 /agy-handoff N（1–64）设置下一轮上限，或 /agy-handoff cancel 撤销。本次仅预估。` }
+        const estimate = estimatedSegments > min
+          ? `按保守预算估计至少 ${min} 段，计入摘要合并预计约 ${estimatedSegments} 段（实际可能略有出入）。`
+          : `按保守预算估计至少 ${min} 段，实际可能更多。`
+        const direct = !grant && estimatedSegments <= this.policy.limit ? `当前预计未超默认上限（${this.policy.limit} 段），可直接继续原任务。` : ''
+        return { kind: 'success', text: `${label}。如需重建，${estimate}${pending}${direct}默认每轮最多 ${this.policy.limit} 段。每段会调用模型并消耗额度。输入 /agy-handoff N（1–64）设置下一轮上限，或 /agy-handoff cancel 撤销。本次仅预估。` }
       }
       this.approvals.set(session, { service, model: route.model, generation: session.surface.replaceGeneration,
         length: session.surface.nodes.length, limit: Number(arg), expires: Date.now() + 600_000 })
@@ -374,7 +428,7 @@ export class DshHandoff {
         // Never spend merely to make room for a conservative estimate. When
         // cold detection is the only trigger, defer marginal cases to the
         // exact wire check (and its request-error recovery if necessary).
-        const { bytes, range, nodes } = planHandoff(session, incoming, this.policy.cloak(), admitted,
+        const { bytes, range, nodes, estimatedSegments } = planHandoff(session, incoming, this.policy.cloak(), admitted,
           coldOnly && previousBytes === Infinity ? LOCKED_REPLAY_BUDGET_BYTES : TARGET)
         if (bytes >= previousBytes) throw handoffError('摘要未减少实际回放字节，已停止重复压缩。')
         if (!range) return previousBytes < Infinity
@@ -384,10 +438,14 @@ export class DshHandoff {
           : '当前宿主不提供交接命令。请核对额度后调整 maxHandoffSegments，或选择能处理该范围的摘要模型。'
         if (state.limit === 0) return this.pause(event, incoming, `原授权已过期或历史已变化，尚未启动额外交接。${hint}`)
         if (!state.approved && state.attempts === 0 && min > state.limit) {
-          return this.pause(event, incoming, `预计至少需 ${min} 段，超过本轮默认 ${state.limit} 段，尚未启动额外交接。${hint}`)
+          const detail = estimatedSegments > min ? `（计入摘要合并预计约 ${estimatedSegments} 段）` : ''
+          return this.pause(event, incoming, `预计至少需 ${min} 段${detail}，超过本轮默认 ${state.limit} 段，尚未启动额外交接。${hint}`)
         }
         if (state.attempts >= state.limit) {
-          return this.pause(event, incoming, `本轮已达到 ${state.limit} 段交接上限。已完成的 DSH 摘要有效，剩余历史未丢弃。${hint}`)
+          const nextStep = estimatedSegments <= this.policy.limit
+            ? `剩余预计约 ${estimatedSegments} 段（未超默认 ${this.policy.limit} 段），可直接继续原任务；也可`
+            : ''
+          return this.pause(event, incoming, `本轮已达到 ${state.limit} 段交接上限。已完成的 DSH 摘要有效，剩余历史未丢弃。${nextStep}${hint}`)
         }
         const { start, end } = range
         const generation = session.surface.replaceGeneration

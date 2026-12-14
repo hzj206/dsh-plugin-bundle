@@ -473,7 +473,7 @@ function readFileTailUtf8(filePath: string, maxBytes = LOG_TAIL_MAX_BYTES): stri
 /** Diagnostic verdict from inspecting an `agy acp` worker's boot log for one session. */
 export type SessionBootHealth =
   | { readonly ok: true }
-  | { readonly ok: false; readonly reason: 'list-experiments-failed' | 'bridge-agent-fallback'; readonly detail: string }
+  | { readonly ok: false; readonly reason: 'list-experiments-failed' | 'bridge-agent-fallback' | 'fetch-models-failed'; readonly detail: string }
 
 /**
  * Inspect `agy acp`'s front router log (`<logFile>`) and per-session worker log
@@ -532,6 +532,7 @@ export function inspectSessionBootHealth(
 
   let experimentFailureDetail: string | undefined
   let bridgeFallbackDetail: string | undefined
+  let modelCatalogFailureDetail: string | undefined
 
   for (const rawLine of relevant.split(/\r?\n/)) {
     const line = rawLine.trim()
@@ -548,6 +549,13 @@ export function inspectSessionBootHealth(
       // Background ListExperiments retry succeeded and hydrated flags.
       experimentFailureDetail = undefined
     }
+    if (line.includes('Failed to poll FetchAvailableModels:') || line.includes('failed to get model config:')) {
+      if (!line.includes('You are not logged into Antigravity')) {
+        modelCatalogFailureDetail = line.slice(-200)
+      }
+    } else if (line.includes('Advertising available models to client:') && /count=[1-9]\d*/.test(line)) {
+      modelCatalogFailureDetail = undefined
+    }
   }
 
   if (bridgeFallbackDetail !== undefined) {
@@ -555,6 +563,9 @@ export function inspectSessionBootHealth(
   }
   if (experimentFailureDetail !== undefined) {
     return { ok: false, reason: 'list-experiments-failed', detail: experimentFailureDetail }
+  }
+  if (modelCatalogFailureDetail !== undefined) {
+    return { ok: false, reason: 'fetch-models-failed', detail: modelCatalogFailureDetail }
   }
   return { ok: true }
 }
