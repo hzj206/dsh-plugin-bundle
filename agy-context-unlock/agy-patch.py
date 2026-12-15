@@ -79,6 +79,7 @@ FUNC_STORE_CW = "store.(*Store).ContextWindow"
 FUNC_STORE_CHOICE = "store.(*Store).ContextWindowChoice"
 FUNC_CHECKPOINT = "utils.GetCheckpointConfig"
 FUNC_EXP_CHECKPOINT = "config.applyFeatureProviderCheckpointOverrideConfig"
+FUNC_EXP_CHECKPOINT_INNER = "config.applyCheckpointExperimentOverride"
 FUNC_SELECT_EXP_KEY = "config.selectCheckpointExperimentKey"
 FUNC_MAX_STEP_TOKENS = "chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep"
 FUNC_ONEHARNESS_STEP = "serializers.DefaultSerializer.stepToMessage"
@@ -631,10 +632,8 @@ def patch_gate3a_checkpoint(data, funcs, text_va, text_off, arch):
 #          prevent CASCADE_USE_EXPERIMENT_CHECKPOINTER from resetting 256K
 # --------------------------------------------------------------------------
 
-def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
-    if FUNC_EXP_CHECKPOINT not in funcs:
-        raise PatchError(f"symbol not found: {FUNC_EXP_CHECKPOINT}")
-    entryoff, size = funcs[FUNC_EXP_CHECKPOINT]
+def _patch_gate3b_in_func(data, funcs, func_name, text_va, text_off, arch):
+    entryoff, size = funcs[func_name]
     if size == 0:
         size = 0x200
     fn_off = text_off + entryoff
@@ -648,7 +647,7 @@ def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
             if (w_prev & 0xFC000000) != 0x94000000:
                 continue
             if (w0 & 0xFF00001F) == 0xB4000000 and w1 == 0xB9000C1F:
-                return False, f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: already patched"
+                return False, f"[Gate 3B] {func_name}: already patched"
             if (w0 & 0xFF00001F) != 0xB4000001:  # cbz x1, <merge_prep>
                 continue
             imm19 = (w0 >> 5) & 0x7FFFF
@@ -667,7 +666,7 @@ def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
                 )
                 data[fn_off + rel:fn_off + rel + span] = blob
                 return True, (
-                    f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: zeroed expCp.MaxTokenLimit "
+                    f"[Gate 3B] {func_name}: zeroed expCp.MaxTokenLimit "
                     f"@ {fn_va + rel:#x} (cbz x0 + str wzr,[x0,#0xc])"
                 )
 
@@ -682,17 +681,39 @@ def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
                     wb, wn = struct.unpack_from("<II", body, scan)
                     if (wb & 0xFFFFFC1F) != 0xD63F0000:  # blr xR
                         continue
-                    if wn == 0xD503201F:
-                        return False, f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: already patched"
+                    if wn == 0xD503201F or (wn & 0xFC000000) == 0x14000000:
+                        return False, f"[Gate 3B] {func_name}: already patched"
+                    # tbnz/cbnz (skip-when-false polarity): NOP falls through to return defaultCp
                     if (wn & 0xFFFE001F) == 0x37000000 or (wn & 0x7F00001F) == 0x35000000:
                         data[fn_off + scan + 4:fn_off + scan + 8] = NOP_ARM64
                         return True, (
-                            f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: bypassed HasFlag "
+                            f"[Gate 3B] {func_name}: bypassed HasFlag "
                             f"override @ {fn_va + scan + 4:#x}"
                         )
-        raise PatchError(f"{FUNC_EXP_CHECKPOINT}: arm64 override site not found")
+                    # tbz (imm14) / cbz (imm19) jumping over override to return defaultCp -> unconditional b <target>
+                    if (wn & 0xFFFE001F) == 0x36000000:  # tbz w0, #0, rel14
+                        imm14 = (wn >> 5) & 0x3FFF
+                        if imm14 & 0x2000:
+                            imm14 -= 0x4000
+                        target = fn_va + scan + 4 + imm14 * 4
+                        if 0 < imm14 * 4 and scan + 4 + imm14 * 4 < len(body):
+                            data[fn_off + scan + 4:fn_off + scan + 8] = encode_b(fn_va + scan + 4, target)
+                            return True, (
+                                f"[Gate 3B] {func_name}: bypassed HasFlag "
+                                f"override @ {fn_va + scan + 4:#x} (tbz -> b)"
+                            )
+                    if (wn & 0x7F00001F) == 0x34000000:  # cbz w0/x0, rel19
+                        imm19 = _decode_imm19(wn)
+                        target = fn_va + scan + 4 + imm19 * 4
+                        if 0 < imm19 * 4 and scan + 4 + imm19 * 4 < len(body):
+                            data[fn_off + scan + 4:fn_off + scan + 8] = encode_b(fn_va + scan + 4, target)
+                            return True, (
+                                f"[Gate 3B] {func_name}: bypassed HasFlag "
+                                f"override @ {fn_va + scan + 4:#x} (cbz -> b)"
+                            )
+        return None
 
-    # x86-64: bypass HasFlag(expKey) `test %al,%al ; jne ...` after selectCheckpointExperimentKey
+    # x86-64: bypass HasFlag(expKey) `test %al,%al ; jne/je ...` after selectCheckpointExperimentKey
     if FUNC_SELECT_EXP_KEY not in funcs:
         raise PatchError(f"symbol not found: {FUNC_SELECT_EXP_KEY}")
     sel_va = text_va + funcs[FUNC_SELECT_EXP_KEY][0]
@@ -707,17 +728,42 @@ def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
         if t_idx < 0:
             continue
         j_off = rel + 5 + t_idx + 2
-        if body[j_off:j_off + 2] == b"\x90\x90":
-            return False, f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: already patched"
-        if body[j_off] == 0x75:  # jne rel8
+        if j_off + 2 > len(body):
+            continue
+        if body[j_off:j_off + 2] == b"\x90\x90" or body[j_off] == 0xEB or body[j_off:j_off + 2] == b"\x90\xE9":
+            return False, f"[Gate 3B] {func_name}: already patched"
+        if body[j_off] == 0x75:  # jne rel8 (jumps into override -> NOP)
             data[fn_off + j_off:fn_off + j_off + 2] = b"\x90\x90"
-            return True, (f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: bypassed HasFlag "
+            return True, (f"[Gate 3B] {func_name}: bypassed HasFlag "
                           f"override @ {fn_va + j_off:#x} (2x nop)")
-        if body[j_off:j_off + 2] == b"\x0f\x85":  # jne rel32
+        if body[j_off:j_off + 2] == b"\x0f\x85" and j_off + 6 <= len(body):  # jne rel32
             data[fn_off + j_off:fn_off + j_off + 6] = b"\x90" * 6
-            return True, (f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: bypassed HasFlag "
+            return True, (f"[Gate 3B] {func_name}: bypassed HasFlag "
                           f"override @ {fn_va + j_off:#x} (6x nop)")
-    raise PatchError(f"{FUNC_EXP_CHECKPOINT}: x86-64 override site not found")
+        if body[j_off] == 0x74:  # je rel8 (agy >= 1.5.30: jumps over override to return defaultCp -> jmp rel8)
+            rel8 = struct.unpack_from("<b", body, j_off + 1)[0]
+            if rel8 > 0 and j_off + 2 + rel8 < len(body):
+                data[fn_off + j_off] = 0xEB
+                return True, (f"[Gate 3B] {func_name}: bypassed HasFlag "
+                              f"override @ {fn_va + j_off:#x} (je -> jmp +{rel8:#x})")
+        if body[j_off:j_off + 2] == b"\x0f\x84" and j_off + 6 <= len(body):  # je rel32 -> nop ; jmp rel32
+            rel32 = struct.unpack_from("<i", body, j_off + 2)[0]
+            if rel32 > 0 and j_off + 6 + rel32 < len(body):
+                data[fn_off + j_off:fn_off + j_off + 2] = b"\x90\xE9"
+                return True, (f"[Gate 3B] {func_name}: bypassed HasFlag "
+                              f"override @ {fn_va + j_off:#x} (je -> nop+jmp +{rel32:#x})")
+    return None
+
+
+def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
+    candidates = [name for name in (FUNC_EXP_CHECKPOINT_INNER, FUNC_EXP_CHECKPOINT) if name in funcs]
+    if not candidates:
+        raise PatchError(f"symbol not found: {FUNC_EXP_CHECKPOINT}")
+    for func_name in candidates:
+        res = _patch_gate3b_in_func(data, funcs, func_name, text_va, text_off, arch)
+        if res is not None:
+            return res
+    raise PatchError(f"{candidates[0]}: {arch} override site not found")
 
 
 # --------------------------------------------------------------------------

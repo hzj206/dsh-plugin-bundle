@@ -123,6 +123,8 @@ export class AntigravityRuntime {
     transportRetries = new WeakSet();
     /** Latest real context window ceiling observed from `agy` `gen_metadata` (`f1.9.10.4`) per model id. */
     observedAgyWindows = new Map();
+    /** Models whose `observedAgyWindows` entry was seeded from `session-index.json` (not yet refreshed by a live turn). */
+    persistedAgyWindows = new Set();
     fingerprints = new RunFingerprintCache();
     winCredReadCache = new Map();
     runCmd;
@@ -159,6 +161,7 @@ export class AntigravityRuntime {
         for (const entry of this.sessions.list().sort((a, b) => a.updatedAt - b.updatedAt)) {
             if (entry.model !== undefined && entry.agyContextWindow !== undefined && entry.agyContextWindow > 0) {
                 this.observedAgyWindows.set(entry.model, entry.agyContextWindow);
+                this.persistedAgyWindows.add(entry.model);
             }
         }
         this.catalog = new ModelCatalog(join(this.primaryHome, 'catalog.json'));
@@ -347,20 +350,24 @@ export class AntigravityRuntime {
     agySafeCompactionTokensFor(model) {
         if (model !== undefined && model.startsWith('gpt-oss'))
             return undefined;
+        const preflight = this.primaryPreflight();
+        const declared = model !== undefined && model.length > 0 ? this.contextWindowFor(model) : this.contextWindow();
+        const dsh80 = Math.floor(declared * 0.8);
         const observed = model !== undefined && model.length > 0 ? this.observedAgyWindows.get(model) : undefined;
-        if (observed !== undefined && observed > 0) {
-            const declared = model !== undefined && model.length > 0 ? this.contextWindowFor(model) : this.contextWindow();
-            const dsh80 = Math.floor(declared * 0.8);
+        const isStalePreUnlock = model !== undefined
+            && this.persistedAgyWindows.has(model)
+            && preflight?.unlock.status === 'unlocked'
+            && observed !== undefined
+            && observed < 700_000
+            && declared > 512_000;
+        if (observed !== undefined && observed > 0 && !isStalePreUnlock) {
             // Guard at 76% of the real window `agy` reported in `gen_metadata` (`f1.9.10.4`),
             // strictly below `agy`'s 80% silent `STEP_TYPE_CHECKPOINT`.
             return Math.min(Math.min(740_000, Math.floor(observed * 0.76)), dsh80);
         }
-        const preflight = this.primaryPreflight();
         if (preflight === undefined)
             return undefined;
-        const declared = model !== undefined && model.length > 0 ? this.contextWindowFor(model) : this.contextWindow();
-        const dsh80 = Math.floor(declared * 0.8);
-        // Fall back to preflight unlock state when no `gen_metadata` window has been observed yet.
+        // Fall back to preflight unlock state when no live `gen_metadata` window applies yet.
         const agySafe = preflight.unlock.status === 'unlocked' ? 740_000 : 200_000;
         return Math.min(agySafe, dsh80);
     }
@@ -2847,6 +2854,7 @@ export class AntigravityRuntime {
         for (const step of batch.steps) {
             if (step.cwmMaxTokens !== undefined && step.cwmMaxTokens >= 64_000) {
                 this.observedAgyWindows.set(model, step.cwmMaxTokens);
+                this.persistedAgyWindows.delete(model);
             }
         }
         conv.turn?.stageStepUsage(batch);

@@ -771,4 +771,62 @@ test('v0.6.14: agySafeCompactionTokensFor uses real agy cwmMaxTokens (f1.9.10.4)
   // A restarted runtime loads session-index.json and immediately preserves the 512K observed guard before step 1.
   const h2 = makeHarness({ home, contextWindow: 1_048_576 })
   assert.equal(h2.runtime.agySafeCompactionTokensFor('gemini-4-argon'), Math.floor(512_000 * 0.76))
+
+  // Once the binary is unlocked (1M), a stale pre-unlock 512K persisted entry is superseded by 740K until live gen_metadata reports the unlocked window.
+  const fakePatch = join(home, 'fake-patch.py')
+  writeFileSync(fakePatch, '# stub\n')
+  const h3Home = mkTemp('agy-cwm-unlocked-')
+  writeFileSync(join(h3Home, 'session-index.json'), readFileSync(join(home, 'session-index.json')))
+  const h3Runtime = new AntigravityRuntime({
+    config: {
+      ...Config({ home: h3Home, warmup: false }),
+      provider: 'antigravity',
+      displayName: 'Antigravity',
+      command: fakeAgy,
+      home: h3Home,
+      autoPatch: true,
+      patchScript: fakePatch,
+      contextWindow: 1_048_576,
+      defaultEffort: 'high',
+      visibleModels: [],
+      parkSettleMs: 80,
+      keepAliveMs: 1_000,
+      longDecodeContinuations: 3,
+      degradeAction: 'observe',
+      engineMode: 'bridge',
+      promptCloak: false,
+      realUsageCompaction: true,
+      cliOnlyQuota: true,
+      coldSwitchSettleMs: 0,
+      accounts: [{ id: 'default', displayName: '', home: '', enabled: true, env: {}, contextWindow: 0, system: true, visibleModels: [], priority: 1, weight: 1 }],
+    },
+    platform: 'linux',
+    spawnAcp: (argv, cwd, env) => {
+      const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], {
+        cwd,
+        env: { ...process.env, ...env, FAKE_AGY_PLAN: JSON.stringify([{ gen: { inputTokens: 20_000, cachedReadTokens: 100_000, outputTokens: 200, cwmEstTokens: 120_000, cwmMaxTokens: 900_000 }, text: 'Unlocked OK.' }]) },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      let stderr = ''
+      child.stderr.on('data', d => { stderr += d })
+      const exited = new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal })))
+      return { stdin: child.stdin, stdout: child.stdout, exited, terminate: () => child.kill(), stderrTail: () => stderr }
+    },
+    runCommand: async (argv) => {
+      if (argv.includes('--version')) return { code: 0, stdout: 'fake-agy 1.5.30', stderr: '' }
+      if (argv.includes('--dry-run')) return { code: 0, stdout: '[=] all gates already unlocked; nothing to write\n', stderr: '' }
+      return { code: 0, stdout: '{}', stderr: '' }
+    },
+    readImage: async () => undefined,
+    canReadImages: () => false,
+    onModelsChanged: () => undefined,
+    log: { info: () => undefined, warn: () => undefined },
+  })
+  runtimes.push(h3Runtime)
+  // Trigger preflight via a lightweight turn on another model so gemini-4-argon still only has its stale persisted 512K.
+  const h3Adapter = new AntigravityAdapter(h3Runtime)
+  await collect(h3Adapter.stream({ provider: 'antigravity', model: 'claude-opus-5-5', sessionId: 'S-unlock-probe', messages: [sysMsg('s0', makeDshSystem('claude-opus-5-5')), userMsg('u1', 'hi')] }))
+  assert.equal(h3Runtime.agySafeCompactionTokensFor('gemini-4-argon'), 740_000, 'stale pre-unlock 512K cache must not cap unlocked 1M binary')
+  // Live 900K observation from unlocked agy takes effect cleanly (~684K guard below 720K silent checkpoint).
+  assert.equal(h3Runtime.agySafeCompactionTokensFor('claude-opus-5-5'), Math.floor(900_000 * 0.76))
 })

@@ -90,5 +90,54 @@ class Gate4BX86Test(unittest.TestCase):
         self.assertEqual(patched[5:13], bytes.fromhex("31ff909090909090"))
 
 
+class Gate3BX86Test(unittest.TestCase):
+    def test_agy_1_5_30_inner_helper_je_polarity(self):
+        # Exact call + HasFlag check observed in G:\agy\agy.exe 1.5.30 inside
+        # config.applyCheckpointExperimentOverride:
+        #   call selectCheckpointExperimentKey ; ... ; call rdx ; nop ; test al,al ; je +0x63
+        #   -> patched to jmp +0x63 (0xeb 0x63) skipping override to return defaultCp.
+        sel_off = 0x100
+        fn_off = 0x200
+        call_rel = 0x10
+        disp = sel_off - (fn_off + call_rel + 5)
+        body = bytearray(b"\x90" * 0x100)
+        body[call_rel] = 0xE8
+        body[call_rel + 1:call_rel + 5] = disp.to_bytes(4, "little", signed=True)
+        body[0x30:0x34] = bytes.fromhex("84c07463")
+        data = bytearray(b"\x90" * fn_off + body + b"\x90" * 0x40)
+        funcs = {
+            AP.FUNC_SELECT_EXP_KEY: (sel_off, 0x40),
+            AP.FUNC_EXP_CHECKPOINT_INNER: (fn_off, len(body)),
+            AP.FUNC_EXP_CHECKPOINT: (fn_off + len(body), 0x20),
+        }
+        c1, msg1 = AP.patch_gate3b_exp_checkpoint(data, funcs, 0x140001000, 0, "x86-64")
+        c2, msg2 = AP.patch_gate3b_exp_checkpoint(data, funcs, 0x140001000, 0, "x86-64")
+        self.assertTrue(c1, msg1)
+        self.assertIn(AP.FUNC_EXP_CHECKPOINT_INNER, msg1)
+        self.assertFalse(c2, msg2)
+        self.assertIn("already patched", msg2)
+        self.assertEqual(bytes(data[fn_off + 0x30:fn_off + 0x34]), bytes.fromhex("84c0eb63"))
+
+    def test_classic_outer_jne_polarity_still_matches(self):
+        sel_off = 0x100
+        fn_off = 0x200
+        call_rel = 0x10
+        disp = sel_off - (fn_off + call_rel + 5)
+        body = bytearray(b"\x90" * 0x80)
+        body[call_rel] = 0xE8
+        body[call_rel + 1:call_rel + 5] = disp.to_bytes(4, "little", signed=True)
+        body[0x30:0x34] = bytes.fromhex("84c07520")
+        data = bytearray(b"\x90" * fn_off + body + b"\x90" * 0x40)
+        funcs = {
+            AP.FUNC_SELECT_EXP_KEY: (sel_off, 0x40),
+            AP.FUNC_EXP_CHECKPOINT: (fn_off, len(body)),
+        }
+        c1, msg1 = AP.patch_gate3b_exp_checkpoint(data, funcs, 0x140001000, 0, "x86-64")
+        c2, msg2 = AP.patch_gate3b_exp_checkpoint(data, funcs, 0x140001000, 0, "x86-64")
+        self.assertTrue(c1, msg1)
+        self.assertFalse(c2, msg2)
+        self.assertEqual(bytes(data[fn_off + 0x30:fn_off + 0x34]), bytes.fromhex("84c09090"))
+
+
 if __name__ == "__main__":
     unittest.main()
