@@ -171,33 +171,38 @@ function parseSecondsAndNanos(buf, requirePositiveSeconds) {
     }
     return sawAny ? seconds + nanos / 1_000_000_000 : 0;
 }
-function parseFirstField1Varint(buf) {
-    let found;
+function parseCwmWindowSubmessage(buf) {
+    let est;
+    let max;
     const ok = walkProtoFields(buf, (entry) => {
-        if (entry.wire !== 0 || entry.field !== 1)
+        if (entry.wire !== 0)
             return 'next';
-        found = toNonNegativeCount(entry.value);
-        return 'stop';
+        if (entry.field === 1 && est === undefined)
+            est = toNonNegativeCount(entry.value);
+        else if (entry.field === 4 && max === undefined)
+            max = toNonNegativeCount(entry.value);
+        return est !== undefined && max !== undefined ? 'stop' : 'next';
     });
-    return ok ? found : undefined;
+    return ok ? { ...(est !== undefined ? { est } : {}), ...(max !== undefined ? { max } : {}) } : {};
 }
-function parseChatStartCwmTokens(buf) {
-    let cwm;
+function parseChatStartCwmMetrics(buf) {
+    let metrics = {};
     const ok = walkProtoFields(buf, (entry) => {
         if (entry.wire !== 2 || entry.field !== 10)
             return 'next';
-        const first = parseFirstField1Varint(entry.bytes);
-        if (first === undefined)
+        const parsed = parseCwmWindowSubmessage(entry.bytes);
+        if (parsed.est === undefined && parsed.max === undefined)
             return 'next';
-        cwm = first;
+        metrics = parsed;
         return 'stop';
     });
-    return ok ? cwm : undefined;
+    return ok ? metrics : {};
 }
 function parseGenChatSubmessage(buf) {
     let sawUsage = false;
     let chatModelEnum;
     let cwmEstTokens;
+    let cwmMaxTokens;
     let ttftSeconds = 0;
     let streamSeconds = 0;
     const stats = {
@@ -223,9 +228,11 @@ function parseGenChatSubmessage(buf) {
             sawUsage = true;
         }
         else if (field === 9) {
-            const est = parseChatStartCwmTokens(bytes);
-            if (est !== undefined && est > 0)
-                cwmEstTokens = est;
+            const cwm = parseChatStartCwmMetrics(bytes);
+            if (cwm.est !== undefined && cwm.est > 0)
+                cwmEstTokens = cwm.est;
+            if (cwm.max !== undefined && cwm.max > 0)
+                cwmMaxTokens = cwm.max;
         }
         else if (field === 11) {
             const dur = parseSecondsAndNanos(bytes, false);
@@ -253,6 +260,7 @@ function parseGenChatSubmessage(buf) {
         textOutTokens: stats.textOutTokens,
         ...(modelEnum !== undefined ? { modelEnum } : {}),
         ...(cwmEstTokens !== undefined ? { cwmEstTokens } : {}),
+        ...(cwmMaxTokens !== undefined ? { cwmMaxTokens } : {}),
         ttftSeconds,
         streamSeconds,
         wallSeconds: ttftSeconds + streamSeconds,

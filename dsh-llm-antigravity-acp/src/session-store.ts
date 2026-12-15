@@ -47,6 +47,8 @@ export interface PersistedSessionEntry {
   engineMode?: EngineMode
   promptCloak?: boolean
   sessionCwd?: string
+  model?: string
+  agyContextWindow?: number
   systemHash: string
   leadingSystemText?: string
   lastSystemText?: string
@@ -74,6 +76,11 @@ export class SessionStore {
    */
   get(dshSessionId: string): PersistedSessionEntry | undefined {
     return this.entries.get(dshSessionId)
+  }
+
+  /** All persisted session entries currently loaded in memory. */
+  list(): PersistedSessionEntry[] {
+    return [...this.entries.values()]
   }
 
   /**
@@ -112,6 +119,10 @@ export class SessionStore {
         const engineMode = asEngineMode(rec['engineMode'])
         const promptCloak = typeof rec['promptCloak'] === 'boolean' ? rec['promptCloak'] : undefined
         const sessionCwd = typeof rec['sessionCwd'] === 'string' && rec['sessionCwd'].length > 0 ? rec['sessionCwd'] : undefined
+        const model = typeof rec['model'] === 'string' && rec['model'].length > 0 ? rec['model'] : undefined
+        const agyContextWindow = typeof rec['agyContextWindow'] === 'number' && Number.isFinite(rec['agyContextWindow']) && rec['agyContextWindow'] > 0
+          ? Math.floor(rec['agyContextWindow'])
+          : undefined
         const leadingSystemText = typeof rec['leadingSystemText'] === 'string' ? rec['leadingSystemText'] : undefined
         const lastSystemText = typeof rec['lastSystemText'] === 'string' ? rec['lastSystemText'] : undefined
         const pendingNextPromptText = Array.isArray(rec['pendingNextPromptText'])
@@ -123,6 +134,8 @@ export class SessionStore {
           ...(engineMode !== undefined ? { engineMode } : {}),
           ...(promptCloak !== undefined ? { promptCloak } : {}),
           ...(sessionCwd !== undefined ? { sessionCwd } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(agyContextWindow !== undefined ? { agyContextWindow } : {}),
           systemHash: rec['systemHash'],
           ...(leadingSystemText !== undefined ? { leadingSystemText } : {}),
           ...(lastSystemText !== undefined ? { lastSystemText } : {}),

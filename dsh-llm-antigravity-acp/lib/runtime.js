@@ -121,6 +121,8 @@ export class AntigravityRuntime {
     turnBudgets = new WeakMap();
     /** Turns created to recover a warm ACP session after a transient upstream network blip (at most one retry without progress). */
     transportRetries = new WeakSet();
+    /** Latest real context window ceiling observed from `agy` `gen_metadata` (`f1.9.10.4`) per model id. */
+    observedAgyWindows = new Map();
     fingerprints = new RunFingerprintCache();
     winCredReadCache = new Map();
     runCmd;
@@ -154,6 +156,11 @@ export class AntigravityRuntime {
                 this.sessionAccountPins.delete(sid);
         }
         this.sessions = new SessionStore(join(this.primaryHome, 'session-index.json'));
+        for (const entry of this.sessions.list().sort((a, b) => a.updatedAt - b.updatedAt)) {
+            if (entry.model !== undefined && entry.agyContextWindow !== undefined && entry.agyContextWindow > 0) {
+                this.observedAgyWindows.set(entry.model, entry.agyContextWindow);
+            }
+        }
         this.catalog = new ModelCatalog(join(this.primaryHome, 'catalog.json'));
         this.catalog.applyVisibility(this.providerVisible());
         this.bridge = new McpBridge({
@@ -256,12 +263,15 @@ export class AntigravityRuntime {
             || conv.resumeTransportKey !== undefined) {
             return;
         }
+        const observedWindow = conv.model !== undefined ? this.observedAgyWindows.get(conv.model) : undefined;
         this.sessions.save(conv.dshSessionId, {
             acpSessionId: conv.sessionId,
             accountId: conv.accountId,
             engineMode: conv.engineMode ?? this.engineMode(),
             promptCloak: conv.promptCloak ?? (conv.engineMode === 'native' ? false : true),
             ...(conv.sessionCwd !== undefined ? { sessionCwd: conv.sessionCwd } : {}),
+            ...(conv.model !== undefined ? { model: conv.model } : {}),
+            ...(observedWindow !== undefined && observedWindow > 0 ? { agyContextWindow: observedWindow } : {}),
             systemHash: conv.systemHash,
             ...(conv.leadingSystemText !== undefined ? { leadingSystemText: conv.leadingSystemText } : {}),
             ...(conv.lastSystemText !== undefined ? { lastSystemText: conv.lastSystemText } : {}),
@@ -337,13 +347,20 @@ export class AntigravityRuntime {
     agySafeCompactionTokensFor(model) {
         if (model !== undefined && model.startsWith('gpt-oss'))
             return undefined;
+        const observed = model !== undefined && model.length > 0 ? this.observedAgyWindows.get(model) : undefined;
+        if (observed !== undefined && observed > 0) {
+            const declared = model !== undefined && model.length > 0 ? this.contextWindowFor(model) : this.contextWindow();
+            const dsh80 = Math.floor(declared * 0.8);
+            // Guard at 76% of the real window `agy` reported in `gen_metadata` (`f1.9.10.4`),
+            // strictly below `agy`'s 80% silent `STEP_TYPE_CHECKPOINT`.
+            return Math.min(Math.min(740_000, Math.floor(observed * 0.76)), dsh80);
+        }
         const preflight = this.primaryPreflight();
         if (preflight === undefined)
             return undefined;
         const declared = model !== undefined && model.length > 0 ? this.contextWindowFor(model) : this.contextWindow();
         const dsh80 = Math.floor(declared * 0.8);
-        // Unlocked `agy` silently checkpoints at 80% of 983,040 = 786,432; guard at 740,000 (~46K headroom).
-        // Locked `agy` silently checkpoints at 80% of 256,000 = 204,800; guard at 200,000.
+        // Fall back to preflight unlock state when no `gen_metadata` window has been observed yet.
         const agySafe = preflight.unlock.status === 'unlocked' ? 740_000 : 200_000;
         return Math.min(agySafe, dsh80);
     }
@@ -2827,6 +2844,11 @@ export class AntigravityRuntime {
         conv.genMetaCursor = batch.maxIdx;
         if (batch.calls === 0)
             return undefined;
+        for (const step of batch.steps) {
+            if (step.cwmMaxTokens !== undefined && step.cwmMaxTokens >= 64_000) {
+                this.observedAgyWindows.set(model, step.cwmMaxTokens);
+            }
+        }
         conv.turn?.stageStepUsage(batch);
         return conv.health.observeGenBatchHealth(model, effort, batch, options.isToolStep, options.isInterceptable ?? options.isToolStep);
     }

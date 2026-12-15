@@ -745,3 +745,30 @@ test('Patch B+: overflow replay pins compact-checkpoint, up to 6 recent human me
   assert.ok(fullText.includes('STEP_10_HEAD'), 'two-tier tool compaction must keep far more earlier tool steps inside 160 KB')
   assert.ok(!fullText.includes('STEP_10_TAIL'), 'older bulky tool output must be head-compacted')
 })
+
+test('v0.6.14: agySafeCompactionTokensFor uses real agy cwmMaxTokens (f1.9.10.4) instead of hardcoded 200K and persists across restarts', async () => {
+  const home = mkTemp('agy-cwm-max-')
+  const plan = [
+    {
+      gen: { inputTokens: 12_000, cachedReadTokens: 185_000, outputTokens: 800, cwmEstTokens: 205_000, cwmMaxTokens: 512_000 },
+      thought: 'Analyzing files',
+      text: 'Done with step 1.',
+    },
+  ]
+  const h1 = makeHarness({
+    home,
+    contextWindow: 1_048_576,
+    env: { FAKE_AGY_PLAN: JSON.stringify(plan) },
+  })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-cwm-max-512k' }
+  await collect(h1.adapter.stream({ ...base, messages: [sysMsg('s0', makeDshSystem('gemini-4-argon')), userMsg('u1', 'Audit module')] }))
+
+  // After observing cwmMaxTokens=512000 from gen_metadata, safe compaction ceiling rises from 200K to floor(512000 * 0.76) = 389120.
+  assert.equal(h1.runtime.agySafeCompactionTokensFor('gemini-4-argon'), Math.floor(512_000 * 0.76))
+  // Unobserved model still falls back conservatively to 200K until observed.
+  assert.equal(h1.runtime.agySafeCompactionTokensFor('claude-opus-5-5'), 200_000)
+
+  // A restarted runtime loads session-index.json and immediately preserves the 512K observed guard before step 1.
+  const h2 = makeHarness({ home, contextWindow: 1_048_576 })
+  assert.equal(h2.runtime.agySafeCompactionTokensFor('gemini-4-argon'), Math.floor(512_000 * 0.76))
+})

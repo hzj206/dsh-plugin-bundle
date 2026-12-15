@@ -152,8 +152,11 @@ function writeGenMetadataRow(sessionId, idx, meta) {
   const chat = [
     ...encodeVarint((3n << 3n) | 0n), ...encodeVarint(meta.modelEnum ?? 1417),
     ...encodeLen(4, usage),
-    ...(meta.cwmEstTokens !== undefined
-      ? encodeLen(9, encodeLen(10, [...encodeVarint((1n << 3n) | 0n), ...encodeVarint(meta.cwmEstTokens)]))
+    ...(meta.cwmEstTokens !== undefined || meta.cwmMaxTokens !== undefined
+      ? encodeLen(9, encodeLen(10, [
+          ...(meta.cwmEstTokens !== undefined ? [...encodeVarint((1n << 3n) | 0n), ...encodeVarint(meta.cwmEstTokens)] : []),
+          ...(meta.cwmMaxTokens !== undefined ? [...encodeVarint((4n << 3n) | 0n), ...encodeVarint(meta.cwmMaxTokens)] : []),
+        ]))
       : []),
     ...encodeLen(11, encodeDuration(meta.ttftSeconds ?? 8)),
     ...encodeLen(12, encodeDuration(meta.streamSeconds ?? 2)),

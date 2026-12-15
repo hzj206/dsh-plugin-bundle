@@ -85,6 +85,8 @@ export interface GenUsageBatch extends StepUsageSample {
 export interface DecodedGenMetadataRecord extends DecodedStepRecord {
   /** Pre-send local context token estimate (`f1.9.10.1`). */
   cwmEstTokens?: number
+  /** Active context window ceiling reported by `agy` (`f1.9.10.4`), e.g. `512000` or `900000`. */
+  cwmMaxTokens?: number
 }
 
 /** Batch of `gen_metadata` rows read after a cursor. */
@@ -309,32 +311,35 @@ function parseSecondsAndNanos(buf: Uint8Array, requirePositiveSeconds: boolean):
   return sawAny ? seconds + nanos / 1_000_000_000 : 0
 }
 
-function parseFirstField1Varint(buf: Uint8Array): number | undefined {
-  let found: number | undefined
+function parseCwmWindowSubmessage(buf: Uint8Array): { est?: number; max?: number } {
+  let est: number | undefined
+  let max: number | undefined
   const ok = walkProtoFields(buf, (entry) => {
-    if (entry.wire !== 0 || entry.field !== 1) return 'next'
-    found = toNonNegativeCount(entry.value)
-    return 'stop'
+    if (entry.wire !== 0) return 'next'
+    if (entry.field === 1 && est === undefined) est = toNonNegativeCount(entry.value)
+    else if (entry.field === 4 && max === undefined) max = toNonNegativeCount(entry.value)
+    return est !== undefined && max !== undefined ? 'stop' : 'next'
   })
-  return ok ? found : undefined
+  return ok ? { ...(est !== undefined ? { est } : {}), ...(max !== undefined ? { max } : {}) } : {}
 }
 
-function parseChatStartCwmTokens(buf: Uint8Array): number | undefined {
-  let cwm: number | undefined
+function parseChatStartCwmMetrics(buf: Uint8Array): { est?: number; max?: number } {
+  let metrics: { est?: number; max?: number } = {}
   const ok = walkProtoFields(buf, (entry) => {
     if (entry.wire !== 2 || entry.field !== 10) return 'next'
-    const first = parseFirstField1Varint(entry.bytes)
-    if (first === undefined) return 'next'
-    cwm = first
+    const parsed = parseCwmWindowSubmessage(entry.bytes)
+    if (parsed.est === undefined && parsed.max === undefined) return 'next'
+    metrics = parsed
     return 'stop'
   })
-  return ok ? cwm : undefined
+  return ok ? metrics : {}
 }
 
 function parseGenChatSubmessage(buf: Uint8Array): Omit<DecodedGenMetadataRecord, 'idx'> | undefined {
   let sawUsage = false
   let chatModelEnum: number | undefined
   let cwmEstTokens: number | undefined
+  let cwmMaxTokens: number | undefined
   let ttftSeconds = 0
   let streamSeconds = 0
   const stats: InternalUsageDecode = {
@@ -356,8 +361,9 @@ function parseGenChatSubmessage(buf: Uint8Array): Omit<DecodedGenMetadataRecord,
       if (!parseModelUsageSubmessage(bytes, stats)) return 'invalid'
       sawUsage = true
     } else if (field === 9) {
-      const est = parseChatStartCwmTokens(bytes)
-      if (est !== undefined && est > 0) cwmEstTokens = est
+      const cwm = parseChatStartCwmMetrics(bytes)
+      if (cwm.est !== undefined && cwm.est > 0) cwmEstTokens = cwm.est
+      if (cwm.max !== undefined && cwm.max > 0) cwmMaxTokens = cwm.max
     } else if (field === 11) {
       const dur = parseSecondsAndNanos(bytes, false)
       if (dur !== undefined) ttftSeconds = dur
@@ -379,6 +385,7 @@ function parseGenChatSubmessage(buf: Uint8Array): Omit<DecodedGenMetadataRecord,
     textOutTokens: stats.textOutTokens,
     ...(modelEnum !== undefined ? { modelEnum } : {}),
     ...(cwmEstTokens !== undefined ? { cwmEstTokens } : {}),
+    ...(cwmMaxTokens !== undefined ? { cwmMaxTokens } : {}),
     ttftSeconds,
     streamSeconds,
     wallSeconds: ttftSeconds + streamSeconds,
