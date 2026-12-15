@@ -58,24 +58,35 @@ export interface JsonRpcRequestOptions {
   timeoutMs?: number | undefined
 }
 
+/** Maximum buffered incomplete JSON-RPC frame size (64 MiB) before closing the peer to prevent OOM. */
+const MAX_JSONRPC_BUFFER_BYTES = 64 * 1024 * 1024
+
 /** Bidirectional newline-delimited JSON-RPC 2.0 endpoint. */
 export class JsonRpcPeer {
   private nextId = 1
   private readonly pending = new Map<number, PendingRequest>()
   private buffer = ''
   private closed: Error | undefined
+  private readonly onInputData: (chunk: string) => void
+  private readonly onInputEnd: () => void
+  private readonly onInputError: (error: Error) => void
+  private readonly onOutputError: (error: Error) => void
 
   /**
    * @param input - stream carrying frames from the remote peer.
    * @param output - stream carrying frames to the remote peer.
    * @param handlers - incoming message handlers.
    */
-  constructor(input: Readable, private readonly output: Writable, private readonly handlers: JsonRpcHandlers) {
+  constructor(private readonly input: Readable, private readonly output: Writable, private readonly handlers: JsonRpcHandlers) {
+    this.onInputData = (chunk: string) => this.onData(chunk)
+    this.onInputEnd = () => this.close(new JsonRpcClosedError('ACP stream ended'))
+    this.onInputError = (error: Error) => this.close(error)
+    this.onOutputError = (error: Error) => this.close(error)
     input.setEncoding('utf8')
-    input.on('data', (chunk: string) => this.onData(chunk))
-    input.on('end', () => this.close(new JsonRpcClosedError('ACP stream ended')))
-    input.on('error', (error: Error) => this.close(error))
-    output.on('error', (error: Error) => this.close(error))
+    input.on('data', this.onInputData)
+    input.on('end', this.onInputEnd)
+    input.on('error', this.onInputError)
+    output.on('error', this.onOutputError)
   }
 
   /** Whether the transport has closed. */
@@ -138,6 +149,14 @@ export class JsonRpcPeer {
   close(error: Error): void {
     if (this.closed !== undefined) return
     this.closed = error
+    this.buffer = ''
+    this.input.off('data', this.onInputData)
+    this.input.off('end', this.onInputEnd)
+    this.input.off('error', this.onInputError)
+    // Keep a no-op error listener on `output` so asynchronous EPIPE errors from
+    // buffered writes to an already-exited child process never crash the host.
+    this.output.off('error', this.onOutputError)
+    this.output.on('error', () => undefined)
     for (const [id, pending] of this.pending) {
       this.pending.delete(id)
       pending.reject(new JsonRpcClosedError(`${pending.method}: ${error.message}`))
@@ -146,6 +165,7 @@ export class JsonRpcPeer {
   }
 
   private write(message: unknown): void {
+    if (this.closed !== undefined) return
     try {
       this.output.write(`${JSON.stringify(message)}\n`)
     } catch (error) {
@@ -154,13 +174,23 @@ export class JsonRpcPeer {
   }
 
   private onData(chunk: string): void {
+    if (this.closed !== undefined) return
+    const prevLen = this.buffer.length
     this.buffer += chunk
-    let newline = this.buffer.indexOf('\n')
+    let start = 0
+    let newline = this.buffer.indexOf('\n', prevLen)
     while (newline >= 0) {
-      const line = this.buffer.slice(0, newline).trim()
-      this.buffer = this.buffer.slice(newline + 1)
+      const line = this.buffer.slice(start, newline).trim()
+      start = newline + 1
       if (line.length > 0) this.onLine(line)
-      newline = this.buffer.indexOf('\n')
+      if (this.closed !== undefined) return
+      newline = this.buffer.indexOf('\n', start)
+    }
+    if (start > 0) {
+      this.buffer = this.buffer.slice(start)
+    }
+    if (this.buffer.length > MAX_JSONRPC_BUFFER_BYTES) {
+      this.close(new JsonRpcClosedError(`ACP frame exceeded ${MAX_JSONRPC_BUFFER_BYTES} byte limit`))
     }
   }
 
@@ -185,8 +215,8 @@ export class JsonRpcPeer {
       const pending = this.pending.get(id)
       if (pending === undefined) return
       this.pending.delete(id)
-      if (message.error !== undefined) {
-        const rpc = message.error as JsonRpcErrorObject
+      if (message.error !== undefined && message.error !== null) {
+        const rpc = typeof message.error === 'object' ? message.error as Partial<JsonRpcErrorObject> : {}
         pending.reject(new JsonRpcRemoteError(pending.method, {
           code: typeof rpc.code === 'number' ? rpc.code : -32603,
           message: typeof rpc.message === 'string' ? rpc.message : 'unknown error',

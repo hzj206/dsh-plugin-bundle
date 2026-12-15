@@ -18,7 +18,7 @@
  * @module dsh-llm-antigravity-acp/cloudcode
  */
 import { randomBytes } from 'node:crypto';
-import { unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULT_TOS_APPEAL_URL } from './account-health.js';
@@ -168,9 +168,14 @@ export function createCloudCodeTransport(run, parentEnv = process.env) {
                 ? (env ?? {})
                 : envWithProxy((env ?? {}), hostProxy);
             // Pass Authorization headers and OAuth refresh_token request bodies via an
-            // ephemeral 0600 `-K` config file rather than CLI argv so secrets are never
-            // visible in process listings (`ps` / `Get-CimInstance Win32_Process`).
-            const cfgPath = join(tmpdir(), `dsh-agy-curl-${process.pid}-${randomBytes(8).toString('hex')}.cfg`);
+            // ephemeral 0600 `-K` config file inside a private 0700 directory rather
+            // than CLI argv so secrets are never visible in process listings or shared /tmp.
+            const cfgDir = mkdtempSync(join(tmpdir(), 'dsh-agy-curl-'));
+            try {
+                chmodSync(cfgDir, 0o700);
+            }
+            catch { /* advisory on Windows */ }
+            const cfgPath = join(cfgDir, `${process.pid}-${randomBytes(8).toString('hex')}.cfg`);
             const cfgLines = [];
             for (const [key, value] of Object.entries(headers)) {
                 const cleanKey = key.replace(/[\r\n]/g, '');
@@ -198,7 +203,7 @@ export function createCloudCodeTransport(run, parentEnv = process.env) {
             }
             finally {
                 try {
-                    unlinkSync(cfgPath);
+                    rmSync(cfgDir, { recursive: true, force: true });
                 }
                 catch { /* best-effort temp cleanup */ }
             }
@@ -248,10 +253,12 @@ async function refreshAccessToken(refreshToken, transport, env) {
             }
             else if (res.status === 0 || res.status >= 500) {
                 lastNetworkError = `HTTP ${String(res.status)}`;
+                break;
             }
         }
         catch (error) {
             lastNetworkError = error instanceof Error ? error.message : String(error);
+            break;
         }
     }
     return {
@@ -413,7 +420,12 @@ function isGroupThirdParty(group) {
  * @returns true when Argon is usable on this account.
  */
 export function checkArgonEligibility(summaryGroups, rawModels, tier) {
-    const hasExplicitDisabled = rawModels.some(m => /argon/i.test(m.id) && m.disabled);
+    const hasExplicitDisabled = rawModels.some((m) => {
+        if (!m.disabled || !/argon/i.test(m.id))
+            return false;
+        const base = m.id.replace(/-disabled$|_disabled$/i, '');
+        return isCompliantAgentModel(base);
+    });
     if (hasExplicitDisabled)
         return false;
     if (tier === 'ULTRA' || tier === 'ENTERPRISE') {
@@ -453,9 +465,9 @@ function isCompliantAgentModel(id) {
     }
     return true;
 }
-const EFFORT_VARIANT_SUFFIX = /^(.+)-(xhigh|low|medium|high)$/;
+const EFFORT_VARIANT_SUFFIX = /^(.+)-(xhigh|low|medium|high|max)$/;
 function stripEffortLabel(displayName) {
-    return displayName.replace(/\s*\((XHigh|Low|Medium|High)\)\s*$/i, '').trim();
+    return displayName.replace(/\s*\((XHigh|Low|Medium|High|Max)\)\s*$/i, '').trim();
 }
 const DEFAULT_FAMILY_DISPLAY_NAMES = {
     'gemini-4-carbon': 'Gemini 4 Carbon',
@@ -505,7 +517,7 @@ export function deriveAccountModels(body, summaryGroups, tier) {
         byId.set(id, entry);
         if (disabled) {
             const baseDisabled = id.replace(/-disabled$|_disabled$/i, '');
-            if (baseDisabled.length > 0)
+            if (baseDisabled.length > 0 && isCompliantAgentModel(baseDisabled))
                 disabledSet.add(baseDisabled);
         }
     }
@@ -985,9 +997,11 @@ export async function inspectCloudCodeAccount(options) {
     const transport = options.transport ?? createCloudCodeTransport(options.runCommand);
     let accessToken = cred.accessToken;
     let lastRefreshOutcome;
+    let refreshedInCall = false;
     const needsRefresh = accessToken.length === 0
         || (cred.expiryMs !== undefined && cred.expiryMs <= Date.now() + TOKEN_REFRESH_SKEW_MS);
     if (needsRefresh && cred.refreshToken !== undefined) {
+        refreshedInCall = true;
         lastRefreshOutcome = await refreshAccessToken(cred.refreshToken, transport, options.env);
         if (lastRefreshOutcome.token !== undefined) {
             accessToken = lastRefreshOutcome.token.accessToken;
@@ -997,8 +1011,9 @@ export async function inspectCloudCodeAccount(options) {
     if (accessToken.length === 0)
         return undefined;
     let loadRes = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, unhealthyHosts, options.env, options.platform);
-    // Retry once on 401 if a refresh token is available.
-    if (loadRes.status === 401 && cred.refreshToken !== undefined) {
+    // Retry once on 401 if a refresh token is available and we haven't already refreshed in this call.
+    if (loadRes.status === 401 && !refreshedInCall && cred.refreshToken !== undefined) {
+        refreshedInCall = true;
         lastRefreshOutcome = await refreshAccessToken(cred.refreshToken, transport, options.env);
         if (lastRefreshOutcome.token !== undefined) {
             accessToken = lastRefreshOutcome.token.accessToken;
@@ -1022,7 +1037,7 @@ export async function inspectCloudCodeAccount(options) {
     }
     const tierInfo = loadRes.status >= 200 && loadRes.status < 300
         ? parseLoadCodeAssist(loadRes.body)
-        : { subscriptionTier: 'FREE' };
+        : {};
     const projectPayload = tierInfo.projectId !== undefined
         ? { project: tierInfo.projectId }
         : {};
@@ -1064,7 +1079,7 @@ export async function inspectCloudCodeAccount(options) {
     return {
         ...(cred.email !== undefined ? { email: cred.email } : {}),
         ...(tierInfo.projectId !== undefined ? { projectId: tierInfo.projectId } : {}),
-        subscriptionTier: tierInfo.subscriptionTier,
+        ...(tierInfo.subscriptionTier !== undefined ? { subscriptionTier: tierInfo.subscriptionTier } : {}),
         ...(tierInfo.subscriptionName !== undefined ? { subscriptionName: tierInfo.subscriptionName } : {}),
         groups: normalized.groups,
         models: derived.models,

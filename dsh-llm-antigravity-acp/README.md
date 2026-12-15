@@ -2,7 +2,8 @@
 
 > **Fork 增强维护版**（基于 [lili-luo/dsh-plugin-bundle](https://github.com/lili-luo/dsh-plugin-bundle) 持续维护，遵循原仓库 MIT 协议）
 > - **DSH 安装源**：`github:hzj206/dsh-plugin-bundle#main&path:/dsh-llm-antigravity-acp`
-> - **相比上游 `0.4.0`（已同步至 `e3314b6` / `89e00f5`）已合入的核心增强（截至 `0.6.15`）**：
+> - **相比上游 `0.4.0`（已同步至 `e3314b6` / `89e00f5`）已合入的核心增强（截至 `0.6.16`）**：
+>   - **全面代码审查与稳定性 / 性能 / 安全加固（`0.6.16`）**：修复降级重答（`reanswer`）丢失上下文与活动回合、`agy` 进程崩溃/空闲清理竞态、多账号观测窗口串用、`JsonRpcPeer` 解析 `"error": null` 异常与缓冲 O(N²) 拼接、`McpBridge` 已毁流写入、`cloakProse` 破坏 Windows 路径与 `agy-patch.py` arm64/PE 边界缺陷；优化每步 SQLite 单次打开与 O(1) 用量对账、消除并发工具调用门控 45ms 轮询与竞态、`UsageDashboard` KPI 局部动画重绘与 `QuotaPill` / `ModelSelectionBlock` 状态同步；加固多账号凭据隔离、防 `loadCodeAssist` 5xx 伪造 `FREE` 降级、防 `symlink + ..` 沙箱路径逃逸、`account.env` 白名单、外链 `https:` 校验与敏感信息脱敏
 >   - **`agy 1.5.30` 真 1M 解锁与自适应压缩保护（`0.6.14`–`0.6.15`）**：适配 `agy 1.5.30` 重构后的 Gate 3B（`config.applyCheckpointExperimentOverride` `je → jmp` 分支极性），恢复全 6 门 1M 上下文与 2.2 MB 回放解锁；同时从 `gen_metadata`（`f1.9.10.4`）动态读取 `agy` 实际分配的窗口上限并随 `session-index.json` 持久化（解锁后自动作废旧锁态 512K 缓存），按真实窗口的 76% 设防静默压缩保护线（`512K → ~389K`、`900K → ~684K`、`1M → 740K`），彻底避免 19% 过早压缩与解锁切换后的陈旧读数残留
 >   - **长会话瞬断保活与高信噪比 160 KB 锚定回放（`0.6.12`–`0.6.13`）**：多步工具调用中途遇到上游瞬时网络断流（`TRANSPORT`）或同账号瞬时限流（`RATE_LIMIT`）且 `agy` 进程健康时，保留原热 ACP 会话就地续跑一次，并引导模型拆分超大单次写入以避免长流断联，同时在思考流中标出 `agy` 内部断流重试边界（避免多轮断流思考拼接成“卡死循环”假象）；在切号或必须走 160 KB 冷回放时，优先锚定保留最新 DSH 压缩检查点（`compact-checkpoint`）、最近最多 6 条完整用户指令与 2 条实质性助手结论，溢出时去重过期后台快照并启用两级工具输出头部降噪，尽可能保活当前完整工作上下文
 >   - **上游安全与生命周期精粹合入**：合入 `McpBridge` 回环畸形 URL 400 防护、子代理独立 45s 回收与空闲进程 3 分钟回收（含低内存自适应回收）、`RunFingerprintCache` 按二进制 `(mtime, size)` 自动失效、5 档思考强度（含 Claude 5.5 `max`）、历史转录重放保留最近图片（最多 8 张 / 12MB）、`bridge` 模式「提示词混淆」可开关与 `native` 模式纯净启动、双信号互证降智指纹 + `fastDecodeWallTps` 按家族可调阈值、插件矢量图标 `icon.svg`、以及 `agy-patch.py` 适配 `agy 1.5.21` 1-hop `AutoCompactOverride` 检测

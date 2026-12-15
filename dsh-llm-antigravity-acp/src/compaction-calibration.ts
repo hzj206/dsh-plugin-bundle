@@ -127,6 +127,7 @@ export interface SessionEventLike {
 
 /** Minimal DSH session interface read during calibration. */
 export interface SessionLike {
+  readonly id?: string
   readonly seq?: number
   eventAt?(seq: number): SessionEventLike | undefined
   requestHeader?(): RequestHeaderLike | undefined
@@ -149,7 +150,7 @@ export interface CompactionCalibrationOptions {
    * live unpruned `agy` usage reaches this ceiling, DSH compaction pressure is
    * raised so visible `compaction/summary` triggers before `agy` silently compacts.
    */
-  agySafeCompactionTokens?(model: string | undefined): number | undefined
+  agySafeCompactionTokens?(model: string | undefined, sessionId?: string): number | undefined
   /** Declared model context window used to compute DSH's 80% compaction threshold. */
   contextWindowFor?(model: string | undefined): number | undefined
 }
@@ -387,7 +388,7 @@ export function calibrateTokenMeterMeasurement(
     // to DSH's 80% compaction threshold so visible `compaction/summary` runs first.
     const toolsGrowth = estimateToolsGrowthTokens(sessionHeader, requestHeader)
     const agyLiveUsage = usageTotal + postAnchorTokens + toolsGrowth
-    const safeLimit = options.agySafeCompactionTokens?.(targetModel)
+    const safeLimit = options.agySafeCompactionTokens?.(targetModel, typeof session.id === 'string' ? session.id : undefined)
     if (safeLimit !== undefined && Number.isFinite(safeLimit) && safeLimit > 0 && agyLiveUsage >= safeLimit) {
       const declaredWindow = options.contextWindowFor?.(targetModel)
       const dshThreshold = declaredWindow !== undefined && Number.isFinite(declaredWindow) && declaredWindow > 0
@@ -445,7 +446,7 @@ export function calibrateTokenMeterMeasurement(
     if (skippedUnbilledSeqs.size > 0) {
       // Unbilled sibling tool-call steps + subsequent tool results keep full 1.0x
       // heuristic weight; any pre-anchor tool-result pruning is credited conservatively.
-      delta = postAnchorTokens - Math.round(prunedBeforeAnchor * ratio) + estimateToolsGrowthTokens(sessionHeader, requestHeader)
+      delta = postAnchorTokens - Math.round(prunedBeforeAnchor * ratio) + toolsGrowth
     } else if (raw.surfaceDeltaTokens < 0) {
       // Tool-result pruning or image offload shrunk the surface: credit the
       // savings conservatively using the observed real/heuristic ratio.
@@ -457,7 +458,7 @@ export function calibrateTokenMeterMeasurement(
     } else {
       // Header repriced on the same model (e.g. reasoningEffort or tools
       // updated) or zero new nodes since anchor.
-      delta = postAnchorTokens + estimateToolsGrowthTokens(sessionHeader, requestHeader)
+      delta = postAnchorTokens + toolsGrowth
     }
 
     const calibratedTotal = Math.max(0, Math.min(raw.totalTokens, usageTotal + delta))

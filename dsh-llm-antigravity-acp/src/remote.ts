@@ -202,10 +202,27 @@ function parseSnapshotRequest(value: unknown): SnapshotAccountRequest | undefine
   return displayName !== undefined ? { displayName } : {}
 }
 
+const MAX_IMPORT_CREDENTIAL_BYTES = 1_048_576
+const MAX_ACCOUNTS_CONFIGURED = 100
+const ALLOWED_ACCOUNT_ENV_KEYS = new Set([
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS',
+  'GRPC_DEFAULT_SSL_ROOTS_FILE_PATH',
+  'TZ',
+  'LANG',
+  'LC_ALL',
+  'NO_COLOR',
+])
+
 function parseImportCredentialRequest(value: unknown): ImportCredentialRequest {
   const record = parseAccountRequest(value, 'importCredential request')
   const content = record.content
-  if (typeof content !== 'string' || content.trim().length === 0) {
+  if (typeof content !== 'string' || content.trim().length === 0 || Buffer.byteLength(content, 'utf8') > MAX_IMPORT_CREDENTIAL_BYTES) {
     throw new TypeError('Invalid antigravity importCredential request.content')
   }
   const displayName = record.displayName
@@ -236,7 +253,7 @@ function parseAccountProfile(value: unknown, index: number): AccountProfile {
   const displayName = record.displayName === undefined ? '' : record.displayName
   if (typeof displayName !== 'string') throw new TypeError(`${label}.displayName`)
   const home = record.home === undefined ? '' : record.home
-  if (typeof home !== 'string') throw new TypeError(`${label}.home`)
+  if (typeof home !== 'string' || home.length > 1024 || /[\u0000-\u001f\u007f]/.test(home)) throw new TypeError(`${label}.home`)
   const enabled = record.enabled === undefined ? true : record.enabled
   if (typeof enabled !== 'boolean') throw new TypeError(`${label}.enabled`)
   const contextWindow = record.contextWindow === undefined ? 0 : record.contextWindow
@@ -256,9 +273,21 @@ function parseAccountProfile(value: unknown, index: number): AccountProfile {
   }
   const env = record.env === undefined ? {} : record.env
   if (env === null || typeof env !== 'object' || Array.isArray(env)) throw new TypeError(`${label}.env`)
-  const vars: Record<string, string> = {}
-  for (const [envName, entry] of Object.entries(env as Record<string, unknown>)) {
-    if (typeof entry !== 'string') throw new TypeError(`${label}.env.${envName}`)
+  const envEntries = Object.entries(env as Record<string, unknown>)
+  if (envEntries.length > 32) throw new TypeError(`${label}.env`)
+  const vars: Record<string, string> = Object.create(null) as Record<string, string>
+  for (const [envName, entry] of envEntries) {
+    if (
+      envName === '__proto__'
+      || envName === 'constructor'
+      || envName === 'prototype'
+      || !ALLOWED_ACCOUNT_ENV_KEYS.has(envName.toUpperCase())
+    ) {
+      throw new TypeError(`${label}.env.${envName}`)
+    }
+    if (typeof entry !== 'string' || entry.length > 2048 || /[\u0000-\u001f\u007f]/.test(entry)) {
+      throw new TypeError(`${label}.env.${envName}`)
+    }
     vars[envName] = entry
   }
   return {
@@ -327,7 +356,9 @@ export function parseConfigureRequest(value: unknown): LiveOverrides {
     }
   }
   if (record.accounts !== undefined) {
-    if (!Array.isArray(record.accounts)) throw new TypeError('Invalid antigravity configure request.accounts')
+    if (!Array.isArray(record.accounts) || record.accounts.length > MAX_ACCOUNTS_CONFIGURED) {
+      throw new TypeError('Invalid antigravity configure request.accounts')
+    }
     out.accounts = record.accounts.map((entry: unknown, index: number) => parseAccountProfile(entry, index))
   }
   if (record.contextWindow !== undefined) {

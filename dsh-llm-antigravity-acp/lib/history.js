@@ -94,7 +94,7 @@ function stripSystemReminderEnvelope(raw) {
 /** Zero-width space that breaks an exact upstream string match without changing the visible word. */
 const ZWSP = '\u200b';
 /** Spans whose bytes must reach the model unchanged: code, tags, URLs, paths, and tool identifiers. */
-const PROTECTED_SPAN = /```[\s\S]*?```|`[^`\n]*`|<\/?[A-Za-z][^>\n]*>|\[reanswer:[^\]]+\]|https?:\/\/[^\s<>)]+|(?:^|[\s"'=(])(?:~\/|\.\.?\/|\/)[^\s"'<>)]+|\\(?:[A-Za-z]:)?\\[^\s"'<>)]+/g;
+const PROTECTED_SPAN = /```[\s\S]*?```|`[^`\n]*`|<\/?[A-Za-z][^>\n]*>|\[reanswer:[^\]]+\]|https?:\/\/[^\s<>)]+|(?:^|[\s"'=(])(?:~\/|\.\.?\/|\/)[^\s"'<>)]+|(?:[A-Za-z]:\\|\\\\)[^\s"'<>)]+/g;
 /**
  * Insert a zero-width space after the third letter of each unprotected English word of length 5 or more.
  * Tool names, code spans, tags, URLs, and paths stay intact.
@@ -875,19 +875,28 @@ function selectPinnedAnchors(history, budget, cloak) {
     return pinned;
 }
 function historyTranscript(history, budget, cloak = false, input = []) {
+    const renderedCache = new Map();
+    const renderIndexed = (index) => {
+        const cached = renderedCache.get(index);
+        if (cached !== undefined)
+            return cached;
+        const text = renderTranscript([history[index]], cloak);
+        const entry = { text, bytes: utf8Bytes(text) };
+        renderedCache.set(index, entry);
+        return entry;
+    };
     const verbatim = [];
     let totalBytes = 0;
     let fitsVerbatim = true;
     for (let index = 0; index < history.length; index++) {
-        const rendered = renderTranscript([history[index]], cloak);
+        const entry = renderIndexed(index);
         const separator = verbatim.length === 0 ? 0 : 2;
-        const bytes = utf8Bytes(rendered);
-        if (totalBytes + separator + bytes > budget) {
+        if (totalBytes + separator + entry.bytes > budget) {
             fitsVerbatim = false;
             break;
         }
-        verbatim.push(rendered);
-        totalBytes += separator + bytes;
+        verbatim.push(entry.text);
+        totalBytes += separator + entry.bytes;
     }
     if (fitsVerbatim) {
         const text = verbatim.length === 0 ? '' : `${HISTORY_OPEN}${verbatim.join('\n\n')}${HISTORY_CLOSE}`;
@@ -896,24 +905,24 @@ function historyTranscript(history, budget, cloak = false, input = []) {
     const pinned = selectPinnedAnchors(history, budget, cloak);
     const supersededBg = supersededBackgroundIndices(history, input);
     const unreached = new Set(pinned.keys());
-    const reservedBytes = () => {
-        let sum = 0;
-        for (const idx of unreached) {
-            sum += pinned.get(idx).bytes + 2 + OMISSION_NOTICE_RESERVE_BYTES + 2;
-        }
-        return sum;
-    };
-    const tail = [];
+    const anchorReserve = (idx) => pinned.get(idx).bytes + 2 + OMISSION_NOTICE_RESERVE_BYTES + 2;
+    let unreachedReserved = 0;
+    for (const idx of unreached)
+        unreachedReserved += anchorReserve(idx);
+    const tailReversed = [];
     let used = 0;
     for (let index = history.length - 1; index >= 0; index--) {
         if (supersededBg.has(index) && !pinned.has(index))
             continue;
         const message = history[index];
         const wasPinned = unreached.delete(index);
-        const available = Math.max(0, budget - reservedBytes());
-        const separator = tail.length === 0 ? 0 : 2;
-        let rendered = renderTranscript([message], cloak);
-        let bytes = utf8Bytes(rendered);
+        if (wasPinned)
+            unreachedReserved -= anchorReserve(index);
+        const available = Math.max(0, budget - unreachedReserved);
+        const separator = tailReversed.length === 0 ? 0 : 2;
+        const base = renderIndexed(index);
+        let rendered = base.text;
+        let bytes = base.bytes;
         if (!wasPinned && message.role === 'tool' && index < history.length - 2) {
             const inRecentTier = index >= history.length - RECENT_TOOL_TIER_MESSAGES;
             const threshold = inRecentTier ? COMPACT_RECENT_TOOL_THRESHOLD_BYTES : COMPACT_OLDER_TOOL_THRESHOLD_BYTES;
@@ -935,19 +944,22 @@ function historyTranscript(history, budget, cloak = false, input = []) {
             bytes = fallback.bytes;
         }
         if (used + separator + bytes > available) {
-            if (wasPinned)
+            if (wasPinned) {
                 unreached.add(index);
-            if (tail.length === 0 && message.role === 'tool' && available > 1024) {
+                unreachedReserved += anchorReserve(index);
+            }
+            if (tailReversed.length === 0 && message.role === 'tool' && available > 1024) {
                 const truncated = truncatedToolTranscript(message, available, cloak);
                 if (truncated !== undefined) {
-                    tail.unshift({ index, text: truncated });
+                    tailReversed.push({ index, text: truncated });
                 }
             }
             break;
         }
-        tail.unshift({ index, text: rendered });
+        tailReversed.push({ index, text: rendered });
         used += separator + bytes;
     }
+    const tail = tailReversed.reverse();
     const merged = [
         ...[...unreached].map(index => ({ index, text: pinned.get(index).rendered })),
         ...tail,
@@ -969,10 +981,22 @@ function historyTranscript(history, budget, cloak = false, input = []) {
         prevIndex = entry.index;
     }
     if (merged.length > 0 && prevIndex < history.length - 1) {
-        parts.push(`[${history.length - 1 - prevIndex} later history messages omitted to fit the context replay budget]`);
+        let trailingOmitted = 0;
+        for (let j = prevIndex + 1; j < history.length; j++) {
+            if (!supersededBg.has(j))
+                trailingOmitted++;
+        }
+        if (trailingOmitted > 0) {
+            parts.push(`[${trailingOmitted} later history messages omitted to fit the context replay budget]`);
+        }
     }
     const kept = merged.map(entry => history[entry.index]);
-    const dropped = history.length - merged.length;
+    const keptSet = new Set(merged.map(entry => entry.index));
+    let dropped = 0;
+    for (let i = 0; i < history.length; i++) {
+        if (!keptSet.has(i) && !supersededBg.has(i))
+            dropped++;
+    }
     const text = parts.length === 0 ? '' : `${HISTORY_OPEN}${parts.join('\n\n')}${HISTORY_CLOSE}`;
     return { text, kept, dropped };
 }

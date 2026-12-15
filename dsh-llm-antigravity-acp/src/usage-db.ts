@@ -457,6 +457,91 @@ export function decodeGenMetadata(data: Uint8Array): Omit<DecodedGenMetadataReco
   return ok ? decoded : undefined
 }
 
+/** Single-open snapshot of a session DB's usage cursors and step counts. */
+export interface SessionUsageState {
+  maxGenIdx: number
+  maxStepIdx: number
+  checkpointCount: number
+  completedSteps: number
+}
+
+/**
+ * Inspect all session usage cursors and step counts in a single SQLite open.
+ * @param dbPath - path to `<sessionId>.db`.
+ * @returns cursors and counts, defaulting to `-1`/`0` when tables or file are absent.
+ */
+export function peekSessionUsageState(dbPath: string): SessionUsageState {
+  const empty: SessionUsageState = { maxGenIdx: -1, maxStepIdx: -1, checkpointCount: 0, completedSteps: 0 }
+  if (!existsSync(dbPath)) return empty
+  const Database = loadDatabaseSync()
+  if (Database === undefined) return empty
+  try {
+    const db = new Database(dbPath, { readOnly: true, timeout: 100 })
+    try {
+      let maxGenIdx = -1
+      let maxStepIdx = -1
+      let checkpointCount = 0
+      let completedSteps = 0
+      try {
+        const genRow = db.prepare('SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM gen_metadata').get()
+        const raw = genRow?.['maxIdx']
+        if (typeof raw === 'number' && Number.isFinite(raw)) maxGenIdx = raw
+        else if (typeof raw === 'bigint') maxGenIdx = Number(raw)
+      } catch {
+        // Legacy DB without gen_metadata table.
+      }
+      try {
+        const stepRow = db.prepare(
+          'SELECT COALESCE(MAX(CASE WHEN step_type = 15 THEN idx END), -1) AS maxStepIdx, '
+          + 'SUM(CASE WHEN step_type = 15 THEN 1 ELSE 0 END) AS completedSteps, '
+          + 'SUM(CASE WHEN step_type = 23 THEN 1 ELSE 0 END) AS checkpointCount '
+          + 'FROM steps WHERE status = 3 AND step_type IN (15, 23)',
+        ).get()
+        const rawMax = stepRow?.['maxStepIdx']
+        if (typeof rawMax === 'number' && Number.isFinite(rawMax)) maxStepIdx = rawMax
+        else if (typeof rawMax === 'bigint') maxStepIdx = Number(rawMax)
+        const rawCompleted = stepRow?.['completedSteps']
+        if (typeof rawCompleted === 'number' && Number.isFinite(rawCompleted) && rawCompleted > 0) completedSteps = rawCompleted
+        else if (typeof rawCompleted === 'bigint' && rawCompleted > 0n) completedSteps = Number(rawCompleted)
+        const rawCkpt = stepRow?.['checkpointCount']
+        if (typeof rawCkpt === 'number' && Number.isFinite(rawCkpt) && rawCkpt > 0) checkpointCount = rawCkpt
+        else if (typeof rawCkpt === 'bigint' && rawCkpt > 0n) checkpointCount = Number(rawCkpt)
+      } catch {
+        // DB without steps table yet.
+      }
+      return { maxGenIdx, maxStepIdx, checkpointCount, completedSteps }
+    } finally {
+      db.close()
+    }
+  } catch {
+    return empty
+  }
+}
+
+/**
+ * Count completed model steps (`step_type = 15, status = 3`) in O(1) without decoding blobs.
+ * @param dbPath - path to `<sessionId>.db`.
+ * @returns number of completed model steps, or `0` when unavailable.
+ */
+export function countCompletedModelSteps(dbPath: string): number {
+  if (!existsSync(dbPath)) return 0
+  const Database = loadDatabaseSync()
+  if (Database === undefined) return 0
+  try {
+    const db = new Database(dbPath, { readOnly: true, timeout: 100 })
+    try {
+      const row = db.prepare('SELECT COUNT(*) AS count FROM steps WHERE step_type = 15 AND status = 3').get() as { count?: unknown } | undefined
+      if (typeof row?.count === 'number' && Number.isFinite(row.count) && row.count >= 0) return row.count
+      if (typeof row?.count === 'bigint' && row.count >= 0n) return Number(row.count)
+      return 0
+    } finally {
+      db.close()
+    }
+  } catch {
+    return 0
+  }
+}
+
 /**
  * Read the current maximum completed model-step index (`step_type = 15, status = 3`).
  * @param dbPath - path to `<sessionId>.db`.

@@ -139,7 +139,7 @@ export class McpBridge {
     })
     server.keepAliveTimeout = 0
     server.requestTimeout = 0
-    server.headersTimeout = 0
+    server.headersTimeout = 30_000
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)
       server.listen(0, '127.0.0.1', () => {
@@ -169,7 +169,11 @@ export class McpBridge {
     for (const res of this.openResponses) res.destroy()
     this.openResponses.clear()
     this.handshakes.clear()
-    if (server !== undefined) await new Promise<void>(resolve => server.close(() => resolve()))
+    if (server !== undefined) {
+      const closeDone = new Promise<void>(resolve => server.close(() => resolve()))
+      server.closeAllConnections?.()
+      await closeDone
+    }
   }
 
   /**
@@ -282,6 +286,8 @@ export class McpBridge {
     const progressToken = meta.progressToken
     const conversationId = typeof meta[CONVERSATION_META_KEY] === 'string' ? meta[CONVERSATION_META_KEY] as string : undefined
 
+    if (res.destroyed || res.writableEnded) return
+    res.on('error', () => undefined)
     res.writeHead(200, {
       'content-type': 'text/event-stream',
       'cache-control': 'no-cache, no-transform',
@@ -291,14 +297,12 @@ export class McpBridge {
     this.openResponses.add(res)
     const controller = new AbortController()
     let settled = false
-    const onClose = (): void => {
-      this.openResponses.delete(res)
-      if (!settled) controller.abort(new Error('MCP client closed the tool call'))
-    }
-    res.on('close', onClose)
     let ticks = 0
     const keepAlive = setInterval(() => {
-      if (res.writableEnded) return
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(keepAlive)
+        return
+      }
       ticks++
       res.write(': keepalive\n\n')
       if ((typeof progressToken === 'string' || typeof progressToken === 'number')) {
@@ -306,6 +310,16 @@ export class McpBridge {
       }
     }, this.options.keepAliveMs)
     keepAlive.unref?.()
+    const onClose = (): void => {
+      clearInterval(keepAlive)
+      this.openResponses.delete(res)
+      if (!settled) controller.abort(new Error('MCP client closed the tool call'))
+    }
+    res.on('close', onClose)
+    if (res.destroyed || res.writableEnded) {
+      onClose()
+      return
+    }
 
     let result: BridgeToolResult
     try {
@@ -357,14 +371,14 @@ async function readBody(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks, total).toString('utf8')
 }
 
-function writeJson(res: ServerResponse, status: number, value: unknown): void {
+function writeJson(res: ServerResponse, status: number, value: unknown, extraHeaders?: Record<string, string>): void {
   if (res.writableEnded || res.destroyed) return
   if (res.headersSent) {
     res.destroy()
     return
   }
   const body = JSON.stringify(value)
-  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), ...extraHeaders })
   res.end(body)
 }
 

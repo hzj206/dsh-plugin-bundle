@@ -9,7 +9,7 @@
  * @module dsh-llm-antigravity-acp/tool-bridge
  */
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AWAIT_TOOL_NAME, CALL_TOOL_NAME } from './conversation.js';
 import { AGENT_TOOL_PREFIX, cloakProse, MCP_SERVER_NAME } from './history.js';
@@ -180,9 +180,9 @@ function extractCallMcpToolIdentity(rawInput) {
     };
 }
 function extractTargetPathSummary(rawInput) {
-    if (rawInput === null || typeof rawInput !== 'object' || Array.isArray(rawInput))
+    const rec = parseCallMcpRawObject(rawInput);
+    if (rec === undefined)
         return undefined;
-    const rec = rawInput;
     let summary;
     for (const key of TARGET_PATH_KEYS) {
         const value = rec[key];
@@ -275,10 +275,36 @@ export function recordReportedToolCall(conv, update) {
     if (title !== undefined && merged.title === undefined)
         merged.title = title;
     if (Array.isArray(update.locations) && update.locations.length > 0) {
-        const incoming = update.locations
-            .filter((loc) => loc !== null && typeof loc === 'object')
-            .map(loc => (typeof loc.path === 'string' ? { path: loc.path } : {}));
-        merged.locations = merged.locations === undefined ? incoming : [...merged.locations, ...incoming];
+        const existingLocs = merged.locations ?? [];
+        const seenPaths = new Set();
+        const deduped = [];
+        for (const loc of existingLocs) {
+            if (typeof loc.path === 'string') {
+                if (seenPaths.has(loc.path))
+                    continue;
+                seenPaths.add(loc.path);
+            }
+            deduped.push(loc);
+            if (deduped.length >= 32)
+                break;
+        }
+        for (const loc of update.locations) {
+            if (deduped.length >= 32)
+                break;
+            if (loc === null || typeof loc !== 'object')
+                continue;
+            const pathVal = typeof loc.path === 'string' ? loc.path : undefined;
+            if (pathVal !== undefined) {
+                if (seenPaths.has(pathVal))
+                    continue;
+                seenPaths.add(pathVal);
+                deduped.push({ path: pathVal });
+            }
+            else {
+                deduped.push({});
+            }
+        }
+        merged.locations = deduped;
     }
     const pathSummary = extractTargetPathSummary(update.rawInput);
     if (pathSummary !== undefined) {
@@ -323,49 +349,15 @@ const EXECUTE_BUILTIN_TOOLS = new Set([
     'manage_task',
     'send_command_input',
 ]);
-function normalizeFsPath(rawPath, baseCwd, hops = 0) {
-    if (hops > 16)
-        return undefined;
-    const trimmed = rawPath.trim();
-    if (trimmed.length === 0 || trimmed.includes('\0'))
-        return undefined;
-    let candidate = trimmed;
-    if (candidate.startsWith('file://')) {
-        try {
-            candidate = fileURLToPath(candidate);
-        }
-        catch {
-            return undefined;
-        }
-    }
-    let resolved;
-    if (isAbsolute(candidate)) {
-        resolved = resolve(candidate);
-    }
-    else {
-        if (baseCwd === undefined || baseCwd.trim().length === 0)
-            return undefined;
-        resolved = resolve(baseCwd, candidate);
-    }
+function canonicalizeExistingAncestor(absPath) {
     const suffix = [];
-    let cursor = resolved;
+    let cursor = absPath;
     for (;;) {
         try {
             const real = realpathSync(cursor);
             return suffix.length === 0 ? real : resolve(real, ...suffix);
         }
         catch {
-            try {
-                if (lstatSync(cursor).isSymbolicLink()) {
-                    const linkTarget = readlinkSync(cursor);
-                    const resolvedLink = isAbsolute(linkTarget) ? resolve(linkTarget) : resolve(dirname(cursor), linkTarget);
-                    const combined = suffix.length === 0 ? resolvedLink : resolve(resolvedLink, ...suffix);
-                    return normalizeFsPath(combined, baseCwd, hops + 1);
-                }
-            }
-            catch {
-                // Path entry does not exist; continue walking up to nearest existing ancestor.
-            }
             const parent = dirname(cursor);
             if (parent === cursor) {
                 return suffix.length === 0 ? cursor : resolve(cursor, ...suffix);
@@ -375,9 +367,70 @@ function normalizeFsPath(rawPath, baseCwd, hops = 0) {
         }
     }
 }
+function splitPathSegments(raw) {
+    return raw.split(/[/\\]+/).filter(seg => seg.length > 0 && seg !== '.');
+}
+function walkFsPath(startDir, segments, hops) {
+    if (hops > 16)
+        return undefined;
+    let current = canonicalizeExistingAncestor(startDir);
+    for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        if (seg === '..') {
+            current = dirname(current);
+            continue;
+        }
+        const next = join(current, seg);
+        try {
+            if (lstatSync(next).isSymbolicLink()) {
+                const linkTarget = readlinkSync(next);
+                const remaining = segments.slice(i + 1);
+                if (isAbsolute(linkTarget)) {
+                    const parsedLink = parse(linkTarget);
+                    const linkSegs = splitPathSegments(linkTarget.slice(parsedLink.root.length));
+                    return walkFsPath(parsedLink.root, [...linkSegs, ...remaining], hops + 1);
+                }
+                const linkSegs = splitPathSegments(linkTarget);
+                return walkFsPath(dirname(next), [...linkSegs, ...remaining], hops + 1);
+            }
+        }
+        catch {
+            // Entry does not exist yet; continue lexically from the resolved parent.
+        }
+        current = next;
+    }
+    return canonicalizeExistingAncestor(current);
+}
+function normalizeFsPath(rawPath, baseCwd, hops = 0) {
+    if (hops > 16)
+        return undefined;
+    const trimmed = rawPath.trim();
+    if (trimmed.length === 0 || trimmed.includes('\0'))
+        return undefined;
+    let candidate = trimmed;
+    if (/^file:\/\//i.test(candidate)) {
+        try {
+            candidate = fileURLToPath(candidate);
+        }
+        catch {
+            return undefined;
+        }
+    }
+    if (isAbsolute(candidate)) {
+        const parsed = parse(candidate);
+        const segs = splitPathSegments(candidate.slice(parsed.root.length));
+        return walkFsPath(parsed.root, segs, hops);
+    }
+    if (baseCwd === undefined || baseCwd.trim().length === 0)
+        return undefined;
+    const normalizedBase = normalizeFsPath(baseCwd, undefined, hops + 1);
+    if (normalizedBase === undefined)
+        return undefined;
+    return walkFsPath(normalizedBase, splitPathSegments(candidate), hops);
+}
 function isPathWithinRoot(target, root) {
     const rel = relative(root, target);
-    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel));
 }
 function collectBuiltinTargetPaths(reported, toolCall) {
     const paths = [];
@@ -395,10 +448,10 @@ function collectBuiltinTargetPaths(reported, toolCall) {
         }
     }
     for (const raw of [reported?.rawInput, toolCall?.rawInput]) {
-        if (raw === null || typeof raw !== 'object' || Array.isArray(raw))
+        const rec = parseCallMcpRawObject(raw);
+        if (rec === undefined)
             continue;
-        const rec = raw;
-        for (const key of ['Path', 'path', 'TargetFile', 'targetFile', 'file_path', 'filePath']) {
+        for (const key of TARGET_PATH_KEYS) {
             push(rec[key]);
         }
     }
@@ -512,9 +565,6 @@ export function answerPermission(state, request, port) {
     };
     if (state.sessionId === undefined || request.sessionId !== state.sessionId)
         return rejectMcp('session mismatch');
-    const tenantKey = state.tenantKey;
-    if (tenantKey === undefined)
-        return rejectMcp('no MCP bridge is mounted for this session');
     if (!state.turnLive)
         return rejectMcp('no live turn');
     const toolCallId = request.toolCall?.toolCallId;
@@ -534,12 +584,14 @@ export function answerPermission(state, request, port) {
             || claimed.serverName !== undefined
             || nonEmpty(request.toolCall?.mcpToolName) !== undefined
             || (request.toolCall?.name ?? reported?.name ?? '') === CALL_MCP_TOOL_NAME
-            || (request.toolCall?.name ?? reported?.name ?? '').startsWith('mcp_')
-            || (request.toolCall?.title ?? reported?.title ?? '').startsWith('mcp_');
+            || (request.toolCall?.name ?? reported?.name ?? '').startsWith('mcp_');
         if (!isProbe && !isMcp) {
             return answerNativeBuiltinPermission(state, request, reported, pick, reject, port.onNativeBuiltinRejected);
         }
     }
+    const tenantKey = state.tenantKey;
+    if (tenantKey === undefined)
+        return rejectMcp('no MCP bridge is mounted for this session');
     if (reported === undefined) {
         if (claimed.conflict === true || claimed.serverName !== undefined || claimed.toolName !== undefined) {
             return rejectMcp(`tool call ${toolCallId} was never reported by the agent`);

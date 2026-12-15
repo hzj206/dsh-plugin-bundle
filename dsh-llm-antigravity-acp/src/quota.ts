@@ -13,7 +13,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { TierDowngradeAlert } from './account-health.ts'
 import { SYSTEM_ACCOUNT_ID, type AccountLayout } from './accounts.ts'
@@ -142,10 +142,10 @@ export interface ModelQuotaFocus {
   group?: QuotaGroup
 }
 
-const CLI_EFFORT_SUFFIX = /^(.+)-(xhigh|low|medium|high)$/
+const CLI_EFFORT_SUFFIX = /^(.+)-(xhigh|low|medium|high|max)$/
 
 function stripCliEffortLabel(displayName: string): string {
-  return displayName.replace(/\s*\((XHigh|Low|Medium|High)\)\s*$/i, '').trim()
+  return displayName.replace(/\s*\((XHigh|Low|Medium|High|Max)\)\s*$/i, '').trim()
 }
 
 function defaultMaxTokensForCliModel(id: string): number {
@@ -324,13 +324,13 @@ export function groupForModel(groups: readonly QuotaGroup[], model: string): Quo
   if (lower.includes('argon')) {
     const argonGroup = groups.find(g => g.kind === 'argon' || (/\bargon\b/i.test(g.name) && g.kind !== 'gemini'))
     if (argonGroup !== undefined) return argonGroup
-    return groups.find(g => g.kind === 'gemini' || (/gemini/i.test(g.name) && !/claude|gpt|3p/i.test(g.name))) ?? groups[0]
+    return groups.find(g => g.kind === 'gemini' || (/gemini/i.test(g.name) && !/claude|gpt|3p/i.test(g.name)))
   }
   const gemini = lower.includes('gemini')
   if (gemini) {
-    return groups.find(g => g.kind === 'gemini' || (/gemini/i.test(g.name) && g.kind !== 'argon')) ?? groups[0]
+    return groups.find(g => g.kind === 'gemini' || (/gemini/i.test(g.name) && g.kind !== 'argon'))
   }
-  return groups.find(g => g.kind === 'claude' || /claude|gpt|3p/i.test(g.name)) ?? groups[0]
+  return groups.find(g => g.kind === 'claude' || /claude|gpt|3p/i.test(g.name))
 }
 
 /**
@@ -439,8 +439,17 @@ function readRecentCliLogTail(layout: AccountLayout | undefined, sinceMs: number
   try {
     const st = statSync(logPath)
     if (!st.isFile() || st.size <= 0 || st.mtimeMs < sinceMs - 2_000) return ''
-    const raw = readFileSync(logPath, 'utf8')
-    return raw.length > 8_192 ? raw.slice(-8_192) : raw
+    const maxBytes = 8_192
+    const len = Math.min(st.size, maxBytes)
+    const offset = Math.max(0, st.size - len)
+    const buf = Buffer.alloc(len)
+    const fd = openSync(logPath, 'r')
+    try {
+      const n = readSync(fd, buf, 0, len, offset)
+      return buf.subarray(0, n).toString('utf8')
+    } finally {
+      closeSync(fd)
+    }
   } catch {
     return ''
   }
@@ -470,6 +479,8 @@ export class QuotaReader {
   private readonly errorBackoff = new Map<string, { snapshot: QuotaSnapshot; until: number; strikes: number }>()
   private readonly inflight = new Map<string, { promise: Promise<QuotaSnapshot>; startedAt: number }>()
   private readonly unhealthyHosts = new Map<string, number>()
+  private readonly accountGenerations = new Map<string, number>()
+  private globalGeneration = 0
   private readonly cliSemaphore: Semaphore
   private readonly cacheFile: string | undefined
   private readonly modelsTtlMs: number
@@ -651,6 +662,9 @@ export class QuotaReader {
 
   /** Forget every cached snapshot and error backoff, for example after the account list changed. */
   clear(): void {
+    this.globalGeneration += 1
+    this.accountGenerations.clear()
+    this.inflight.clear()
     this.cached.clear()
     this.modelsFetchedAt.clear()
     this.errorBackoff.clear()
@@ -660,6 +674,8 @@ export class QuotaReader {
 
   /** Forget the cached snapshot and error backoff of one account. */
   clearAccount(accountId: string): void {
+    this.accountGenerations.set(accountId, (this.accountGenerations.get(accountId) ?? 0) + 1)
+    this.inflight.delete(accountId)
     this.cached.delete(accountId)
     this.modelsFetchedAt.delete(accountId)
     this.errorBackoff.delete(accountId)
@@ -695,7 +711,20 @@ export class QuotaReader {
     this.saveDiskCache()
   }
 
-  private recordError(accountId: string, snapshot: QuotaSnapshot, isAuthFailure: boolean): QuotaSnapshot {
+  private isGenerationCurrent(accountId: string, globalGen: number, accountGen: number): boolean {
+    return this.globalGeneration === globalGen && (this.accountGenerations.get(accountId) ?? 0) === accountGen
+  }
+
+  private recordError(
+    accountId: string,
+    snapshot: QuotaSnapshot,
+    isAuthFailure: boolean,
+    globalGen?: number,
+    accountGen?: number,
+  ): QuotaSnapshot {
+    if (globalGen !== undefined && accountGen !== undefined && !this.isGenerationCurrent(accountId, globalGen, accountGen)) {
+      return snapshot
+    }
     const prevStrikes = this.errorBackoff.get(accountId)?.strikes ?? 0
     const strikes = Math.min(prevStrikes + 1, 4)
     const base = isAuthFailure ? this.authErrorBackoffMs : this.errorBackoffMs
@@ -716,6 +745,8 @@ export class QuotaReader {
     _force = false,
     refreshModels = false,
   ): Promise<QuotaSnapshot> {
+    const globalGen = this.globalGeneration
+    const accountGen = this.accountGenerations.get(accountId) ?? 0
     const cliOnly = credentialOptions?.cliOnlyQuota === true
     const allowCliFallback = credentialOptions?.allowCliFallback !== false
     if (!cliOnly && layout !== undefined) {
@@ -733,7 +764,7 @@ export class QuotaReader {
             status: 'ok',
             updatedAt: new Date().toISOString(),
             groups: inspected.groups,
-            subscriptionTier: inspected.subscriptionTier,
+            ...(inspected.subscriptionTier !== undefined ? { subscriptionTier: inspected.subscriptionTier } : {}),
             ...(inspected.subscriptionName !== undefined ? { subscriptionName: inspected.subscriptionName } : {}),
             availableModels: inspected.models,
             effortsByModel: inspected.effortsByModel,
@@ -741,11 +772,13 @@ export class QuotaReader {
             disabledModels: inspected.disabledModels,
             argonSharedWithGemini: inspected.argonSharedWithGemini,
           }
-          this.errorBackoff.delete(accountId)
-          const now = Date.now()
-          this.cached.set(accountId, { snapshot, at: now })
-          if (inspected.models.length > 0) this.modelsFetchedAt.set(accountId, now)
-          this.saveDiskCache()
+          if (this.isGenerationCurrent(accountId, globalGen, accountGen)) {
+            this.errorBackoff.delete(accountId)
+            const now = Date.now()
+            this.cached.set(accountId, { snapshot, at: now })
+            if (inspected.models.length > 0) this.modelsFetchedAt.set(accountId, now)
+            this.saveDiskCache()
+          }
           return snapshot
         }
         if (!allowCliFallback) {
@@ -754,7 +787,7 @@ export class QuotaReader {
             updatedAt: new Date().toISOString(),
             groups: [],
             error: 'No saved credential found for this backup account.',
-          }, true)
+          }, true, globalGen, accountGen)
         }
       } catch (cloudError) {
         if (cloudError instanceof VerificationRequiredError) {
@@ -765,7 +798,7 @@ export class QuotaReader {
             error: cloudError.message,
             verificationRequired: true,
             ...(cloudError.verificationUrl !== undefined ? { verificationUrl: cloudError.verificationUrl } : {}),
-          }, true)
+          }, true, globalGen, accountGen)
         }
         if (cloudError instanceof TosSuspendedError) {
           return this.recordError(accountId, {
@@ -775,13 +808,8 @@ export class QuotaReader {
             error: cloudError.message,
             tosSuspended: true,
             tosAppealUrl: cloudError.appealUrl,
-          }, true)
+          }, true, globalGen, accountGen)
         }
-        // `inspectCloudCodeAccount` throws only after reading a real local OAuth
-        // credential and querying Cloud Code PA. Do not redundantly spawn
-        // `agy -p /usage` on top of an upstream 401/403/429/network error — doing
-        // so doubles upstream traffic, leaks Windows WinCred into backup slots,
-        // and leaves behind extra `acp.log.<pid>` files.
         const message = redactSecrets(cloudError instanceof Error ? cloudError.message : String(cloudError))
         const isAuth = isPermanentAuthErrorText(message) || /HTTP 403|forbidden/i.test(message)
         return this.recordError(accountId, {
@@ -789,7 +817,7 @@ export class QuotaReader {
           updatedAt: new Date().toISOString(),
           groups: this.cached.get(accountId)?.snapshot.groups ?? [],
           error: message,
-        }, isAuth)
+        }, isAuth, globalGen, accountGen)
       }
     }
 
@@ -851,14 +879,14 @@ export class QuotaReader {
               updatedAt: new Date().toISOString(),
               groups: previous?.groups ?? [],
               error: 'OAuth 令牌刷新因网络超时或代理波动暂时失败（凭据未失效，稍后自动重试）。',
-            }, false)
+            }, false, globalGen, accountGen)
           }
           return this.recordError(accountId, {
             status: 'error',
             updatedAt: new Date().toISOString(),
             groups: previous?.groups ?? [],
             error: 'Authentication required: 该账号登录凭据已失效或尚未登录，请在设置中重新登录或导入凭据。',
-          }, true)
+          }, true, globalGen, accountGen)
         }
         const safeErr = redactSecrets(rawErr)
         const tos = parseTosSuspended(safeErr)
@@ -870,7 +898,7 @@ export class QuotaReader {
             error: tos.message,
             tosSuspended: true,
             tosAppealUrl: tos.appealUrl,
-          }, true)
+          }, true, globalGen, accountGen)
         }
         const verify = parseVerificationRequired(safeErr)
         if (verify !== undefined) {
@@ -881,7 +909,7 @@ export class QuotaReader {
             error: verify.message,
             verificationRequired: true,
             ...(verify.verificationUrl !== undefined ? { verificationUrl: verify.verificationUrl } : {}),
-          }, true)
+          }, true, globalGen, accountGen)
         }
         const isAuth = isPermanentAuthErrorText(safeErr)
         return this.recordError(accountId, {
@@ -889,7 +917,7 @@ export class QuotaReader {
           updatedAt: new Date().toISOString(),
           groups: previous?.groups ?? [],
           error: safeErr.slice(0, 400),
-        }, isAuth)
+        }, isAuth, globalGen, accountGen)
       }
       // Mirror freshly refreshed 1h access_token back into `<appDir>` so `agy acp` reuses it directly.
       if (layout !== undefined) syncSlotCredentialMirror(layout)
@@ -926,10 +954,12 @@ export class QuotaReader {
         ...(argonShared !== undefined ? { argonSharedWithGemini: argonShared } : {}),
       }
       const now = Date.now()
-      this.errorBackoff.delete(accountId)
-      this.cached.set(accountId, { snapshot, at: now })
-      if (hasCliModels) this.modelsFetchedAt.set(accountId, now)
-      this.saveDiskCache()
+      if (this.isGenerationCurrent(accountId, globalGen, accountGen)) {
+        this.errorBackoff.delete(accountId)
+        this.cached.set(accountId, { snapshot, at: now })
+        if (hasCliModels) this.modelsFetchedAt.set(accountId, now)
+        this.saveDiskCache()
+      }
       return snapshot
     } catch (error) {
       const message = redactSecrets(error instanceof Error ? error.message : String(error))
@@ -942,7 +972,7 @@ export class QuotaReader {
           error: tos.message,
           tosSuspended: true,
           tosAppealUrl: tos.appealUrl,
-        }, true)
+        }, true, globalGen, accountGen)
       }
       const verify = parseVerificationRequired(message)
       if (verify !== undefined) {
@@ -953,7 +983,7 @@ export class QuotaReader {
           error: verify.message,
           verificationRequired: true,
           ...(verify.verificationUrl !== undefined ? { verificationUrl: verify.verificationUrl } : {}),
-        }, true)
+        }, true, globalGen, accountGen)
       }
       const isAuth = isPermanentAuthErrorText(message)
       return this.recordError(accountId, {
@@ -961,7 +991,7 @@ export class QuotaReader {
         updatedAt: new Date().toISOString(),
         groups: previous?.groups ?? [],
         error: message,
-      }, isAuth)
+      }, isAuth, globalGen, accountGen)
     } finally {
       release()
     }

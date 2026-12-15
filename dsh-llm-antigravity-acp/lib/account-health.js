@@ -184,7 +184,13 @@ export class AccountHealthStore {
      */
     recordTosSuspended(accountId, detail) {
         const now = detail.at ?? new Date().toISOString();
-        const rec = this.records.get(accountId) ?? { tierHistory: [] };
+        const existing = this.records.get(accountId);
+        const normalizedEmail = detail.email?.trim().toLowerCase();
+        const prevEmail = existing?.email?.trim().toLowerCase();
+        const sameIdentity = normalizedEmail === undefined || prevEmail === undefined || normalizedEmail === prevEmail;
+        const rec = sameIdentity && existing !== undefined
+            ? { ...existing, tierHistory: [...existing.tierHistory] }
+            : { tierHistory: [] };
         if (detail.email !== undefined && detail.email.trim().length > 0)
             rec.email = detail.email.trim();
         rec.tosSuspended = true;
@@ -221,15 +227,18 @@ export class AccountHealthStore {
     recordAuthError(accountId, detail) {
         const now = detail.at ?? new Date().toISOString();
         const existing = this.records.get(accountId);
-        const rec = existing !== undefined
+        const normalizedEmail = detail.email?.trim().toLowerCase();
+        const prevEmail = existing?.email?.trim().toLowerCase();
+        const sameIdentity = normalizedEmail === undefined || prevEmail === undefined || normalizedEmail === prevEmail;
+        const rec = sameIdentity && existing !== undefined
             ? { ...existing, tierHistory: [...existing.tierHistory] }
             : { tierHistory: [] };
         if (detail.email !== undefined && detail.email.trim().length > 0)
             rec.email = detail.email.trim();
         const trimmed = detail.error.trim();
-        const changed = rec.authError !== trimmed || existing === undefined;
+        const changed = !sameIdentity || rec.authError !== trimmed || rec.authErrorAt !== now || existing === undefined;
         rec.authError = trimmed;
-        rec.authErrorAt = rec.authErrorAt ?? now;
+        rec.authErrorAt = now;
         if (changed) {
             rec.updatedAt = now;
             this.records.set(accountId, rec);

@@ -138,6 +138,29 @@ class Gate3BX86Test(unittest.TestCase):
         self.assertFalse(c2, msg2)
         self.assertEqual(bytes(data[fn_off + 0x30:fn_off + 0x34]), bytes.fromhex("84c09090"))
 
+    def test_arm64_tbz_fallback_packs_branch_bytes(self):
+        # Verify arm64 Gate 3B fallback encodes `b <target>` into bytearray via struct.pack_into without TypeError.
+        import struct
+        sel_off = 0x100
+        fn_off = 0x200
+        bl_rel = 0x08
+        body = bytearray(b"\x1f\x20\x03\xd5" * 16)  # 16 NOPs (0x40 bytes)
+        struct.pack_into("<I", body, bl_rel, AP.encode_bl(0x100000000 + fn_off + bl_rel, 0x100000000 + sel_off))
+        struct.pack_into("<I", body, 0x10, 0xD63F0040)  # blr x2
+        struct.pack_into("<I", body, 0x14, 0x360000A0)  # tbz w0, #0, +0x14 (5 insns forward -> +0x28)
+        data = bytearray(b"\x00" * fn_off + body + b"\x00" * 0x40)
+        funcs = {
+            AP.FUNC_SELECT_EXP_KEY: (sel_off, 0x20),
+            AP.FUNC_EXP_CHECKPOINT_INNER: (fn_off, len(body)),
+        }
+        c1, msg1 = AP.patch_gate3b_exp_checkpoint(data, funcs, 0x100000000, 0, "arm64")
+        c2, msg2 = AP.patch_gate3b_exp_checkpoint(data, funcs, 0x100000000, 0, "arm64")
+        self.assertTrue(c1, msg1)
+        self.assertFalse(c2, msg2)
+        self.assertIn("already patched", msg2)
+        expected = struct.pack("<I", AP.encode_b(0x100000000 + fn_off + 0x14, 0x100000000 + fn_off + 0x28))
+        self.assertEqual(bytes(data[fn_off + 0x14:fn_off + 0x18]), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

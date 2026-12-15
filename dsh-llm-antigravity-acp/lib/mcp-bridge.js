@@ -73,7 +73,7 @@ export class McpBridge {
         });
         server.keepAliveTimeout = 0;
         server.requestTimeout = 0;
-        server.headersTimeout = 0;
+        server.headersTimeout = 30_000;
         await new Promise((resolve, reject) => {
             server.once('error', reject);
             server.listen(0, '127.0.0.1', () => {
@@ -103,8 +103,11 @@ export class McpBridge {
             res.destroy();
         this.openResponses.clear();
         this.handshakes.clear();
-        if (server !== undefined)
-            await new Promise(resolve => server.close(() => resolve()));
+        if (server !== undefined) {
+            const closeDone = new Promise(resolve => server.close(() => resolve()));
+            server.closeAllConnections?.();
+            await closeDone;
+        }
     }
     /**
      * Whether the agent of one tenant completed the MCP `initialize` handshake,
@@ -221,6 +224,9 @@ export class McpBridge {
         const args = isRecord(params.arguments) ? params.arguments : {};
         const progressToken = meta.progressToken;
         const conversationId = typeof meta[CONVERSATION_META_KEY] === 'string' ? meta[CONVERSATION_META_KEY] : undefined;
+        if (res.destroyed || res.writableEnded)
+            return;
+        res.on('error', () => undefined);
         res.writeHead(200, {
             'content-type': 'text/event-stream',
             'cache-control': 'no-cache, no-transform',
@@ -230,16 +236,12 @@ export class McpBridge {
         this.openResponses.add(res);
         const controller = new AbortController();
         let settled = false;
-        const onClose = () => {
-            this.openResponses.delete(res);
-            if (!settled)
-                controller.abort(new Error('MCP client closed the tool call'));
-        };
-        res.on('close', onClose);
         let ticks = 0;
         const keepAlive = setInterval(() => {
-            if (res.writableEnded)
+            if (res.writableEnded || res.destroyed) {
+                clearInterval(keepAlive);
                 return;
+            }
             ticks++;
             res.write(': keepalive\n\n');
             if ((typeof progressToken === 'string' || typeof progressToken === 'number')) {
@@ -247,6 +249,17 @@ export class McpBridge {
             }
         }, this.options.keepAliveMs);
         keepAlive.unref?.();
+        const onClose = () => {
+            clearInterval(keepAlive);
+            this.openResponses.delete(res);
+            if (!settled)
+                controller.abort(new Error('MCP client closed the tool call'));
+        };
+        res.on('close', onClose);
+        if (res.destroyed || res.writableEnded) {
+            onClose();
+            return;
+        }
         let result;
         try {
             result = await this.router.callTool({ tenantKey, conversationId, name, arguments: args, signal: controller.signal });
@@ -290,7 +303,7 @@ async function readBody(req) {
     }
     return Buffer.concat(chunks, total).toString('utf8');
 }
-function writeJson(res, status, value) {
+function writeJson(res, status, value, extraHeaders) {
     if (res.writableEnded || res.destroyed)
         return;
     if (res.headersSent) {
@@ -298,7 +311,7 @@ function writeJson(res, status, value) {
         return;
     }
     const body = JSON.stringify(value);
-    res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+    res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), ...extraHeaders });
     res.end(body);
 }
 function writeEvent(res, value) {

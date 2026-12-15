@@ -242,6 +242,10 @@ export class AcpTurn {
     calls = new Map();
     /** DSH steps this turn has ended with `tool-calls`. */
     toolSteps = 0;
+    /** `toolSteps` value whose `gen_metadata` tool gate was already evaluated. */
+    gateStep = -1;
+    /** Cached refusal returned by `evaluateToolGate` for `gateStep`, or `undefined` when allowed. */
+    gateRefused;
     /** Long-decode continuations sent in this turn. */
     continuations = 0;
     /** In-place continuations sent after `agy` aborted `session/prompt` on a denied native built-in tool call. */

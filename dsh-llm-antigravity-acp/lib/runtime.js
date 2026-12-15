@@ -31,7 +31,7 @@ import { RunFingerprintCache } from './run-fingerprint.js';
 import { SessionStore } from './session-store.js';
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel } from './slots.js';
 import { answerPermission as decidePermission, boundBridgeContent, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, resolveActiveToolSchemas, splitUtf8Prefix, toBridgeTools, } from './tool-bridge.js';
-import { countCheckpointSteps, detectUsageTableSource, isGemini4Flagship, isHighReasoningEffort, peekMaxGenMetadataIdx, peekMaxModelStepIdx, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, } from './usage-db.js';
+import { countCheckpointSteps, countCompletedModelSteps, detectUsageTableSource, isGemini4Flagship, isHighReasoningEffort, peekSessionUsageState, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, } from './usage-db.js';
 import { UsageLedgerStore, } from './usage-stats.js';
 import { delay, digest, isPermanentAuthErrorText, KeyedMutex, nonInteractiveCliEnv, redactSecrets } from './util.js';
 import { parseImportedCredential, parseOAuthBlob, readWindowsCredential, writeWindowsCredential } from './wincred.js';
@@ -117,13 +117,15 @@ export class AntigravityRuntime {
     capacityMutex = new KeyedMutex();
     /** Serializes pre-execution `gen_metadata` checks for parallel tool calls within the same conversation. */
     gateMutex = new KeyedMutex();
+    /** Serializes binary unlock checks/patches per executable path across concurrent slots. */
+    unlockMutex = new KeyedMutex();
     /** Re-answer budget of each conversation's current user turn; survives ACP session replacement. */
     turnBudgets = new WeakMap();
     /** Turns created to recover a warm ACP session after a transient upstream network blip (at most one retry without progress). */
     transportRetries = new WeakSet();
-    /** Latest real context window ceiling observed from `agy` `gen_metadata` (`f1.9.10.4`) per model id. */
+    /** Latest real context window ceiling observed from `agy` `gen_metadata` (`f1.9.10.4`), keyed by `${accountId}\0${model}`. */
     observedAgyWindows = new Map();
-    /** Models whose `observedAgyWindows` entry was seeded from `session-index.json` (not yet refreshed by a live turn). */
+    /** `${accountId}\0${model}` keys whose `observedAgyWindows` entry was seeded from `session-index.json` (not yet refreshed by a live turn). */
     persistedAgyWindows = new Set();
     fingerprints = new RunFingerprintCache();
     winCredReadCache = new Map();
@@ -159,9 +161,10 @@ export class AntigravityRuntime {
         }
         this.sessions = new SessionStore(join(this.primaryHome, 'session-index.json'));
         for (const entry of this.sessions.list().sort((a, b) => a.updatedAt - b.updatedAt)) {
-            if (entry.model !== undefined && entry.agyContextWindow !== undefined && entry.agyContextWindow > 0) {
-                this.observedAgyWindows.set(entry.model, entry.agyContextWindow);
-                this.persistedAgyWindows.add(entry.model);
+            if (entry.accountId.length > 0 && entry.model !== undefined && entry.agyContextWindow !== undefined && entry.agyContextWindow > 0) {
+                const winKey = this.observedWindowKey(entry.accountId, entry.model);
+                this.observedAgyWindows.set(winKey, entry.agyContextWindow);
+                this.persistedAgyWindows.add(winKey);
             }
         }
         this.catalog = new ModelCatalog(join(this.primaryHome, 'catalog.json'));
@@ -266,7 +269,9 @@ export class AntigravityRuntime {
             || conv.resumeTransportKey !== undefined) {
             return;
         }
-        const observedWindow = conv.model !== undefined ? this.observedAgyWindows.get(conv.model) : undefined;
+        const observedWindow = conv.model !== undefined
+            ? this.observedAgyWindows.get(this.observedWindowKey(conv.accountId, conv.model))
+            : undefined;
         this.sessions.save(conv.dshSessionId, {
             acpSessionId: conv.sessionId,
             accountId: conv.accountId,
@@ -342,20 +347,47 @@ export class AntigravityRuntime {
         const ceiling = this.primaryPreflight()?.unlock.status === 'unlocked' ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW;
         return discovered !== undefined && discovered > 0 ? Math.min(discovered, ceiling) : ceiling;
     }
+    observedWindowKey(accountId, model) {
+        return `${accountId}\0${model}`;
+    }
+    resolveAccountForSession(sessionId) {
+        if (sessionId !== undefined && sessionId.length > 0) {
+            for (const conv of this.conversations.values()) {
+                if (conv.dshSessionId === sessionId && conv.accountId !== undefined)
+                    return conv.accountId;
+            }
+            const pinned = this.sessionAccountPins.get(sessionId)?.accountId;
+            if (pinned !== undefined && this.slots.has(pinned))
+                return pinned;
+            const persisted = this.sessions.get(sessionId)?.accountId;
+            if (persisted !== undefined && this.slots.has(persisted))
+                return persisted;
+        }
+        if (this.lastAccount !== undefined && this.slots.has(this.lastAccount))
+            return this.lastAccount;
+        if (this.activeAccountId !== undefined && this.slots.has(this.activeAccountId))
+            return this.activeAccountId;
+        return this.pool.list().find(l => l.enabled)?.id;
+    }
     /**
      * Safe real-token compaction guard strictly below `agy`'s silent internal
      * `STEP_TYPE_CHECKPOINT` trigger (`786,432` unlocked / `204,800` locked).
      * Keeps DSH's visible `compaction/summary` ahead of `agy`'s invisible checkpoint.
      */
-    agySafeCompactionTokensFor(model) {
+    agySafeCompactionTokensFor(model, sessionId) {
         if (model !== undefined && model.startsWith('gpt-oss'))
             return undefined;
-        const preflight = this.primaryPreflight();
+        const accountId = this.resolveAccountForSession(sessionId);
+        const slot = accountId !== undefined ? this.slots.get(accountId) : undefined;
+        const preflight = slot?.preflight ?? this.primaryPreflight();
         const declared = model !== undefined && model.length > 0 ? this.contextWindowFor(model) : this.contextWindow();
         const dsh80 = Math.floor(declared * 0.8);
-        const observed = model !== undefined && model.length > 0 ? this.observedAgyWindows.get(model) : undefined;
-        const isStalePreUnlock = model !== undefined
-            && this.persistedAgyWindows.has(model)
+        const winKey = accountId !== undefined && model !== undefined && model.length > 0
+            ? this.observedWindowKey(accountId, model)
+            : undefined;
+        const observed = winKey !== undefined ? this.observedAgyWindows.get(winKey) : undefined;
+        const isStalePreUnlock = winKey !== undefined
+            && this.persistedAgyWindows.has(winKey)
             && preflight?.unlock.status === 'unlocked'
             && observed !== undefined
             && observed < 700_000
@@ -531,6 +563,8 @@ export class AntigravityRuntime {
         if (next.visibleModels !== undefined)
             this.catalog.applyVisibility(this.providerVisible());
         if (next.contextWindow !== undefined || next.accounts !== undefined) {
+            this.observedAgyWindows.clear();
+            this.persistedAgyWindows.clear();
             const primaryPreflight = this.primaryPreflight();
             const primaryUnlocked = primaryPreflight !== undefined ? primaryPreflight.unlock.status === 'unlocked' : undefined;
             for (const slot of this.slots.values()) {
@@ -846,8 +880,8 @@ export class AntigravityRuntime {
             }
             if (this.recomputeUnionCatalog()) {
                 this.notifyModelsChanged();
-                return;
             }
+            return;
         }
         else if (acpTier !== undefined && this.health !== undefined) {
             const models = slot.availableModels ?? [];
@@ -1503,7 +1537,7 @@ export class AntigravityRuntime {
         }
         catch (error) {
             if (!silent)
-                this.lastError = error instanceof Error ? error.message : String(error);
+                this.lastError = redactSecrets(error instanceof Error ? error.message : String(error));
             throw error;
         }
     }
@@ -1537,13 +1571,19 @@ export class AntigravityRuntime {
         this.logins.clear();
         this.loginGenerations.clear();
         for (const conv of this.conversations.values()) {
-            if (conv.turn === undefined)
+            if (conv.resumeTransportKey !== undefined) {
+                this.sessions.forget(conv.dshSessionId);
+            }
+            else if (conv.turn === undefined) {
                 this.persistConversation(conv);
-            else
+            }
+            else {
                 conv.turn.abandon('The harness provider was unloaded.');
+            }
         }
         this.conversations.clear();
         this.tenants.clear();
+        this.usedTurnTags.clear();
         for (const [key, draining] of this.closingTenants.entries()) {
             clearTimeout(draining.timer);
             this.bridge.forgetTenant(key);
@@ -1732,10 +1772,14 @@ export class AntigravityRuntime {
             }
         }
         finally {
-            release();
-            if (conv !== undefined) {
-                conv.opening = false;
-                await this.afterStep(conv);
+            try {
+                if (conv !== undefined) {
+                    conv.opening = false;
+                    await this.afterStep(conv);
+                }
+            }
+            finally {
+                release();
             }
         }
     }
@@ -1903,7 +1947,12 @@ export class AntigravityRuntime {
             }
             conv.dirty = true;
         }
-        if (conv.turn !== undefined && conv.turn.pendingCalls.size > 0) {
+        if (conv.turn !== undefined
+            && conv.turn.pendingCalls.size > 0
+            && conv.sessionId !== undefined
+            && conv.process === proc
+            && !conv.dirty
+            && !conv.turn.finished) {
             if (!historyPrefixIntact(conv, systemText, preparedMessages)) {
                 this.dropTurn(conv, 'The conversation history was compacted or rewritten; rebuilding the session from the harness history.');
             }
@@ -2011,7 +2060,7 @@ export class AntigravityRuntime {
      */
     async *reanswer(conv, slot, proc, options, effort, system, messages, activeSchemas, tools, engineMode, promptCloak, effectiveCwd, sandboxMode, writableRoots) {
         const state = conv.reanswer;
-        const reanswerMessages = engineMode === 'native' ? messages : options.messages;
+        const reanswerMessages = messages;
         const fresh = state.freshSession || conv.sessionId === undefined;
         const original = state.blocks;
         state.awaiting = false;
@@ -2021,11 +2070,11 @@ export class AntigravityRuntime {
         let blocks;
         if (fresh) {
             // A cold session that never finished a round is replaced with its own prompt
-            // replayed verbatim; a session whose recorded blocks were incremental gets a
-            // full history replay instead, so escaping the poisoned session never loses
-            // the conversation that session was already carrying.
-            const replayEscaped = state.blocksAreReplay !== true && original.length > 0;
-            await this.resetSession(conv);
+            // replayed verbatim; a session whose recorded blocks were incremental or empty
+            // (e.g. a tool-result step) gets a full history replay instead, so escaping
+            // the poisoned session never loses the conversation that session was carrying.
+            const replayEscaped = state.blocksAreReplay !== true || original.length === 0;
+            await this.resetSession(conv, false, true);
             const plan = replayEscaped
                 ? planPrompt(conv, system, reanswerMessages, this.host.config.provider)
                 : undefined;
@@ -2262,13 +2311,16 @@ export class AntigravityRuntime {
             const max = Math.max(1, this.host.config.maxLiveSessions);
             if (this.conversations.size >= max) {
                 const idle = [...this.conversations.values()]
-                    .filter(c => c.turn === undefined && !c.opening)
+                    .filter(c => c.turn === undefined && !c.opening && c.resumeTransportKey === undefined && !c.reanswer.awaiting)
                     .sort((a, b) => a.lastUsed - b.lastUsed);
                 while (this.conversations.size >= max && idle.length > 0) {
                     const victim = idle.shift();
-                    this.persistConversation(victim);
+                    if (victim.resumeTransportKey !== undefined)
+                        this.sessions.forget(victim.dshSessionId);
+                    else
+                        this.persistConversation(victim);
                     this.conversations.delete(victim.key);
-                    await this.resetSession(victim, true);
+                    await this.resetSession(victim, victim.resumeTransportKey === undefined);
                 }
             }
             if (this.conversations.size >= max) {
@@ -2325,6 +2377,7 @@ export class AntigravityRuntime {
             usageSource: undefined,
             genMetaCursor: -1,
             usageCursor: -1,
+            genBilledCount: 0,
             backfilledSteps: 0,
             checkpointCount: 0,
             lastReportedContextTokens: 0,
@@ -2424,7 +2477,7 @@ export class AntigravityRuntime {
                 slot.engineMode = undefined;
                 slot.frontCwd = undefined;
                 slot.state = 'error';
-                slot.error = error instanceof Error ? error.message : String(error);
+                slot.error = redactSecrets(error instanceof Error ? error.message : String(error));
                 this.lastError = slot.error;
             }
             else if (this.disposed) {
@@ -2471,7 +2524,8 @@ export class AntigravityRuntime {
             const version = await readVersion(binary, this.host.runCommand);
             assertSupportedAgyVersion(version, binary);
             const script = config.patchScript.length > 0 ? config.patchScript : defaultPatchScript();
-            const unlock = await checkUnlock(binary, script, config.autoPatch, this.host.runCommand);
+            const unlockRelease = await this.unlockMutex.acquire(binary);
+            const unlock = await checkUnlock(binary, script, config.autoPatch, this.host.runCommand).finally(unlockRelease);
             this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`);
             const desiredPreset = this.effectiveSlotContextPreset(slot, unlock.status === 'unlocked');
             await ensureLayout(slot.layout, this.host.runCommand, this.platform, engineMode, desiredPreset);
@@ -2508,7 +2562,10 @@ export class AntigravityRuntime {
             return;
         const config = this.host.config;
         const script = config.patchScript.length > 0 ? config.patchScript : defaultPatchScript();
-        const unlock = await checkUnlock(slot.preflight.binary, script, config.autoPatch, this.host.runCommand).catch(() => undefined);
+        const unlockRelease = await this.unlockMutex.acquire(slot.preflight.binary);
+        const unlock = await checkUnlock(slot.preflight.binary, script, config.autoPatch, this.host.runCommand)
+            .catch(() => undefined)
+            .finally(unlockRelease);
         if (unlock === undefined)
             return;
         const version = binaryChanged
@@ -2530,9 +2587,10 @@ export class AntigravityRuntime {
             slot.frontCwd = undefined;
             if (!this.disposed) {
                 slot.state = 'error';
-                slot.error = error.message;
-                this.lastError = error.message;
-                this.host.log.warn(`antigravity-acp: [${slot.layout.id}] ${error.message}`);
+                const safeMsg = redactSecrets(error.message);
+                slot.error = safeMsg;
+                this.lastError = safeMsg;
+                this.host.log.warn(`antigravity-acp: [${slot.layout.id}] ${safeMsg}`);
             }
         }
         for (const conv of this.conversations.values()) {
@@ -2544,7 +2602,11 @@ export class AntigravityRuntime {
                 this.sessions.forget(conv.dshSessionId);
             }
             if (crashedMidTurn) {
-                conv.turn?.events.push({ kind: 'error', error: new LlmError(labeled('TRANSPORT', `Antigravity ACP process exited: ${error.message}`), 'TRANSPORT') });
+                const exitReason = `Antigravity ACP process exited: ${error.message}`;
+                conv.turn?.abandon(exitReason);
+                conv.turn?.events.push({ kind: 'error', error: new LlmError(labeled('TRANSPORT', exitReason), 'TRANSPORT') });
+                conv.turn = undefined;
+                conv.knownIds = undefined;
             }
             else {
                 this.persistConversation(conv);
@@ -2732,7 +2794,7 @@ export class AntigravityRuntime {
             throw error;
         }
     }
-    async resetSession(conv, keepPersisted = false) {
+    async resetSession(conv, keepPersisted = false, keepHealth = false) {
         if (!keepPersisted)
             this.sessions.forget(conv.dshSessionId);
         this.closeAndDrainTenant(conv.process, conv.sessionId, conv.tenantKey, conv.tenantSecret);
@@ -2753,7 +2815,9 @@ export class AntigravityRuntime {
         conv.knownTools.clear();
         conv.reportedToolCalls.clear();
         this.resetUsageReading(conv);
-        conv.health = conv.health.reset();
+        conv.health = keepHealth
+            ? conv.health.reset({ keep: ['interceptedSteps', 'lastInterceptedState', 'agyCompactions', 'lastAgyCompaction', 'lastReplayTruncation'] })
+            : conv.health.reset();
         conv.reanswer = freshReanswer();
         conv.resumeTransportKey = undefined;
         conv.knownIds = undefined;
@@ -2779,9 +2843,18 @@ export class AntigravityRuntime {
      * @param dbPath - path to its session DB.
      */
     pinUsageCursors(conv, dbPath) {
-        conv.genMetaCursor = peekMaxGenMetadataIdx(dbPath);
-        conv.usageCursor = peekMaxModelStepIdx(dbPath);
-        conv.checkpointCount = countCheckpointSteps(dbPath);
+        const state = peekSessionUsageState(dbPath);
+        const wasFreshPin = conv.genMetaCursor < 0;
+        if (state.maxGenIdx > conv.genMetaCursor) {
+            const skipped = readGenUsageAfter(dbPath, conv.genMetaCursor);
+            conv.genBilledCount += skipped?.calls ?? 0;
+        }
+        if (wasFreshPin && state.completedSteps > conv.genBilledCount) {
+            conv.backfilledSteps = Math.max(conv.backfilledSteps, state.completedSteps - conv.genBilledCount);
+        }
+        conv.genMetaCursor = state.maxGenIdx;
+        conv.usageCursor = state.maxStepIdx;
+        conv.checkpointCount = state.checkpointCount;
     }
     /**
      * Forget everything known about one ACP session's usage reading: its cursors, the
@@ -2792,6 +2865,7 @@ export class AntigravityRuntime {
         conv.usageSource = undefined;
         conv.genMetaCursor = -1;
         conv.usageCursor = -1;
+        conv.genBilledCount = 0;
         conv.backfilledSteps = 0;
         conv.checkpointCount = 0;
         conv.lastReportedContextTokens = 0;
@@ -2851,10 +2925,12 @@ export class AntigravityRuntime {
         conv.genMetaCursor = batch.maxIdx;
         if (batch.calls === 0)
             return undefined;
+        conv.genBilledCount += batch.calls;
         for (const step of batch.steps) {
-            if (step.cwmMaxTokens !== undefined && step.cwmMaxTokens >= 64_000) {
-                this.observedAgyWindows.set(model, step.cwmMaxTokens);
-                this.persistedAgyWindows.delete(model);
+            if (conv.accountId !== undefined && step.cwmMaxTokens !== undefined && step.cwmMaxTokens >= 64_000) {
+                const winKey = this.observedWindowKey(conv.accountId, model);
+                this.observedAgyWindows.set(winKey, step.cwmMaxTokens);
+                this.persistedAgyWindows.delete(winKey);
             }
         }
         conv.turn?.stageStepUsage(batch);
@@ -2872,18 +2948,29 @@ export class AntigravityRuntime {
      * @param effort - resolved reasoning effort.
      */
     reconcileTurnUsage(conv, dbPath, model, effort) {
-        const stepsDone = readModelStepsAfter(dbPath, -1)?.calls ?? 0;
-        const genBilled = readGenUsageAfter(dbPath, -1)?.calls ?? 0;
-        const missing = stepsDone - genBilled - conv.backfilledSteps;
+        const stepsDone = countCompletedModelSteps(dbPath);
+        let missing = stepsDone - conv.genBilledCount - conv.backfilledSteps;
         if (missing <= 0)
             return;
+        const lateGen = readGenUsageAfter(dbPath, conv.genMetaCursor);
+        if (lateGen !== undefined) {
+            conv.genMetaCursor = lateGen.maxIdx;
+            if (lateGen.calls > 0) {
+                conv.genBilledCount += lateGen.calls;
+                conv.turn?.stageStepUsage(lateGen);
+                conv.health.observeGenBatchHealth(model, effort, lateGen, false, false);
+                missing = stepsDone - conv.genBilledCount - conv.backfilledSteps;
+                if (missing <= 0)
+                    return;
+            }
+        }
         const gap = readModelStepTail(dbPath, missing);
         if (gap === undefined)
             return;
         conv.backfilledSteps += gap.calls;
         conv.turn?.stageStepUsage(gap);
         conv.health.observeStepBatchHealth(model, effort, gap);
-        this.host.log.warn(`antigravity-acp: usage-gap ${basename(dbPath)}: back-filled ${gap.usage.totalTokens ?? 0} tokens from ${gap.calls} completed step(s) that gen_metadata never billed (${stepsDone} steps, ${genBilled} billed generations)`);
+        this.host.log.warn(`antigravity-acp: usage-gap ${basename(dbPath)}: back-filled ${gap.usage.totalTokens ?? 0} tokens from ${gap.calls} completed step(s) that gen_metadata never billed (${stepsDone} steps, ${conv.genBilledCount} billed generations)`);
     }
     async *pump(conv, slot, proc, options, effort, ctx) {
         const turn = conv.turn;
@@ -3016,6 +3103,7 @@ export class AntigravityRuntime {
                 // identical request and the plugin can re-answer in place.
                 conv.promptGen++;
                 conv.reportedToolCalls.clear();
+                turn.abandon('Re-answering on a healthier route.');
                 if (conv.turn === turn)
                     conv.turn = undefined;
                 if (failureCode(error) === 'DEGRADED_ROUTE')
@@ -3339,7 +3427,7 @@ export class AntigravityRuntime {
         this.sessions.forget(conv.dshSessionId);
     }
     isIdle(conv) {
-        return conv.turn === undefined && !conv.opening;
+        return conv.turn === undefined && !conv.opening && conv.resumeTransportKey === undefined && !conv.reanswer.awaiting;
     }
     async afterStep(conv) {
         conv.lastUsed = Date.now();
@@ -3348,7 +3436,9 @@ export class AntigravityRuntime {
         const idle = this.isIdle(conv);
         if (idle && (conv.purpose !== MAIN_PURPOSE || conv.key.startsWith('anon-'))) {
             await this.resetSession(conv);
-            this.conversations.delete(conv.key);
+            if (this.conversations.get(conv.key) === conv && this.isIdle(conv)) {
+                this.conversations.delete(conv.key);
+            }
             return;
         }
         if (idle && conv.sessionId === undefined && this.conversations.get(conv.key) === conv) {
@@ -3388,50 +3478,68 @@ export class AntigravityRuntime {
             return undefined;
         const model = conv.model ?? 'gemini-4-hydrogen';
         const effort = conv.effort ?? this.defaultEffort();
-        let verdict;
         const unlock = await this.gateMutex.acquire(conv.key);
         try {
+            // Parallel sibling tool calls within the same model step share one `gen_metadata`
+            // row: reuse the already-decided gate verdict in 0ms without 45ms dead polling or
+            // letting a sibling execute after the first call refused a degraded generation.
+            if (turn.gateStep === turn.toolSteps) {
+                return turn.gateRefused;
+            }
+            const beforeCursor = conv.genMetaCursor;
             // The merged read judges the generation that is about to run this tool call and
             // stages its usage for the step that ends when the call is handed over.
-            verdict = await this.readGenStepSample(conv, dbPath, model, effort, { isToolStep: true });
+            const verdict = await this.readGenStepSample(conv, dbPath, model, effort, { isToolStep: true });
+            const observedRow = conv.genMetaCursor > beforeCursor;
+            if (verdict?.degraded !== true) {
+                if (observedRow) {
+                    turn.gateStep = turn.toolSteps;
+                    turn.gateRefused = undefined;
+                }
+                return undefined;
+            }
+            if (signal.aborted) {
+                return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true };
+            }
+            // Speed, cache-granularity, and thinking-depth signals are evidence about the
+            // route, not about this tool call: outside the intervention level, or once the
+            // user turn's re-answer budget is spent, the call goes to the harness, whose own
+            // permissions and approvals still apply, and the verdict stays on record.
+            if (!this.intervenes(verdict) || !this.spendReanswer(conv)) {
+                conv.health.recordDeliveredHit(verdict, model);
+                if (this.intervenes(verdict)) {
+                    this.host.log.warn(`antigravity-acp: re-answer budget spent for ${conv.key}; handing the flagged tool call to the harness (${describeVerdict(verdict)})`);
+                }
+                turn.gateStep = turn.toolSteps;
+                turn.gateRefused = undefined;
+                return undefined;
+            }
+            conv.health.noteDegradedAttempt(verdict, model);
+            this.host.log.warn(`antigravity-acp: refusing a flagged ${model} tool call in ${conv.key} and re-asking (${describeVerdict(verdict)})`);
+            // The refused generation is never delivered, so its usage is never reported.
+            turn.discardStagedUsage();
+            // Only a cold session that never finished a round cannot be continued in
+            // place once its turn was cancelled mid-tool-call; a reroll that already failed
+            // once escapes too, because the fallback pool's block cache keeps matching the prefix.
+            conv.reanswer.freshSession = (conv.reanswer.rounds === 0 && turn.toolSteps === 0)
+                || conv.reanswer.granted >= SAME_SESSION_REANSWERS;
+            if (conv.sessionId !== undefined)
+                conv.process?.cancel(conv.sessionId);
+            turn.events.push({ kind: 'error', error: degradedRouteError() });
+            const refused = {
+                content: [{
+                        type: 'text',
+                        text: 'The harness is re-answering this request, so this tool call was NOT executed and no state changed.',
+                    }],
+                isError: true,
+            };
+            turn.gateStep = turn.toolSteps;
+            turn.gateRefused = refused;
+            return refused;
         }
         finally {
             unlock();
         }
-        if (verdict?.degraded !== true)
-            return undefined;
-        if (signal.aborted)
-            return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true };
-        // Speed, cache-granularity, and thinking-depth signals are evidence about the
-        // route, not about this tool call: outside the intervention level, or once the
-        // user turn's re-answer budget is spent, the call goes to the harness, whose own
-        // permissions and approvals still apply, and the verdict stays on record.
-        if (!this.intervenes(verdict) || !this.spendReanswer(conv)) {
-            conv.health.recordDeliveredHit(verdict, model);
-            if (this.intervenes(verdict)) {
-                this.host.log.warn(`antigravity-acp: re-answer budget spent for ${conv.key}; handing the flagged tool call to the harness (${describeVerdict(verdict)})`);
-            }
-            return undefined;
-        }
-        conv.health.noteDegradedAttempt(verdict, model);
-        this.host.log.warn(`antigravity-acp: refusing a flagged ${model} tool call in ${conv.key} and re-asking (${describeVerdict(verdict)})`);
-        // The refused generation is never delivered, so its usage is never reported.
-        turn.discardStagedUsage();
-        // Only a cold session that never finished a round cannot be continued in
-        // place once its turn was cancelled mid-tool-call; a reroll that already failed
-        // once escapes too, because the fallback pool's block cache keeps matching the prefix.
-        conv.reanswer.freshSession = (conv.reanswer.rounds === 0 && turn.toolSteps === 0)
-            || conv.reanswer.granted >= SAME_SESSION_REANSWERS;
-        if (conv.sessionId !== undefined)
-            conv.process?.cancel(conv.sessionId);
-        turn.events.push({ kind: 'error', error: degradedRouteError() });
-        return {
-            content: [{
-                    type: 'text',
-                    text: 'The harness is re-answering this request, so this tool call was NOT executed and no state changed.',
-                }],
-            isError: true,
-        };
     }
     /**
      * Live intervention level of the route-health fingerprint: the settings-card
@@ -3814,6 +3922,13 @@ export class AntigravityRuntime {
                         target = this.slotFor(accountId);
                     }
                     this.sessionAccountPins.set(sessionId, { accountId: target.layout.id, updatedAt: Date.now() });
+                    if (this.sessionAccountPins.size > 256) {
+                        const oldest = [...this.sessionAccountPins.entries()]
+                            .sort((a, b) => a[1].updatedAt - b[1].updatedAt)
+                            .slice(0, this.sessionAccountPins.size - 256);
+                        for (const [oldSid] of oldest)
+                            this.sessionAccountPins.delete(oldSid);
+                    }
                     writeSessionAccountPins(this.sessionAccountsFile, this.sessionAccountPins);
                     // Reset only this session's old ACP session if it was bound to a different
                     // account, leaving every other conversation and ACP front process untouched.
@@ -4409,6 +4524,8 @@ export class AntigravityRuntime {
      * never collide within a durable session.
      */
     nextTurnTag(messages) {
+        if (this.usedTurnTags.size > 4_096)
+            this.usedTurnTags.clear();
         collectUsedTurnTags(messages, this.usedTurnTags);
         for (;;) {
             const candidate = randomBytes(6).toString('hex');
@@ -4518,11 +4635,11 @@ async function readLoginUrl(child, timeoutMs) {
                 child.stdout.on('data', onPostData);
                 void child.exited.then(() => { child.stdout.off('data', onPostData); }, () => { child.stdout.off('data', onPostData); });
             }
-            const diag = [child.stderrTail().trim(), buffer.trim()].filter(Boolean).join(' ').slice(0, 300);
+            const diag = redactSecrets([child.stderrTail().trim(), buffer.trim()].filter(Boolean).join(' ')).slice(0, 300);
             resolve({
                 url,
                 detail: foundUrl ? '' : diag,
-                outputTail: () => postPrompt.replace(/^[\r\n\s]+|[\r\n\s]+$/g, ''),
+                outputTail: () => redactSecrets(postPrompt.replace(/^[\r\n\s]+|[\r\n\s]+$/g, '')),
             });
         };
         const onInitialData = (chunk) => {

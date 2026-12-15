@@ -299,7 +299,22 @@ window.__ModuleLoader__.load({
       if (family === 'claude') return t('Claude and GPT', 'Claude 与 GPT')
       return t('Antigravity', 'Antigravity')
     }
-    const isWeeklyBucket = (b) => !!b && (b.window === 'weekly' || /week/i.test(b.id || '') || /week/i.test(b.name || ''))
+    const safeHttpsUrl = (raw) => {
+      if (typeof raw !== 'string') return ''
+      const trimmed = raw.trim()
+      if (!/^https:\/\/[^\s"'<>\u0000-\u001f\u007f]+$/i.test(trimmed)) return ''
+      if (typeof URL === 'function') {
+        try {
+          const parsed = new URL(trimmed)
+          return parsed.protocol === 'https:' ? trimmed : ''
+        } catch {
+          return ''
+        }
+      }
+      return trimmed
+    }
+
+    const isWeeklyBucket = (b) => !!b && (b.window === 'weekly' || /week|\b7\s*d\b/i.test(b.id || '') || /week|\b7\s*d\b|7\s*天/i.test(b.name || ''))
     const isShortBucket = (b) => !!b && (b.window === '5h' || /\b5\s*h\b|five[-_\s]*hour/i.test(b.id || '') || /\b5\s*h\b|5\s*小时|five[-_\s]*hour/i.test(b.name || ''))
     // A 5-hour window with no reset is paused: the CLI omits reset_time and sets
     // remaining_fraction to 1 once the weekly window is spent. Showing that as
@@ -1220,8 +1235,8 @@ window.__ModuleLoader__.load({
       const fromRef = React.useRef(targetNum)
       React.useEffect(() => {
         const from = fromRef.current
-        fromRef.current = targetNum
         if (prefersReducedMotion() || from === targetNum) {
+          fromRef.current = targetNum
           setDisplay(targetNum)
           return undefined
         }
@@ -1231,7 +1246,9 @@ window.__ModuleLoader__.load({
         const tick = () => {
           const p = Math.min(1, Math.max(0, (Date.now() - startedAt) / duration))
           const eased = 1 - Math.pow(1 - p, 3)
-          setDisplay(from + (targetNum - from) * eased)
+          const nextVal = from + (targetNum - from) * eased
+          fromRef.current = nextVal
+          setDisplay(nextVal)
           if (p < 1) timer = setTimeout(tick, 30)
         }
         timer = setTimeout(tick, 30)
@@ -1851,11 +1868,6 @@ window.__ModuleLoader__.load({
       const seqRef = React.useRef(0)
       const accountRows = Array.isArray(props.accounts) ? props.accounts.filter((a) => a && typeof a === 'object') : []
       const isWin = props.platform === 'win32'
-      // Roll-up values are read through hooks before any early return.
-      const kpiTotal = useCountUp(snapshot && snapshot.totals ? snapshot.totals.totalTokens : 0)
-      const kpiInput = useCountUp(snapshot && snapshot.totals ? snapshot.totals.inputTokens : 0)
-      const kpiCache = useCountUp(snapshot && snapshot.totals ? snapshot.totals.cacheReadTokens : 0)
-      const kpiOutput = useCountUp(snapshot && snapshot.totals ? snapshot.totals.outputTokens : 0)
       const effectiveAccountId = accountId !== 'all' && accountRows.length > 0 && !accountRows.some((a) => a.id === accountId)
         ? 'all'
         : accountId
@@ -1913,7 +1925,7 @@ window.__ModuleLoader__.load({
           ], value: range, onChange: setRange }),
           accountRows.length > 0 ? h(AccountSelect, {
             align: 'left', name: 'dash-account', 'aria-label': t('Usage account', '用量账号'),
-            items: accountItems, value: s ? s.accountId : effectiveAccountId, onChange: setAccountId,
+            items: accountItems, value: effectiveAccountId, onChange: setAccountId,
           }) : null,
           h(Segmented, { name: 'dash-group', 'aria-label': t('Group models', '模型分组'), items: [
             { value: 'family', label: t('By model', '按模型') },
@@ -1924,13 +1936,13 @@ window.__ModuleLoader__.load({
             t('Include standalone CLI', '含独立 CLI')) : null),
         error ? h('div', { role: 'alert', className: 'dsh-agy-error-text' }, error) : null,
         h('div', { className: 'dsh-agy-kpi-grid' },
-          h(KpiCard, { accent: 'var(--dsw-alias-state-business-primary, #4176e6)', label: t('Total tokens', '总消耗'), value: kpiTotal, dataKey: 'total',
+          h(KpiCard, { accent: 'var(--dsw-alias-state-business-primary, #4176e6)', label: t('Total tokens', '总消耗'), value: totals.totalTokens, dataKey: 'total',
             subs: [[t('API list price', 'API 牌价'), `≈ ${formatUsd(totals.estimatedUsd)}`]] }),
-          h(KpiCard, { accent: '#3b82f6', label: t('Uncached input', '非缓存输入'), value: kpiInput, dataKey: 'input',
+          h(KpiCard, { accent: '#3b82f6', label: t('Uncached input', '非缓存输入'), value: totals.inputTokens, dataKey: 'input',
             subs: [[t('Calls', '调用次数'), formatInt(totals.calls)]] }),
-          h(KpiCard, { accent: '#2e9e6a', label: t('Cache read', '缓存读取'), value: kpiCache, dataKey: 'cache',
+          h(KpiCard, { accent: '#2e9e6a', label: t('Cache read', '缓存读取'), value: totals.cacheReadTokens, dataKey: 'cache',
             subs: [[t('Hit rate', '命中率'), pct(totals.cacheHitRate)], [t('Saved', '节省'), formatUsd(totals.cacheSavingsUsd)]] }),
-          h(KpiCard, { accent: '#f97316', label: t('Output (incl. thinking)', '输出（含思考）'), value: kpiOutput, dataKey: 'output',
+          h(KpiCard, { accent: '#f97316', label: t('Output (incl. thinking)', '输出（含思考）'), value: totals.outputTokens, dataKey: 'output',
             subs: [[t('Thinking', '思考'), tokens(totals.thoughtTokens)]] })),
         h('div', { className: 'dsh-agy-usage-chart-block' },
           h('div', { className: 'dsh-agy-usage-chart-head' },
@@ -1949,10 +1961,11 @@ window.__ModuleLoader__.load({
 
     /** One glassmorphic KPI tile with a colored accent stripe and animated value. */
     function KpiCard(props) {
+      const animatedValue = useCountUp(props.value)
       return h('div', { className: 'dsh-agy-kpi', 'data-agy-kpi': props.dataKey },
         h('span', { className: 'dsh-agy-kpi-accent', style: { background: props.accent }, 'aria-hidden': 'true' }),
         h('span', { className: 'dsh-agy-kpi-label' }, props.label),
-        h('span', { className: 'dsh-agy-kpi-value' }, tokens(props.value)),
+        h('span', { className: 'dsh-agy-kpi-value' }, tokens(animatedValue)),
         h('span', { className: 'dsh-agy-kpi-sub' },
           ...(props.subs || []).map(([k, v]) => h('span', { key: k }, `${k} `, h('b', null, v)))))
     }
@@ -2204,7 +2217,7 @@ window.__ModuleLoader__.load({
             t('This account is suspended for Terms of Service violation. Switch to another account or submit an appeal.', '该账号因违反服务条款（ToS）已被停用，请切换其他账号或提交申诉。')),
           h('span', { className: 'dsh-agy-health-banner-actions' },
             h('a', {
-              href: row.tosAppealUrl || DEFAULT_TOS_APPEAL_URL,
+              href: safeHttpsUrl(row.tosAppealUrl) || DEFAULT_TOS_APPEAL_URL,
               target: '_blank',
               rel: 'noreferrer',
               className: 'dsh-agy-health-link',
@@ -2217,8 +2230,8 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dsh-agy-health-banner-text' },
             t('Google requires browser verification before this account can continue.', 'Google 要求在浏览器完成账号验证后才能继续使用。')),
           h('span', { className: 'dsh-agy-health-banner-actions' },
-            row.verificationUrl ? h('a', {
-              href: row.verificationUrl,
+            safeHttpsUrl(row.verificationUrl) ? h('a', {
+              href: safeHttpsUrl(row.verificationUrl),
               target: '_blank',
               rel: 'noreferrer',
               className: 'dsh-agy-health-link',
@@ -2290,16 +2303,16 @@ window.__ModuleLoader__.load({
             'Isolated sign-in: will not overwrite your default Windows login.',
             '独立凭据登录：不会覆盖本机默认 Windows 账号。',
           )) : null,
-          ticket.url ? h('div', { className: 'dsh-agy-ticket-row', 'data-agy-ticket': 'link' },
+          safeHttpsUrl(ticket.url) ? h('div', { className: 'dsh-agy-ticket-row', 'data-agy-ticket': 'link' },
             h('a', {
-              href: ticket.url,
+              href: safeHttpsUrl(ticket.url),
               target: '_blank',
               rel: 'noreferrer',
               className: 'dsh-agy-ticket-link',
-            }, ticket.url),
+            }, safeHttpsUrl(ticket.url)),
             h(CopyButton, {
               kind: 'link',
-              text: ticket.url,
+              text: safeHttpsUrl(ticket.url),
               label: t('Copy sign-in link', '复制授权链接'),
             })) : null,
           ticket.command ? h('div', { className: 'dsh-agy-ticket-row', 'data-agy-ticket': 'command' },
@@ -2314,6 +2327,8 @@ window.__ModuleLoader__.load({
               type: 'text',
               className: 'dsh-agy-input',
               value: props.code,
+              autoComplete: 'off',
+              spellCheck: false,
               placeholder: t('Paste authorization code or callback URL', '粘贴授权码或回调完整链接'),
               'aria-label': t('Authorization code', '授权码'),
               disabled: busy,
@@ -2598,7 +2613,7 @@ window.__ModuleLoader__.load({
       }
 
       const toggleRow = (row) => {
-        const next = profiles().map((profile) => profile.id === row.id ? { ...profile, enabled: row.enabled !== true } : profile)
+        const next = profiles().map((profile) => profile.id === row.id ? { ...profile, enabled: row.enabled === false } : profile)
         void apply(row.id, 'toggle', next)
       }
 
@@ -2961,7 +2976,12 @@ window.__ModuleLoader__.load({
         if (!listLoaded) return undefined
         if (typeof props.client.accounts !== 'function') return undefined
         let live = true
+        let inFlight = false
+        const startedAt = Date.now()
+        const maxPollMs = 15 * 60 * 1000
         const syncEmails = async () => {
+          if (!live || inFlight) return
+          inFlight = true
           try {
             const freshAccounts = await props.client.accounts()
             if (!live || !Array.isArray(freshAccounts)) return
@@ -2982,11 +3002,20 @@ window.__ModuleLoader__.load({
             }
             const status = await props.client.status()
             if (live && typeof props.onStatus === 'function') props.onStatus(status)
-          } catch { /* ignore transient poll errors */ }
+          } catch { /* ignore transient poll errors */ } finally {
+            inFlight = false
+          }
         }
         void syncEmails()
         if (openTicketIds.length === 0) return () => { live = false }
-        const handle = setInterval(() => { void syncEmails() }, 2500)
+        const handle = setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+          if (Date.now() - startedAt > maxPollMs) {
+            clearInterval(handle)
+            return
+          }
+          void syncEmails()
+        }, 2500)
         if (typeof handle?.unref === 'function') handle.unref()
         return () => {
           live = false
@@ -3023,7 +3052,12 @@ window.__ModuleLoader__.load({
                 'data-agy-import-toggle': 'true',
                 'aria-expanded': importOpen,
                 disabled: busy,
-                onClick: () => { setImportOpen(!importOpen); setPanelError(null) },
+                onClick: () => {
+                  const nextOpen = !importOpen
+                  setImportOpen(nextOpen)
+                  if (!nextOpen) { setImportContent(''); setImportRemark('') }
+                  setPanelError(null)
+                },
               }, importOpen ? t('Hide import', '收起导入') : t('Import backup', '导入凭据备份'))
               : null)) : null,
         importOpen ? h('div', { className: 'dsh-agy-import-box', 'data-agy-import-box': 'true' },
@@ -3040,6 +3074,8 @@ window.__ModuleLoader__.load({
           h('textarea', {
             className: 'dsh-agy-textarea',
             value: importContent,
+            autoComplete: 'off',
+            spellCheck: false,
             placeholder: t(
               'Paste OAuth JSON, agy_cred.ps1 backup JSON, or an absolute local backup file path',
               '粘贴 OAuth JSON、agy_cred.ps1 备份 JSON，或直接填入本机备份文件绝对路径',
@@ -3229,10 +3265,12 @@ window.__ModuleLoader__.load({
         : null
       const isWinRuntime = runtimeStatus && runtimeStatus.platform === 'win32'
 
+      const statusSeqRef = React.useRef(0)
       const syncStatus = React.useCallback(() => {
         if (typeof props.client.statusNow !== 'function') return
+        const seq = ++statusSeqRef.current
         props.client.statusNow().then((s) => {
-          if (s && typeof s === 'object') setRuntimeStatus(s)
+          if (seq === statusSeqRef.current && s && typeof s === 'object') setRuntimeStatus(s)
         }).catch(() => undefined)
       }, [props.client])
 
@@ -3377,6 +3415,11 @@ window.__ModuleLoader__.load({
         void refreshUsage(false)
         return undefined
       }, [open, tab, usageSupported, refreshUsage])
+      React.useEffect(() => () => {
+        seqRef.current += 1
+        usageSeqRef.current += 1
+        statusSeqRef.current += 1
+      }, [])
       // A snapshot that answered another view is never painted over the new one.
       const usageView = usage && usage.range === usageRange && usage.accountId === usageAccountId ? usage : null
       const usageAccountItems = [
@@ -3730,7 +3773,7 @@ window.__ModuleLoader__.load({
             h('span', null, t('This account is suspended for Terms of Service violation. Switch accounts below or submit an appeal.', '当前账号因违反服务条款（ToS）已被停用，可在下方切换其他账号或提交申诉。')),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
               h('a', {
-                href: quota.tosAppealUrl || DEFAULT_TOS_APPEAL_URL,
+                href: safeHttpsUrl(quota.tosAppealUrl) || DEFAULT_TOS_APPEAL_URL,
                 target: '_blank',
                 rel: 'noreferrer',
                 className: 'dsh-agy-health-link',
@@ -3749,8 +3792,8 @@ window.__ModuleLoader__.load({
           },
             h('span', null, t('Google requires browser verification before this account can continue.', 'Google 要求先完成浏览器验证后才能继续使用此账号。')),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-              quota.verificationUrl ? h('a', {
-                href: quota.verificationUrl,
+              safeHttpsUrl(quota.verificationUrl) ? h('a', {
+                href: safeHttpsUrl(quota.verificationUrl),
                 target: '_blank',
                 rel: 'noreferrer',
                 className: 'dsh-agy-health-link',

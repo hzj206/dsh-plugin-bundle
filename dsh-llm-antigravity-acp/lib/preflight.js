@@ -10,9 +10,11 @@
  * @module dsh-llm-antigravity-acp/preflight
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { redactSecrets } from './util.js';
 /** Agent id installed in the isolated home. */
 export const BRIDGE_AGENT = 'dsh-bridge';
 /** Minimum official CLI version supporting `agy acp --process-per-session`. */
@@ -191,12 +193,22 @@ export function syncOAuthToken(home, userHome = homedir()) {
         // Destination token file does not exist yet.
     }
     mkdirSync(appData, { recursive: true });
-    copyFileSync(newestSrc.path, dst);
+    const payload = readFileSync(newestSrc.path);
+    const tmp = `${dst}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     try {
-        chmodSync(dst, 0o600);
+        writeFileSync(tmp, payload, { mode: 0o600 });
+        try {
+            chmodSync(tmp, 0o600);
+        }
+        catch { /* Mode bits are advisory on Windows. */ }
+        renameSync(tmp, dst);
     }
-    catch (_advisoryMode) {
-        // Mode bits are advisory on Windows.
+    catch (error) {
+        try {
+            rmSync(tmp, { force: true });
+        }
+        catch { /* best-effort cleanup */ }
+        throw error;
     }
 }
 /**
@@ -349,21 +361,41 @@ export async function checkUnlock(binary, script, apply, run, options = {}) {
         return { status: 'unknown', applied: false, detail: `unlock script not found at ${script}; the 256K default applies` };
     }
     const python = resolvePythonArgv(options);
-    const dry = await run([...python, script, '--binary', binary, '--dry-run'], 120_000);
+    let dry;
+    try {
+        dry = await run([...python, script, '--binary', binary, '--dry-run'], 120_000);
+    }
+    catch (error) {
+        return { status: 'unknown', applied: false, detail: `unlock check failed: ${redactSecrets(error instanceof Error ? error.message : String(error))}` };
+    }
     const text = `${dry.stdout}\n${dry.stderr}`;
-    if (/all gates already unlocked/i.test(text))
+    if (dry.code === 0 && /all gates already unlocked/i.test(text)) {
         return { status: 'unlocked', applied: false, detail: 'context gates already unlocked' };
-    if (!/dry run complete/i.test(text)) {
+    }
+    if (dry.code !== 0 || !/dry run complete/i.test(text)) {
         return { status: 'unknown', applied: false, detail: `unlock check inconclusive (exit ${dry.code ?? 'null'})` };
     }
     if (!apply)
         return { status: 'locked', applied: false, detail: 'binary is locked to 256K and autoPatch is off' };
-    const patched = await run([...python, script, '--binary', binary, '--in-place'], 300_000);
-    if (patched.code !== 0) {
-        return { status: 'locked', applied: false, detail: `unlock failed (exit ${patched.code ?? 'null'}): ${patched.stderr.trim().split('\n').slice(-2).join(' ')}` };
+    let patched;
+    try {
+        patched = await run([...python, script, '--binary', binary, '--in-place'], 300_000);
     }
-    const verify = await run([...python, script, '--binary', binary, '--dry-run'], 120_000);
-    return /all gates already unlocked/i.test(`${verify.stdout}\n${verify.stderr}`)
+    catch (error) {
+        return { status: 'locked', applied: false, detail: `unlock failed: ${redactSecrets(error instanceof Error ? error.message : String(error))}` };
+    }
+    if (patched.code !== 0) {
+        const errTail = redactSecrets(patched.stderr.trim().split('\n').slice(-2).join(' '));
+        return { status: 'locked', applied: false, detail: `unlock failed (exit ${patched.code ?? 'null'}): ${errTail}` };
+    }
+    let verify;
+    try {
+        verify = await run([...python, script, '--binary', binary, '--dry-run'], 120_000);
+    }
+    catch (error) {
+        return { status: 'unknown', applied: true, detail: `unlock applied but verification failed: ${redactSecrets(error instanceof Error ? error.message : String(error))}` };
+    }
+    return verify.code === 0 && /all gates already unlocked/i.test(`${verify.stdout}\n${verify.stderr}`)
         ? { status: 'unlocked', applied: true, detail: 'context gates unlocked by this preflight' }
         : { status: 'unknown', applied: true, detail: 'unlock applied but verification was inconclusive' };
 }
@@ -441,12 +473,21 @@ export function reapOrphanAntigravityProcesses(homes, options) {
             continue;
         if (cmd.includes('/.gemini/') || cmd.includes('Antigravity.app') || cmd.includes('--user-data-dir='))
             continue;
-        const looksLikeAgy = cmd.includes('agy') || cmd.includes('antigravity') || cmd.includes('language_server');
+        const firstToken = (cmd.trim().split(/\s+/)[0] ?? '').replace(/^['"]|['"]$/g, '');
+        const exeName = basename(firstToken).toLowerCase();
+        const looksLikeAgy = exeName === 'agy'
+            || exeName.startsWith('agy-')
+            || exeName.includes('antigravity')
+            || exeName.includes('language_server');
         if (!looksLikeAgy)
             continue;
         let matchesIsolatedRoot = false;
         for (const root of roots) {
-            if (cmd.includes(root)) {
+            const idx = cmd.indexOf(root);
+            if (idx < 0)
+                continue;
+            const after = cmd[idx + root.length];
+            if (after === undefined || after === '/' || after === ' ' || after === '"' || after === "'") {
                 matchesIsolatedRoot = true;
                 break;
             }
@@ -486,6 +527,11 @@ export function pruneOldAcpLogs(roots, options = {}) {
         if (!seen.has(abs)) {
             seen.add(abs);
             dirsToScan.push(abs);
+        }
+        const directGeminiDir = join(abs, 'gemini');
+        if (!seen.has(directGeminiDir) && existsSync(directGeminiDir)) {
+            seen.add(directGeminiDir);
+            dirsToScan.push(directGeminiDir);
         }
         const accountsDir = join(abs, 'accounts');
         try {

@@ -79,6 +79,8 @@ export interface Conversation {
   genMetaCursor: number
   /** Exclusive lower-bound `steps.idx`, used only by the legacy fallback path. */
   usageCursor: number
+  /** Cumulative billed `gen_metadata` rows observed up to `genMetaCursor` for this ACP session. */
+  genBilledCount: number
   /** Completed steps already back-filled from `steps` because `gen_metadata` never billed them. */
   backfilledSteps: number
   /** Completed `STEP_TYPE_CHECKPOINT` (23) rows observed in this ACP session's DB. */

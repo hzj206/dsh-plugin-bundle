@@ -175,12 +175,26 @@ export function updateTokenJsonAfterRefresh(
   existingRaw: string,
   refreshed: { accessToken: string; expiresInSeconds?: number; refreshToken?: string },
 ): string | undefined {
-  const parsed = parseOAuthBlob(existingRaw)
-  if (parsed === undefined) return undefined
+  let jsonText = stripBom(existingRaw).trim()
+  if (jsonText.length === 0) return undefined
+  if (jsonText.startsWith(GO_KEYRING_BASE64_PREFIX)) {
+    try {
+      jsonText = Buffer.from(jsonText.slice(GO_KEYRING_BASE64_PREFIX.length).trim(), 'base64').toString('utf8').trim()
+    } catch {
+      return undefined
+    }
+  }
   try {
-    const outer = JSON.parse(parsed.rawJson) as Record<string, unknown>
-    const expiryIso = new Date(Date.now() + Math.max(60, (refreshed.expiresInSeconds ?? 3500) - 60) * 1000).toISOString()
+    const parsed: unknown = JSON.parse(jsonText)
+    const outer = asRecord(parsed)
+    if (outer === undefined) return undefined
     const nested = asRecord(outer.token)
+    const target = nested ?? outer
+    const hasAccess = typeof target.access_token === 'string' && target.access_token.trim().length > 0
+    const hasRefresh = (typeof target.refresh_token === 'string' && target.refresh_token.trim().length > 0)
+      || (typeof outer.refresh_token === 'string' && outer.refresh_token.trim().length > 0)
+    if (!hasAccess && !hasRefresh) return undefined
+    const expiryIso = new Date(Date.now() + Math.max(60, (refreshed.expiresInSeconds ?? 3500) - 60) * 1000).toISOString()
     if (nested !== undefined) {
       nested.access_token = refreshed.accessToken
       nested.expiry = expiryIso
@@ -256,13 +270,14 @@ if (-not $found) { Write-Output '${NOT_FOUND_MARKER}' }
 `
 
 const WRITE_SCRIPT = `$ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @'
-${CS_WINCRED_TYPE}
-'@
 $target = if ($env:AGY_WINCRED_TARGET) { $env:AGY_WINCRED_TARGET } else { '${WINCRED_TARGET}' }
 $user = if ($env:AGY_WINCRED_USER) { $env:AGY_WINCRED_USER } else { '${WINCRED_USERNAME}' }
 $b64 = $env:AGY_WINCRED_PAYLOAD_B64
+Remove-Item Env:AGY_WINCRED_PAYLOAD_B64 -ErrorAction SilentlyContinue
 if (-not $b64) { throw 'missing credential payload' }
+Add-Type -TypeDefinition @'
+${CS_WINCRED_TYPE}
+'@
 $bytes = [Convert]::FromBase64String($b64)
 $c = New-Object DshAgyWinCred+CREDENTIAL
 $c.Type = ${WINCRED_TYPE_GENERIC}
@@ -364,10 +379,9 @@ export async function writeWindowsCredential(
   if (
     options.expectedEmail !== undefined
     && options.expectedEmail.trim().length > 0
-    && parsed.email !== undefined
-    && parsed.email.toLowerCase() !== options.expectedEmail.trim().toLowerCase()
+    && (parsed.email === undefined || parsed.email.toLowerCase() !== options.expectedEmail.trim().toLowerCase())
   ) {
-    throw new Error(`antigravity-acp: credential email "${parsed.email}" does not match expected account "${options.expectedEmail}"`)
+    throw new Error(`antigravity-acp: credential email "${parsed.email ?? '(missing)'}" does not match expected account "${options.expectedEmail}"`)
   }
 
   const payloadB64 = Buffer.from(parsed.rawJson, 'utf8').toString('base64')

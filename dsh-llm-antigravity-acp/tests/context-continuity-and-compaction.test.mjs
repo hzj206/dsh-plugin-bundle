@@ -9,7 +9,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { AntigravityAdapter } from '../lib/adapter.js'
 import { Config } from '../lib/config.js'
 import { calibrateTokenMeterMeasurement } from '../lib/compaction-calibration.js'
-import { canIncrementallyUpdateSystem, LOCKED_REPLAY_BUDGET_BYTES, replayPromptWithStats } from '../lib/history.js'
+import { canIncrementallyUpdateSystem, cloakProse, LOCKED_REPLAY_BUDGET_BYTES, replayPromptWithStats } from '../lib/history.js'
+import { JsonRpcPeer } from '../lib/jsonrpc.js'
+import { PassThrough } from 'node:stream'
 import { DEFAULT_SEEDED_CONTEXT_WINDOW, prepareHome, presetContextWindowFor } from '../lib/preflight.js'
 import { RouteHealth } from '../lib/route-health.js'
 import { AntigravityRuntime } from '../lib/runtime.js'
@@ -829,4 +831,38 @@ test('v0.6.14: agySafeCompactionTokensFor uses real agy cwmMaxTokens (f1.9.10.4)
   assert.equal(h3Runtime.agySafeCompactionTokensFor('gemini-4-argon'), 740_000, 'stale pre-unlock 512K cache must not cap unlocked 1M binary')
   // Live 900K observation from unlocked agy takes effect cleanly (~684K guard below 720K silent checkpoint).
   assert.equal(h3Runtime.agySafeCompactionTokensFor('claude-opus-5-5'), Math.floor(900_000 * 0.76))
+})
+
+test('Batch 1 stability: cloakProse preserves Windows drive paths, JsonRpcPeer survives error:null, and historyTranscript ignores superseded background duplicates in dropped count', async () => {
+  // 1. Windows drive paths must not get zero-width spaces injected.
+  const cloaked = cloakProse('Inspect C:\\Users\\Administrator\\projects\\ServiceImpl.java and \\\\server\\share\\folder\\file.txt please.')
+  assert.ok(cloaked.includes('C:\\Users\\Administrator\\projects\\ServiceImpl.java'), `Windows drive path corrupted: ${cloaked}`)
+  assert.ok(cloaked.includes('\\\\server\\share\\folder\\file.txt'), `UNC path corrupted: ${cloaked}`)
+
+  // 2. JsonRpcPeer must treat `"error": null` as a valid result without throwing uncaught TypeError.
+  const input = new PassThrough()
+  const output = new PassThrough()
+  const peer = new JsonRpcPeer(input, output, {
+    onNotification: () => undefined,
+    onRequest: async () => null,
+  })
+  const reqPromise = peer.request('ping', {})
+  input.write('{"jsonrpc":"2.0","id":1,"result":{"ok":true},"error":null}\n')
+  const res = await reqPromise
+  assert.deepEqual(res, { ok: true })
+  peer.close(new Error('done'))
+
+  // 3. Trailing superseded background snapshots must not emit false `[N later history messages omitted]` or count as dropped.
+  const h = [
+    userMsg('u1', `Primary task ${'x'.repeat(30_000)}`),
+    { id: 'bg-old', role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: 'old time' }] },
+  ]
+  const liveInput = [
+    { id: 'bg-new', role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: 'new time' }] },
+    userMsg('u2', 'continue'),
+  ]
+  const rep = await replayPromptWithStats(h, liveInput, async () => undefined, 20_000, false)
+  const repText = rep.blocks.filter(b => b.type === 'text').map(b => b.text).join('')
+  assert.doesNotMatch(repText, /later history messages omitted/)
+  assert.equal(rep.droppedMessages, 0)
 })

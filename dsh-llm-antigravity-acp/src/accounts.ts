@@ -518,9 +518,14 @@ export function accountProfileOf(layout: AccountLayout, declaredDisplayName?: st
  */
 export function accountEnv(layout: AccountLayout, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
   // Declared extras come first so the isolation variables below always win: a
-  // profile `env.HOME` must never point two accounts at one credential store.
+  // profile `env.HOME` (or case-variant like `home`/`UserProfile`) must never
+  // point two accounts at one credential store.
   const env: NodeJS.ProcessEnv = { ...layout.env }
   if (!layout.system) {
+    const protectedKeys = new Set(['HOME', 'USERPROFILE', 'WSL_INTEROP', 'DBUS_SESSION_BUS_ADDRESS'])
+    for (const key of Object.keys(env)) {
+      if (protectedKeys.has(key.toUpperCase())) delete env[key]
+    }
     env.HOME = layout.homeDir
     // Without a session bus the keyring implementation cannot reach a desktop
     // secret service and falls back to the account's own credential file.
@@ -907,7 +912,9 @@ export class AccountPool {
   exhaust(id: string, family: CooldownKey, until: number, reason?: string): void {
     const entry = this.entries.get(id)
     if (entry === undefined) return
-    entry.cooldowns.set(family, Math.max(until, Date.now() + 1_000))
+    const existing = entry.cooldowns.get(family) ?? 0
+    const nextUntil = Math.max(existing, until, Date.now() + 1_000)
+    entry.cooldowns.set(family, nextUntil)
     if (reason !== undefined && reason.length > 0) entry.reasons.set(family, reason)
     else entry.reasons.delete(family)
   }

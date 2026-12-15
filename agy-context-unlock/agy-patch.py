@@ -684,20 +684,20 @@ def _patch_gate3b_in_func(data, funcs, func_name, text_va, text_off, arch):
                     if wn == 0xD503201F or (wn & 0xFC000000) == 0x14000000:
                         return False, f"[Gate 3B] {func_name}: already patched"
                     # tbnz/cbnz (skip-when-false polarity): NOP falls through to return defaultCp
-                    if (wn & 0xFFFE001F) == 0x37000000 or (wn & 0x7F00001F) == 0x35000000:
+                    if (wn & 0xFFF8001F) == 0x37000000 or (wn & 0x7F00001F) == 0x35000000:
                         data[fn_off + scan + 4:fn_off + scan + 8] = NOP_ARM64
                         return True, (
                             f"[Gate 3B] {func_name}: bypassed HasFlag "
                             f"override @ {fn_va + scan + 4:#x}"
                         )
                     # tbz (imm14) / cbz (imm19) jumping over override to return defaultCp -> unconditional b <target>
-                    if (wn & 0xFFFE001F) == 0x36000000:  # tbz w0, #0, rel14
+                    if (wn & 0xFFF8001F) == 0x36000000:  # tbz w0, #0, rel14
                         imm14 = (wn >> 5) & 0x3FFF
                         if imm14 & 0x2000:
                             imm14 -= 0x4000
                         target = fn_va + scan + 4 + imm14 * 4
                         if 0 < imm14 * 4 and scan + 4 + imm14 * 4 < len(body):
-                            data[fn_off + scan + 4:fn_off + scan + 8] = encode_b(fn_va + scan + 4, target)
+                            struct.pack_into("<I", data, fn_off + scan + 4, encode_b(fn_va + scan + 4, target))
                             return True, (
                                 f"[Gate 3B] {func_name}: bypassed HasFlag "
                                 f"override @ {fn_va + scan + 4:#x} (tbz -> b)"
@@ -706,7 +706,7 @@ def _patch_gate3b_in_func(data, funcs, func_name, text_va, text_off, arch):
                         imm19 = _decode_imm19(wn)
                         target = fn_va + scan + 4 + imm19 * 4
                         if 0 < imm19 * 4 and scan + 4 + imm19 * 4 < len(body):
-                            data[fn_off + scan + 4:fn_off + scan + 8] = encode_b(fn_va + scan + 4, target)
+                            struct.pack_into("<I", data, fn_off + scan + 4, encode_b(fn_va + scan + 4, target))
                             return True, (
                                 f"[Gate 3B] {func_name}: bypassed HasFlag "
                                 f"override @ {fn_va + scan + 4:#x} (cbz -> b)"
@@ -1247,9 +1247,10 @@ def _strip_pe_authenticode(data):
         return
     opt = pe + 24
     magic = struct.unpack_from("<H", data, opt)[0]
-    dd_sec = opt + (144 if magic == 0x20B else 128 if magic == 0x10B else 0)
-    if dd_sec == 0 or dd_sec + 8 > len(data):
+    sec_off = 144 if magic == 0x20B else 128 if magic == 0x10B else 0
+    if sec_off == 0 or opt + sec_off + 8 > len(data):
         return
+    dd_sec = opt + sec_off
     struct.pack_into("<I", data, opt + 64, 0)
     cert_off, cert_size = struct.unpack_from("<II", data, dd_sec)
     if cert_off > 0 and cert_size > 0:

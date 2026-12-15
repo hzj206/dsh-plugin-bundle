@@ -115,28 +115,31 @@ export function newSlot(layout: AccountLayout, platform: NodeJS.Platform = proce
  * a running ACP front that would otherwise keep the old one.
  */
 export function rebaseSlot(slot: AccountSlot, layout: AccountLayout, platform: NodeJS.Platform = process.platform): boolean {
+  const dirsChanged = slot.layout.geminiDir !== layout.geminiDir || slot.layout.homeDir !== layout.homeDir
   slot.layout = layout
+  if (dirsChanged) {
+    slot.preflight = undefined
+    slot.preflightBinarySig = undefined
+  }
   const nextEnv = accountEnv(layout, platform)
   const envChanged = JSON.stringify(slot.env) !== JSON.stringify(nextEnv)
   slot.env = nextEnv
-  return envChanged
+  return envChanged || dirsChanged
 }
 
 /**
- * Whether upstream marked one model disabled on an account. Gemini 4 flagship
- * families (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`)
- * are listed by family name, so one family entry covers every variant of that family.
+ * Whether upstream marked one model disabled on an account. Matches the exact
+ * model id or an effort/variant suffix (`<base>-<variant>`) without cross-family
+ * substring collisions (e.g. a disabled orchestrator never disables its base model).
  * @param slot - account slot.
  * @param model - model asked about.
  * @returns true when the account's own report disables the model.
  */
 export function slotDisablesModel(slot: AccountSlot, model: string): boolean {
-  return slot.disabledModels?.some(entry => entry === model
-    || model.startsWith(`${entry}-`)
-    || (/argon/i.test(entry) && /argon/i.test(model))
-    || (/carbon/i.test(entry) && /carbon/i.test(model))
-    || (/hydrogen/i.test(entry) && /hydrogen/i.test(model))
-    || (/neon/i.test(entry) && /neon/i.test(model))) === true
+  return slot.disabledModels?.some((entry) => {
+    const base = entry.replace(/-disabled$|_disabled$/i, '')
+    return entry === model || (base.length > 0 && (base === model || model.startsWith(`${base}-`)))
+  }) === true
 }
 
 /**

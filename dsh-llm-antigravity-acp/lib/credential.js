@@ -134,6 +134,8 @@ export function slotHasLocalRefreshToken(layout) {
  * @returns true when a mirror copy was updated.
  */
 export function syncSlotCredentialMirror(layout) {
+    if (layout.system)
+        return false;
     const appDir = layout.appDir;
     const cliDir = cliHomeCredentialDir(layout.homeDir);
     const appFile = credentialFilePath(appDir);
@@ -297,7 +299,7 @@ export async function readStoredCredentialRaw(layout, run, platform = process.pl
                         const existingRaw = readStoredCredentialFileRaw(layout.appDir);
                         const existingEmail = existingRaw !== undefined ? parseOAuthBlob(existingRaw)?.email?.toLowerCase() : undefined;
                         const winEmail = parsedWin.email?.toLowerCase();
-                        if (existingEmail === undefined || winEmail === undefined || existingEmail === winEmail) {
+                        if (existingEmail === undefined || (winEmail !== undefined && existingEmail === winEmail)) {
                             try {
                                 writeStoredCredentialFile(layout.appDir, parsedWin.rawJson, false);
                             }
@@ -335,7 +337,15 @@ export async function readStoredCredentialRaw(layout, run, platform = process.pl
             if (accept(raw)) {
                 if (!layout.system && item.path !== candidates[0]) {
                     try {
-                        writeStoredCredentialFile(layout.appDir, raw, false);
+                        const parsedIncoming = parseOAuthBlob(raw);
+                        if (parsedIncoming !== undefined && parsedIncoming.hasRefreshToken) {
+                            const existingRaw = readStoredCredentialFileRaw(layout.appDir);
+                            const existingEmail = existingRaw !== undefined ? parseOAuthBlob(existingRaw)?.email?.toLowerCase() : undefined;
+                            const incomingEmail = parsedIncoming.email?.toLowerCase();
+                            if (existingEmail === undefined || (incomingEmail !== undefined && existingEmail === incomingEmail)) {
+                                writeStoredCredentialFile(layout.appDir, parsedIncoming.rawJson, true);
+                            }
+                        }
                     }
                     catch {
                         // Best-effort sync from isolated CLI home into ACP appDir.

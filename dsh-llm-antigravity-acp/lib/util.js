@@ -162,25 +162,33 @@ export function delay(ms) {
  * processes from a single host.
  */
 export class Semaphore {
-    maxConcurrency;
     active = 0;
+    maxConcurrency;
     waiters = [];
     constructor(maxConcurrency) {
-        this.maxConcurrency = maxConcurrency;
+        this.maxConcurrency = Math.max(1, Math.floor(Number.isFinite(maxConcurrency) ? maxConcurrency : 1));
     }
     async acquire() {
-        if (this.active >= this.maxConcurrency) {
+        if (this.active < this.maxConcurrency) {
+            this.active += 1;
+        }
+        else {
             await new Promise(resolve => { this.waiters.push(resolve); });
         }
-        this.active += 1;
         let released = false;
         return () => {
             if (released)
                 return;
             released = true;
-            this.active = Math.max(0, this.active - 1);
             const next = this.waiters.shift();
-            next?.();
+            if (next !== undefined) {
+                // Transfer the permit directly to the next FIFO waiter so concurrent
+                // newcomers cannot jump ahead of it and overshoot `maxConcurrency`.
+                next();
+            }
+            else {
+                this.active = Math.max(0, this.active - 1);
+            }
         };
     }
 }
@@ -259,8 +267,9 @@ export function redactSecrets(text) {
         return text;
     return text
         .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
-        .replace(/("(?:access_token|refresh_token|id_token|client_secret|token|oauth_token)"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2')
+        .replace(/(\b(?:https?|socks5h?):\/\/)([^/\s:@"'<>]+):([^@\s"'<>]+)@/gi, '$1$2:[REDACTED]@')
+        .replace(/(\\"|")((?:access_token|refresh_token|id_token|client_secret|oauth_token|token|accessToken|refreshToken|idToken|clientSecret|oauthToken|code_verifier))(\\"|")(\s*:\s*)(\\"|")[^"\\]+(\\"|")/gi, '$1$2$3$4$5[REDACTED]$6')
         .replace(/\b(ya29\.[A-Za-z0-9._-]{12,}|1\/\/[A-Za-z0-9._-]{12,})\b/g, '[REDACTED]')
         .replace(/(go-keyring-base64:)[A-Za-z0-9+/=]{12,}/gi, '$1[REDACTED]')
-        .replace(/([?&](?:code|access_token|refresh_token|client_secret|code_challenge)=)[^&\s"'<>]+/gi, '$1[REDACTED]');
+        .replace(/([?&](?:code|access_token|refresh_token|client_secret|code_challenge|code_verifier)=)[^&\s"'<>]+/gi, '$1[REDACTED]');
 }

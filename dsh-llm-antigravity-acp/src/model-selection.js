@@ -295,15 +295,20 @@ function createModelSelection(deps) {
       }
     }
 
+    const hasExternalStatus = props.externalStatus !== undefined && props.externalStatus !== null && typeof props.externalStatus === 'object'
     React.useEffect(() => {
-      if (!collapsedOnModelsPage) void run('load')
-    }, [collapsedOnModelsPage])
+      if (!collapsedOnModelsPage && !hasExternalStatus) void run('load')
+    }, [collapsedOnModelsPage, hasExternalStatus])
 
     React.useEffect(() => {
       if (props.externalStatus !== undefined && props.externalStatus !== null && typeof props.externalStatus === 'object') {
+        seqRef.current += 1
         setStatus(props.externalStatus)
+        setBusy(false)
       }
     }, [props.externalStatus])
+
+    React.useEffect(() => () => { seqRef.current += 1 }, [])
 
     const candidates = candidatesOf(adapter, status)
     const candidateIds = candidates.map((c) => c.id)
@@ -550,7 +555,7 @@ function createModelSelection(deps) {
           h(Button, {
             key: 'adopt',
             variant: 'outline',
-            disabled: picked.length === 0,
+            disabled: picked.length === 0 || busy || externalDisabled,
             title: picked.length === 0 ? t('Keep at least one model checked.', '请至少保留一个勾选的模型') : undefined,
             onClick: () => void adopt(),
           }, t('Update list', '更新列表')),
