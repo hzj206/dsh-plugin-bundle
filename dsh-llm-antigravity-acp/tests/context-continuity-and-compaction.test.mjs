@@ -521,7 +521,7 @@ test('Patch A: transient network failure mid-tool-loop keeps warm ACP session on
   assert.equal(events1.filter(e => e.op === 'new').length, 1, 'must not open a replacement ACP session')
   assert.equal(events1.filter(e => e.op === 'close').length, 0, 'must not close the warm ACP session')
 
-  // Case 2: if the warm retry itself fails again without progress, the second retry rebuilds a fresh ACP session.
+  // Case 2: up to 3 consecutive warm retries stay on the same ACP session; only after exhausting all 3 without progress does it rebuild cleanly.
   const home2 = mkTemp('agy-patch-a-fallback-')
   const lifecycle2 = join(home2, 'lifecycle.jsonl')
   const plan2 = [
@@ -531,9 +531,9 @@ test('Patch A: transient network failure mid-tool-loop keeps warm ACP session on
       text: '',
       afterTool: { text: '⚠ There was a network issue connecting to the server, please try again.' },
     },
-    {
-      text: '⚠ There was a network issue connecting to the server, please try again.',
-    },
+    { text: '⚠ There was a network issue connecting to the server, please try again.' },
+    { text: '⚠ There was a network issue connecting to the server, please try again.' },
+    { text: '⚠ There was a network issue connecting to the server, please try again.' },
     {
       thought: 'Fresh session recovery',
       text: 'Recovered via clean rebuild.',
@@ -550,26 +550,25 @@ test('Patch A: transient network failure mid-tool-loop keeps warm ACP session on
   const a2 = asstMsg('a2', s2Step1)
   const tr2 = { id: 'tr2', role: 'tool', toolCallId: call2.id, content: [{ type: 'text', text: 'fileC.java' }] }
 
-  // Initial failure keeps warm session
-  await assert.rejects(
-    () => collect(h2.adapter.stream({ ...base2, messages: [s0, u1, a2, tr2] })),
-    (err) => err?.code === 'TRANSPORT',
-  )
-  // First retry fails again without progress -> marks session dirty
-  await assert.rejects(
-    () => collect(h2.adapter.stream({ ...base2, messages: [s0, u1, a2, tr2] })),
-    (err) => err?.code === 'TRANSPORT',
-  )
-  // Second retry rebuilds cleanly in a new ACP session
-  const retry2 = await collect(h2.adapter.stream({ ...base2, messages: [s0, u1, a2, tr2] }))
-  assert.ok(retry2.some(c => c.type === 'text-delta' && c.text.includes('Recovered via clean rebuild.')))
+  // Initial failure + 3 consecutive warm retries stay on the same session; 3rd warm retry failure marks dirty.
+  for (let i = 0; i < 4; i++) {
+    await assert.rejects(
+      () => collect(h2.adapter.stream({ ...base2, messages: [s0, u1, a2, tr2] })),
+      (err) => err?.code === 'TRANSPORT',
+    )
+  }
+  // Subsequent retry rebuilds cleanly in a new ACP session
+  const retryFinal = await collect(h2.adapter.stream({ ...base2, messages: [s0, u1, a2, tr2] }))
+  assert.ok(retryFinal.some(c => c.type === 'text-delta' && c.text.includes('Recovered via clean rebuild.')))
 
   const seen2 = h2.prompts()
-  assert.equal(seen2.length, 3)
-  assert.equal(seen2[1].session, seen2[0].session, 'first retry stays warm')
-  assert.notEqual(seen2[2].session, seen2[0].session, 'second retry rebuilds a fresh ACP session')
+  assert.equal(seen2.length, 5)
+  assert.equal(seen2[1].session, seen2[0].session, 'warm retry 1 stays in place')
+  assert.equal(seen2[2].session, seen2[0].session, 'warm retry 2 stays in place')
+  assert.equal(seen2[3].session, seen2[0].session, 'warm retry 3 stays in place')
+  assert.notEqual(seen2[4].session, seen2[0].session, 'attempt after exhausting warm retries rebuilds a fresh ACP session')
   const events2 = readFileSync(lifecycle2, 'utf8').trim().split('\n').map(l => JSON.parse(l))
-  assert.equal(events2.filter(e => e.op === 'new').length, 2, 'must open one replacement session after consecutive failure')
+  assert.equal(events2.filter(e => e.op === 'new').length, 2, 'must open one replacement session only after exhausting warm retries')
 })
 
 test('Patch B: overflow replay pins DSH compact-checkpoint and latest substantive human task while compacting bulky old tool outputs', async () => {

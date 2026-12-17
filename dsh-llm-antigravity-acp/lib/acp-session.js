@@ -321,6 +321,8 @@ export function inspectSessionBootHealth(logFile, sessionId, engineMode) {
     const reqStart = Math.max(newAt, loadAt);
     const relevant = reqStart >= 0 ? workerText.slice(reqStart) : workerText;
     let experimentFailureDetail;
+    let pluginsDisabledDetail;
+    let modelCatalogFailureDetail;
     let bridgeFallbackDetail;
     for (const rawLine of relevant.split(/\r?\n/)) {
         const line = rawLine.trim();
@@ -335,9 +337,31 @@ export function inspectSessionBootHealth(logFile, sessionId, engineMode) {
                 experimentFailureDetail = line.slice(-200);
             }
         }
+        else if (line.includes('[Admin Control] Plugins disabled by admin controls: true')) {
+            pluginsDisabledDetail = line.slice(-200);
+        }
+        else if (line.includes('[Admin Control] Plugins disabled by admin controls: false')) {
+            pluginsDisabledDetail = undefined;
+        }
         else if (line.includes('Mendel flags or policy changed')) {
-            // Background ListExperiments retry succeeded and hydrated flags.
-            experimentFailureDetail = undefined;
+            // Only a genuinely hydrated Mendel update clears a prior ListExperiments failure;
+            // agy 1.5.30+ also logs this line with `admin_disabled=true` / `mendel_stale=true`
+            // when ListExperiments fails and falls back to restrictive defaults.
+            const isDegradedFallback = /admin_disabled=true|admin_unknown=true|mendel_stale=true/i.test(line);
+            if (!isDegradedFallback) {
+                experimentFailureDetail = undefined;
+            }
+        }
+        if (line.includes('Failed to poll FetchAvailableModels:')
+            || line.includes('Cache(availableModels): Singleflight refresh failed:')
+            || line.includes('failed to get model config:')) {
+            if (!line.includes('You are not logged into Antigravity')) {
+                modelCatalogFailureDetail = line.slice(-200);
+            }
+        }
+        else if (line.includes('v1internal:fetchAvailableModels')
+            || line.includes('Advertising available models to client:')) {
+            modelCatalogFailureDetail = undefined;
         }
     }
     if (bridgeFallbackDetail !== undefined) {
@@ -345,6 +369,12 @@ export function inspectSessionBootHealth(logFile, sessionId, engineMode) {
     }
     if (experimentFailureDetail !== undefined) {
         return { ok: false, reason: 'list-experiments-failed', detail: experimentFailureDetail };
+    }
+    if (pluginsDisabledDetail !== undefined) {
+        return { ok: false, reason: 'list-experiments-failed', detail: pluginsDisabledDetail };
+    }
+    if (modelCatalogFailureDetail !== undefined) {
+        return { ok: false, reason: 'model-catalog-failed', detail: modelCatalogFailureDetail };
     }
     return { ok: true };
 }

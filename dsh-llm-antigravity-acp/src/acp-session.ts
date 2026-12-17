@@ -91,8 +91,10 @@ export interface Conversation {
   health: RouteHealth
   /** Automatic re-answer bookkeeping; replaced as a whole whenever the ACP session is replaced. */
   reanswer: ReanswerState
-  /** Request key preserved across a single transient upstream network blip so the next retry continues in place. */
+  /** Request key preserved across transient upstream network blips so retries continue in place. */
   resumeTransportKey: string | undefined
+  /** Consecutive warm transport retries attempted without tool progress on the current request. */
+  transportRetryCount: number
   promptGen: number
   promptSettled: Promise<void>
   knownIds: string[] | undefined
@@ -456,7 +458,7 @@ function readFileTailUtf8(filePath: string, maxBytes = LOG_TAIL_MAX_BYTES): stri
 /** Diagnostic verdict from inspecting an `agy acp` worker's boot log for one session. */
 export type SessionBootHealth =
   | { readonly ok: true }
-  | { readonly ok: false; readonly reason: 'list-experiments-failed' | 'bridge-agent-fallback'; readonly detail: string }
+  | { readonly ok: false; readonly reason: 'list-experiments-failed' | 'bridge-agent-fallback' | 'model-catalog-failed'; readonly detail: string }
 
 /**
  * Inspect `agy acp`'s front router log (`<logFile>`) and per-session worker log
@@ -514,6 +516,8 @@ export function inspectSessionBootHealth(
   const relevant = reqStart >= 0 ? workerText.slice(reqStart) : workerText
 
   let experimentFailureDetail: string | undefined
+  let pluginsDisabledDetail: string | undefined
+  let modelCatalogFailureDetail: string | undefined
   let bridgeFallbackDetail: string | undefined
 
   for (const rawLine of relevant.split(/\r?\n/)) {
@@ -527,9 +531,32 @@ export function inspectSessionBootHealth(
       if (!line.includes('You are not logged into Antigravity')) {
         experimentFailureDetail = line.slice(-200)
       }
+    } else if (line.includes('[Admin Control] Plugins disabled by admin controls: true')) {
+      pluginsDisabledDetail = line.slice(-200)
+    } else if (line.includes('[Admin Control] Plugins disabled by admin controls: false')) {
+      pluginsDisabledDetail = undefined
     } else if (line.includes('Mendel flags or policy changed')) {
-      // Background ListExperiments retry succeeded and hydrated flags.
-      experimentFailureDetail = undefined
+      // Only a genuinely hydrated Mendel update clears a prior ListExperiments failure;
+      // agy 1.5.30+ also logs this line with `admin_disabled=true` / `mendel_stale=true`
+      // when ListExperiments fails and falls back to restrictive defaults.
+      const isDegradedFallback = /admin_disabled=true|admin_unknown=true|mendel_stale=true/i.test(line)
+      if (!isDegradedFallback) {
+        experimentFailureDetail = undefined
+      }
+    }
+    if (
+      line.includes('Failed to poll FetchAvailableModels:')
+      || line.includes('Cache(availableModels): Singleflight refresh failed:')
+      || line.includes('failed to get model config:')
+    ) {
+      if (!line.includes('You are not logged into Antigravity')) {
+        modelCatalogFailureDetail = line.slice(-200)
+      }
+    } else if (
+      line.includes('v1internal:fetchAvailableModels')
+      || line.includes('Advertising available models to client:')
+    ) {
+      modelCatalogFailureDetail = undefined
     }
   }
 
@@ -538,6 +565,12 @@ export function inspectSessionBootHealth(
   }
   if (experimentFailureDetail !== undefined) {
     return { ok: false, reason: 'list-experiments-failed', detail: experimentFailureDetail }
+  }
+  if (pluginsDisabledDetail !== undefined) {
+    return { ok: false, reason: 'list-experiments-failed', detail: pluginsDisabledDetail }
+  }
+  if (modelCatalogFailureDetail !== undefined) {
+    return { ok: false, reason: 'model-catalog-failed', detail: modelCatalogFailureDetail }
   }
   return { ok: true }
 }

@@ -55,6 +55,8 @@ const MAX_REANSWERS_PER_REQUEST = 4;
  * refused and re-rolled dozens of times.
  */
 const MAX_REANSWERS_PER_USER_TURN = 4;
+/** Consecutive warm transport retries allowed on the same live ACP session before falling back to rebuild. */
+const MAX_WARM_TRANSPORT_RETRIES = 3;
 /**
  * Re-answers that stay in the same ACP session before the next one is forced into a
  * fresh session. The fallback pool's block-quantized prefix cache keeps matching a
@@ -121,8 +123,6 @@ export class AntigravityRuntime {
     unlockMutex = new KeyedMutex();
     /** Re-answer budget of each conversation's current user turn; survives ACP session replacement. */
     turnBudgets = new WeakMap();
-    /** Turns created to recover a warm ACP session after a transient upstream network blip (at most one retry without progress). */
-    transportRetries = new WeakSet();
     /** Latest real context window ceiling observed from `agy` `gen_metadata` (`f1.9.10.4`), keyed by `${accountId}\0${model}`. */
     observedAgyWindows = new Map();
     /** `${accountId}\0${model}` keys whose `observedAgyWindows` entry was seeded from `session-index.json` (not yet refreshed by a live turn). */
@@ -1905,6 +1905,7 @@ export class AntigravityRuntime {
             conv.reanswer.blocksAreReplay = false;
             conv.reanswer.awaiting = false;
             conv.reanswer.freshSession = false;
+            conv.transportRetryCount = 0;
         }
         if (conv.reanswer.awaiting) {
             yield* this.reanswer(conv, slot, proc, options, effort, systemText, preparedMessages, activeSchemas, tools, engineMode, promptCloak, effectiveCwd, sandboxMode, writableRoots);
@@ -1929,7 +1930,7 @@ export class AntigravityRuntime {
                 const nextKnownIds = messageIds(preparedMessages);
                 conv.reportedToolCalls.clear();
                 const retryTurn = new AcpTurn(this.nextTurnTag(preparedMessages), engineMode === 'native');
-                this.transportRetries.add(retryTurn);
+                conv.transportRetryCount += 1;
                 conv.turn = retryTurn;
                 conv.health.beginTurn();
                 conv.reanswer.key = key;
@@ -2206,22 +2207,27 @@ export class AntigravityRuntime {
                 loadedSessionId = loaded.sessionId || persisted.acpSessionId;
                 const modelOption = loaded.configOptions?.find(o => o.category === 'model' || o.id === 'model');
                 if (modelOption?.options !== undefined && modelOption.options.length === 0 && (loaded.models?.availableModels?.length ?? 0) === 0) {
-                    this.closeAndDrainTenant(proc, loadedSessionId, conv.tenantKey, conv.tenantSecret);
-                    conv.tenantKey = undefined;
-                    conv.tenantSecret = undefined;
-                    throw new LlmError(labeled('TRANSPORT', 'Antigravity loaded the ACP session with an empty model catalog (likely a transient upstream timeout).'), 'TRANSPORT');
-                }
-                const bootHealth = inspectSessionBootHealth(slot.layout.logFile, loadedSessionId, engineMode);
-                if (!bootHealth.ok) {
-                    this.host.log.warn(`antigravity-acp: [${slot.layout.id}] session/load worker for ${loadedSessionId} booted degraded (${bootHealth.reason}: ${bootHealth.detail}; attempt ${attempt + 1}/${maxAttempts})`);
-                    await proc.closeSession(loadedSessionId);
+                    this.host.log.warn(`antigravity-acp: [${slot.layout.id}] session/load worker for ${loadedSessionId} returned an empty model catalog (attempt ${attempt + 1}/${maxAttempts}); closing worker to retry`);
+                    await proc.closeSession(loadedSessionId).catch(() => undefined);
                     detachBridge(conv, tenant => this.releaseTenant(tenant));
                     const backoffMs = SESSION_BOOT_RETRY_DELAYS_MS[attempt];
                     if (backoffMs !== undefined) {
                         await delay(backoffMs);
                         continue;
                     }
-                    throw new SessionBootDegradedError(`Antigravity session/load failed to initialize customization flags (${bootHealth.reason}: ${bootHealth.detail}); retry shortly.`);
+                    throw new SessionBootDegradedError('Antigravity loaded the ACP session with an empty model catalog (likely a transient upstream timeout); retry shortly.');
+                }
+                const bootHealth = inspectSessionBootHealth(slot.layout.logFile, loadedSessionId, engineMode);
+                if (!bootHealth.ok) {
+                    this.host.log.warn(`antigravity-acp: [${slot.layout.id}] session/load worker for ${loadedSessionId} booted degraded (${bootHealth.reason}: ${bootHealth.detail}; attempt ${attempt + 1}/${maxAttempts})`);
+                    await proc.closeSession(loadedSessionId).catch(() => undefined);
+                    detachBridge(conv, tenant => this.releaseTenant(tenant));
+                    const backoffMs = SESSION_BOOT_RETRY_DELAYS_MS[attempt];
+                    if (backoffMs !== undefined) {
+                        await delay(backoffMs);
+                        continue;
+                    }
+                    throw new SessionBootDegradedError(`Antigravity session/load failed to initialize customization flags or model catalog (${bootHealth.reason}: ${bootHealth.detail}); retry shortly.`);
                 }
                 result = loaded;
                 break;
@@ -2253,8 +2259,20 @@ export class AntigravityRuntime {
             detachBridge(conv, tenant => this.releaseTenant(tenant));
             if (error instanceof SessionBootDegradedError) {
                 // Keep the persisted session binding intact: the durable session itself is valid and
-                // only the transient upstream ListExperiments poll failed during worker startup.
+                // only transient upstream bootstrap calls failed during worker startup.
                 throw new LlmError(labeled('TRANSPORT', error.message), 'TRANSPORT', { cause: error });
+            }
+            const mapped = mapError(error);
+            const mappedCode = mapped.code;
+            const errMsg = mapped instanceof Error ? mapped.message : String(mapped);
+            const isPermanentMissingSession = /not found|unknown session|does not exist|no such|corrupt|invalid session|unsupported/i.test(errMsg);
+            if (!isPermanentMissingSession
+                && (error instanceof JsonRpcClosedError || mappedCode === 'TRANSPORT' || mappedCode === 'TIMEOUT' || mappedCode === 'RATE_LIMIT')) {
+                // Transient network/timeout/process hiccup during session/load: keep the persisted
+                // session binding intact so DSH's retry resumes the durable ACP session instead of
+                // wiping it and falling back to a truncated session/new rebuild.
+                this.host.log.warn(`antigravity-acp: transient session/load failure for ${persisted.acpSessionId} (${errMsg}); preserving persisted binding for retry`);
+                throw mapped;
             }
             this.sessions.forget(dshId);
             this.host.log.info(`antigravity-acp: session/load unavailable for ${persisted.acpSessionId} (${error instanceof Error ? error.message : String(error)}); falling back to session/new`);
@@ -2384,6 +2402,7 @@ export class AntigravityRuntime {
             health: new RouteHealth(purpose === MAIN_PURPOSE, () => this.fastDecodeWallTps()),
             reanswer: freshReanswer(),
             resumeTransportKey: undefined,
+            transportRetryCount: 0,
             promptGen: 0,
             promptSettled: Promise.resolve(),
             knownIds: undefined,
@@ -2515,8 +2534,19 @@ export class AntigravityRuntime {
         return presetContextWindowFor(0, unlocked);
     }
     runPreflightSlot(slot, engineMode = this.engineMode()) {
-        if (slot.preflight !== undefined)
-            return Promise.resolve(slot.preflight);
+        if (slot.preflight !== undefined) {
+            const currentSig = this.binaryStatSignature(slot.preflight.binary);
+            const binaryChanged = currentSig !== undefined
+                && slot.preflightBinarySig !== undefined
+                && currentSig !== slot.preflightBinarySig;
+            if (!binaryChanged)
+                return Promise.resolve(slot.preflight);
+            this.host.log.info(`antigravity-acp: [${slot.layout.id}] agy binary changed on disk; re-running preflight and autoPatch`);
+            slot.preflight = undefined;
+            slot.preflightBinarySig = undefined;
+            this.observedAgyWindows.clear();
+            this.persistedAgyWindows.clear();
+        }
         slot.preflightPromise ??= (async () => {
             const config = this.host.config;
             const binary = resolveAgyBinary(config.command);
@@ -2789,7 +2819,18 @@ export class AntigravityRuntime {
         }
         catch (error) {
             if (error instanceof LlmError && error.code === 'TRANSPORT' && /empty model catalog/i.test(error.message)) {
-                await this.resetSession(conv);
+                await this.resetSession(conv, true);
+            }
+            else if (error instanceof LlmError
+                && /Unknown model ID:/i.test(error.message)
+                && (conv.configOptions.find(o => o.category === 'model' || o.id === 'model')?.options?.length ?? 0) === 0
+                && (conv.accountId === undefined || !this.accountDeniesModel(conv.accountId, model))) {
+                // agy's internal availableModels cache failed transiently (e.g. EOF/TLS timeout during
+                // loadCodeAssist) so set_config_option rejected a valid model with `Unknown model ID`.
+                // Discard only the poisoned in-memory worker while keeping any persisted session intact.
+                this.host.log.warn(`antigravity-acp: [${conv.accountId ?? 'auto'}] resetting catalog-less worker after "${error.message}" while preserving persisted session`);
+                await this.resetSession(conv, true);
+                throw new LlmError(labeled('TRANSPORT', `Antigravity worker failed to load its model catalog transiently (${error.message}); retrying with a fresh worker.`), 'TRANSPORT', { providerRetryAfterMs: 3_000, cause: error });
             }
             throw error;
         }
@@ -2820,6 +2861,7 @@ export class AntigravityRuntime {
             : conv.health.reset();
         conv.reanswer = freshReanswer();
         conv.resumeTransportKey = undefined;
+        conv.transportRetryCount = 0;
         conv.knownIds = undefined;
         conv.dirty = false;
     }
@@ -3128,34 +3170,57 @@ export class AntigravityRuntime {
                 await this.resetSession(conv);
                 throw new LlmError(labeled('TRANSPORT', 'Antigravity refreshed its model list and this session was pinned to a model it no longer offers; the ACP session was rebuilt, retrying with the current catalog.'), 'TRANSPORT');
             }
-            if ((failureCode(error) === 'TRANSPORT' || failureCode(error) === 'RATE_LIMIT')
+            const code = failureCode(error);
+            const isWarmSession = conv.reanswer.rounds > 0
+                || turn.toolSteps > 0
+                || (conv.knownIds !== undefined && conv.knownIds.length > 0);
+            const warmRetriesLeft = turn.toolSteps > 0 || conv.transportRetryCount < MAX_WARM_TRANSPORT_RETRIES;
+            if ((code === 'TRANSPORT' || code === 'RATE_LIMIT' || code === 'TIMEOUT')
                 && conv.purpose === MAIN_PURPOSE
                 && conv.engineMode === 'bridge'
-                && turn.agentFailure === error
-                && turn.finished
+                && isWarmSession
+                && warmRetriesLeft
                 && turn.pendingCalls.size === 0
                 && !turn.relaying
-                && (conv.reanswer.rounds > 0 || turn.toolSteps > 0)
-                && (!this.transportRetries.has(turn) || turn.toolSteps > 0)
                 && !conv.dirty
                 && conv.process === proc
                 && proc.alive
                 && conv.sessionId !== undefined
                 && conv.reanswer.key !== undefined
                 && options.signal?.aborted !== true) {
-                // agy reported a transient upstream network/traffic issue and closed
-                // only this generation while keeping its live worker and trajectory
-                // intact. Keep the warm ACP session for an immediate same-account retry
-                // (multi-account failover still calls resetSession if it moves slots).
-                conv.promptGen++;
-                conv.reportedToolCalls.clear();
-                if (conv.turn === turn)
-                    conv.turn = undefined;
-                conv.knownIds = ctx.nextKnownIds;
-                conv.resumeTransportKey = conv.reanswer.key;
-                await Promise.race([conv.promptSettled, delay(3_000)]);
-                this.host.log.info(`antigravity-acp: [${slot.layout.id}] keeping warm ACP session ${conv.sessionId} after transient ${failureCode(error)} failure; next same-account retry will continue in place`);
-                throw mapError(error);
+                if (turn.agentFailure === error && turn.finished) {
+                    // agy reported a transient upstream network/traffic issue and closed
+                    // only this generation while keeping its live worker and trajectory
+                    // intact. Keep the warm ACP session for an immediate same-account retry
+                    // (multi-account failover still calls resetSession if it moves slots).
+                    conv.promptGen++;
+                    conv.reportedToolCalls.clear();
+                    if (conv.turn === turn)
+                        conv.turn = undefined;
+                    if (turn.toolSteps > 0)
+                        conv.transportRetryCount = 0;
+                    conv.knownIds = ctx.nextKnownIds;
+                    conv.resumeTransportKey = conv.reanswer.key;
+                    await Promise.race([conv.promptSettled, delay(3_000)]);
+                    this.host.log.info(`antigravity-acp: [${slot.layout.id}] keeping warm ACP session ${conv.sessionId} after transient ${code} failure (retry ${conv.transportRetryCount + 1}/${MAX_WARM_TRANSPORT_RETRIES}); next same-account retry will continue in place`);
+                    throw mapError(error);
+                }
+                if (turn.agentFailure === undefined && !turn.produced && turn.toolSteps === 0) {
+                    // session/prompt failed transiently before emitting any text or tool call:
+                    // preserve the warm ACP session and persisted binding so the next retry
+                    // re-sends the incremental input into the same live trajectory.
+                    conv.promptGen++;
+                    conv.reportedToolCalls.clear();
+                    if (!turn.finished)
+                        proc.cancel(conv.sessionId);
+                    turn.abandon('Transient prompt transport failure; preserving warm ACP session.');
+                    if (conv.turn === turn)
+                        conv.turn = undefined;
+                    conv.transportRetryCount += 1;
+                    await Promise.race([conv.promptSettled, delay(3_000)]);
+                    this.host.log.info(`antigravity-acp: [${slot.layout.id}] keeping warm ACP session ${conv.sessionId} after transient ${code} RPC failure before output (${conv.transportRetryCount}/${MAX_WARM_TRANSPORT_RETRIES})`);
+                    throw mapError(error);
+                }
             }
             conv.reportedToolCalls.clear();
             if (conv.turn === turn)
@@ -3168,6 +3233,7 @@ export class AntigravityRuntime {
         this.observeRuntimeSuccess(slot);
         if (finishKind === 'tool-calls') {
             conv.knownIds = ctx.nextKnownIds;
+            conv.transportRetryCount = 0;
             return;
         }
         if (finishKind === 'aborted') {
@@ -3178,6 +3244,7 @@ export class AntigravityRuntime {
         else {
             conv.knownIds = ctx.nextKnownIds;
             conv.reanswer.rounds += 1;
+            conv.transportRetryCount = 0;
             conv.health.finalizeTurnHealth(options.model);
             this.persistConversation(conv);
         }
