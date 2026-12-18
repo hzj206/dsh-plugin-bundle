@@ -162,5 +162,57 @@ class Gate3BX86Test(unittest.TestCase):
         self.assertEqual(bytes(data[fn_off + 0x14:fn_off + 0x18]), expected)
 
 
+class Gate1And2Agy160Test(unittest.TestCase):
+    def test_gate1_skips_when_retired_in_agy_1_6_0(self):
+        data = bytearray(b"\x90" * 0x200)
+        funcs = {AP.FUNC_STORE_AUTO_COMPACT: (0x100, 0x40)}
+        changed, msg = AP.patch_gate1_ui(data, funcs, 0x140001000, 0, "x86-64")
+        self.assertFalse(changed)
+        self.assertIn("retired in agy >= 1.6.0", msg)
+        self.assertIn(AP.FUNC_STORE_AUTO_COMPACT, msg)
+
+    def test_gate1_still_errors_without_auto_compact_symbol(self):
+        data = bytearray(b"\x90" * 0x200)
+        with self.assertRaises(AP.PatchError) as ctx:
+            AP.patch_gate1_ui(data, {}, 0x140001000, 0, "x86-64")
+        self.assertIn(AP.FUNC_OFFERS, str(ctx.exception))
+
+    def test_gate2_skips_when_retired_in_agy_1_6_0(self):
+        data = bytearray(b"\x90" * 0x200)
+        funcs = {
+            AP.FUNC_STORE_CW: (0x80, 0x40),
+            AP.FUNC_STORE_AUTO_COMPACT: (0x100, 0x40),
+        }
+        changed, msg = AP.patch_gate2_store(data, funcs, 0x140001000, 0, "x86-64")
+        self.assertFalse(changed)
+        self.assertIn("retired in agy >= 1.6.0", msg)
+        self.assertIn(AP.FUNC_STORE_AUTO_COMPACT, msg)
+
+    def test_gate2_still_errors_without_auto_compact_symbol(self):
+        data = bytearray(b"\x90" * 0x200)
+        funcs = {AP.FUNC_STORE_CW: (0x80, 0x40)}
+        with self.assertRaises(AP.PatchError) as ctx:
+            AP.patch_gate2_store(data, funcs, 0x140001000, 0, "x86-64")
+        self.assertIn(AP.FUNC_STORE_CHOICE, str(ctx.exception))
+
+    def test_gate1_and_gate2_still_patch_pre_1_6_binaries(self):
+        data = bytearray(b"\x90" * 0x300)
+        funcs = {
+            AP.FUNC_OFFERS: (0x40, 0x20),
+            AP.FUNC_STORE_CW: (0x80, 0x40),
+            AP.FUNC_STORE_CHOICE: (0x120, 0x40),
+        }
+        c1, _ = AP.patch_gate1_ui(data, funcs, 0x140001000, 0, "x86-64")
+        c1_again, m1_again = AP.patch_gate1_ui(data, funcs, 0x140001000, 0, "x86-64")
+        c2, _ = AP.patch_gate2_store(data, funcs, 0x140001000, 0, "x86-64")
+        c2_again, m2_again = AP.patch_gate2_store(data, funcs, 0x140001000, 0, "x86-64")
+        self.assertTrue(c1)
+        self.assertFalse(c1_again)
+        self.assertIn("already patched", m1_again)
+        self.assertTrue(c2)
+        self.assertFalse(c2_again)
+        self.assertIn("already patched", m2_again)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2818,10 +2818,14 @@ export class AntigravityRuntime implements AccountAdmin {
       ? await readVersion(slot.preflight.binary, this.host.runCommand).catch(() => slot.preflight!.version)
       : slot.preflight.version
     const prev = slot.preflight.unlock.status
+    if (binaryChanged || unlock.applied) {
+      this.observedAgyWindows.clear()
+      this.persistedAgyWindows.clear()
+    }
     slot.preflight = { ...slot.preflight, version, unlock }
     slot.preflightBinarySig = this.binaryStatSignature(slot.preflight.binary)
     this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`)
-    if (prev !== unlock.status) this.notifyModelsChanged()
+    if (prev !== unlock.status || binaryChanged || unlock.applied) this.notifyModelsChanged()
   }
 
   private onProcessExit(proc: AcpProcess, error: Error): void {

@@ -442,7 +442,14 @@ export async function checkUnlock(
     return { status: 'unlocked', applied: false, detail: 'context gates already unlocked' }
   }
   if (dry.code !== 0 || !/dry run complete/i.test(text)) {
-    return { status: 'unknown', applied: false, detail: `unlock check inconclusive (exit ${dry.code ?? 'null'})` }
+    const errTail = redactSecrets((dry.stderr.trim() || dry.stdout.trim()).split('\n').slice(-2).join(' '))
+    return {
+      status: 'unknown',
+      applied: false,
+      detail: errTail.length > 0
+        ? `unlock check inconclusive (exit ${dry.code ?? 'null'}): ${errTail}`
+        : `unlock check inconclusive (exit ${dry.code ?? 'null'})`,
+    }
   }
   if (!apply) return { status: 'locked', applied: false, detail: 'binary is locked to 256K and autoPatch is off' }
   let patched: CommandOutput

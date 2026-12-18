@@ -2602,10 +2602,14 @@ export class AntigravityRuntime {
             ? await readVersion(slot.preflight.binary, this.host.runCommand).catch(() => slot.preflight.version)
             : slot.preflight.version;
         const prev = slot.preflight.unlock.status;
+        if (binaryChanged || unlock.applied) {
+            this.observedAgyWindows.clear();
+            this.persistedAgyWindows.clear();
+        }
         slot.preflight = { ...slot.preflight, version, unlock };
         slot.preflightBinarySig = this.binaryStatSignature(slot.preflight.binary);
         this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`);
-        if (prev !== unlock.status)
+        if (prev !== unlock.status || binaryChanged || unlock.applied)
             this.notifyModelsChanged();
     }
     onProcessExit(proc, error) {

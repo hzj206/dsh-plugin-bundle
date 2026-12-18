@@ -1891,6 +1891,16 @@ test('Windows preflight locates agy.exe in LOCALAPPDATA and PATH while skipping 
   assert.equal(unlock.status, 'unlocked')
   assert.equal(calls[0][0], realPy)
 
+  const failedDry = await checkUnlock(
+    defaultWinExe,
+    script,
+    true,
+    async () => ({ code: 1, stdout: '', stderr: 'error: symbol not found: model.SelectorModel.offersContextWindow\n' }),
+    { platform: 'win32', home: root, env: { PATH: `${winApps};${condaDir}`, SystemRoot: sysRoot } },
+  )
+  assert.equal(failedDry.status, 'unknown')
+  assert.match(failedDry.detail, /exit 1.*symbol not found/)
+
   assert.throws(() => assertSupportedAgyVersion('1.2.7', defaultWinExe), /1\.2\.7.*agy update/)
   assert.doesNotThrow(() => assertSupportedAgyVersion('1.5.2', defaultWinExe))
   assert.doesNotThrow(() => assertSupportedAgyVersion('Antigravity CLI 1.5.2', defaultWinExe))

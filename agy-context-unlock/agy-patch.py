@@ -2,19 +2,24 @@
 """Unlock all context-window gates in the agy CLI (plus optional env-var restore).
 
 Verified end-to-end on macOS (arm64), Linux (x86-64 & arm64), and Windows
-(x86-64 & arm64), agy 1.4.12 - 1.5.3. Container + Go pclntab locating supports
+(x86-64 & arm64), agy 1.4.12 - 1.6.0. Container + Go pclntab locating supports
 Mach-O, ELF, and PE (arm64 & x86-64).
 
-Gate 1 -- model.SelectorModel.offersContextWindow
+Gate 1 -- model.SelectorModel.offersContextWindow (agy <= 1.5.x; retired in 1.6.0)
     Exposes /model -> Context: [Default] [256K] [512K] [900K] (Tab key) for all
     models instead of gating on "Gemini 4 Argon" + internal experiment state.
+    Retired in agy >= 1.6.0 when Google removed the /model context preset UI
+    in favor of store.(*Store).AutoCompactWindow (unconstrained for OAuth).
         arm64 : mov w0, #1 ; ret           -> 20 00 80 52 c0 03 5f d6
         x86-64: mov eax, 1 ; ret           -> b8 01 00 00 00 c3
 
 Gate 2 -- store.(*Store).ContextWindow -> store.(*Store).ContextWindowChoice
+          (agy <= 1.5.x; retired in 1.6.0)
     Bypasses the "Gemini 4 Argon" whitelist and release-folded experiment gate
     so Store.ContextWindow() returns the user's persisted ContextWindowChoice
     ("256K", "512K", "900K", or "" for Default) to Manager.syncContextWindow().
+    Retired in agy >= 1.6.0 when Store.ContextWindow became a wrapper around
+    Store.AutoCompactWindow (returns "" for OAuth -> full model window).
     On arm64, preserves store.AutoCompactOverride priority before tail-calling
     Store.ContextWindowChoice with a clean deallocated frame (Go PCDATA safe);
     falls back to a direct entry tail-jump on x86-64 or altered layouts.
@@ -77,6 +82,7 @@ ENV_NAME = b"AGY_CLI_AUTO_COMPACT_OVERRIDE"
 FUNC_OFFERS = "model.SelectorModel.offersContextWindow"
 FUNC_STORE_CW = "store.(*Store).ContextWindow"
 FUNC_STORE_CHOICE = "store.(*Store).ContextWindowChoice"
+FUNC_STORE_AUTO_COMPACT = "store.(*Store).AutoCompactWindow"
 FUNC_CHECKPOINT = "utils.GetCheckpointConfig"
 FUNC_EXP_CHECKPOINT = "config.applyFeatureProviderCheckpointOverrideConfig"
 FUNC_EXP_CHECKPOINT_INNER = "config.applyCheckpointExperimentOverride"
@@ -413,6 +419,11 @@ def decode_bl_target(pc, word):
 
 def patch_gate1_ui(data, funcs, text_va, text_off, arch):
     if FUNC_OFFERS not in funcs:
+        if FUNC_STORE_AUTO_COMPACT in funcs:
+            return False, (
+                f"[Gate 1] {FUNC_OFFERS}: retired in agy >= 1.6.0 "
+                f"({FUNC_STORE_AUTO_COMPACT} present), skipped"
+            )
         raise PatchError(f"symbol not found: {FUNC_OFFERS}")
     entryoff, _ = funcs[FUNC_OFFERS]
     blob = RET_TRUE_ARM64 if arch == "arm64" else RET_TRUE_X64
@@ -519,6 +530,13 @@ def _try_arm64_rich_gate2(data, funcs, text_va, text_off):
 
 
 def patch_gate2_store(data, funcs, text_va, text_off, arch):
+    if (FUNC_STORE_CW in funcs
+            and FUNC_STORE_CHOICE not in funcs
+            and FUNC_STORE_AUTO_COMPACT in funcs):
+        return False, (
+            f"[Gate 2] {FUNC_STORE_CW}: retired in agy >= 1.6.0 "
+            f"({FUNC_STORE_AUTO_COMPACT} replaces {FUNC_STORE_CHOICE}), skipped"
+        )
     for sym in (FUNC_STORE_CW, FUNC_STORE_CHOICE):
         if sym not in funcs:
             raise PatchError(f"symbol not found: {sym}")
@@ -1411,7 +1429,9 @@ def main():
         FUNC_OFFERS,
         FUNC_STORE_CW,
         FUNC_STORE_CHOICE,
+        FUNC_STORE_AUTO_COMPACT,
         FUNC_CHECKPOINT,
+        FUNC_EXP_CHECKPOINT_INNER,
         FUNC_EXP_CHECKPOINT,
         FUNC_MAX_STEP_TOKENS,
         FUNC_ONEHARNESS_STEP,
