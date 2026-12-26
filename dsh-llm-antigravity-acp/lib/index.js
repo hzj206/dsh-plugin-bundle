@@ -36,7 +36,28 @@ function storedConfig(config) {
         out[key] = current(value);
     return out;
 }
-const REQUEST_IMAGE_MAX_BYTES = 7 * 1024 * 1024;
+/** Hard encoded-byte ceiling for one inline ACP request image (7 MiB). */
+export const REQUEST_IMAGE_MAX_BYTES = 7 * 1024 * 1024;
+/** Preferred soft encoded-byte target before resolution shrinking (4 MiB; <= REQUEST_IMAGE_MAX_BYTES). */
+export const REQUEST_IMAGE_TARGET_BYTES = 4 * 1024 * 1024;
+/** Build a dual-compatible image request target for DSH 0.2.x and 0.3.x attachment stores. */
+export function buildImageRequestTarget(ref) {
+    return {
+        width: ref.width,
+        height: ref.height,
+        maxImageBytes: REQUEST_IMAGE_MAX_BYTES,
+        imageTargetBytes: REQUEST_IMAGE_TARGET_BYTES,
+        maxBytes: REQUEST_IMAGE_MAX_BYTES,
+    };
+}
+/**
+ * Whether a DSH session header represents a short-lived subagent child rather
+ * than a user-facing `side` or `rewind` session. Preserves compatibility with
+ * legacy 0.2.x headers that wrote `parentSession` without `origin`.
+ */
+export function isSubagentSessionHeader(header) {
+    return header?.origin === 'subagent' || (header?.origin === undefined && header?.parentSession !== undefined);
+}
 /** @param version - stored `configVersion`. @returns whether the file already declares the merged shape. */
 function isCurrentShape(version) {
     return typeof version === 'number' && Number.isFinite(version) && version >= CONFIG_VERSION;
@@ -349,7 +370,7 @@ export function apply(ctx, config) {
         if (store === undefined)
             return undefined;
         const ref = block.attachment;
-        const image = await store.readImageRequest(ref, { width: ref.width, height: ref.height, maxBytes: REQUEST_IMAGE_MAX_BYTES });
+        const image = await store.readImageRequest(ref, buildImageRequestTarget(ref));
         return { data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType };
     };
     const reapRoots = [
@@ -375,8 +396,7 @@ export function apply(ctx, config) {
         onModelsChanged: () => ctx.emit('llm/models-updated', config.provider),
         isSubagentSession: (sessionId) => {
             const sessions = ctx.get('sessions');
-            const header = sessions?.get?.(sessionId)?.header;
-            return header?.origin === 'subagent' || header?.parentSession !== undefined;
+            return isSubagentSessionHeader(sessions?.get?.(sessionId)?.header);
         },
     });
     const fiberEntry = ctx.fiber.entry;

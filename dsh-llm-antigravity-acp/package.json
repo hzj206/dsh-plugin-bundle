@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-antigravity-acp",
-  "version": "0.6.18",
+  "version": "0.6.19",
   "description": "DeepSeek Harness primary model provider driving the local official Antigravity CLI (`agy acp`) over ACP v1 with DSH-owned tools; exposes Gemini and Claude models with per-model context, reasoning efforts, and lock-free subagent concurrency.",
   "keywords": [
     "dsh",
@@ -29,7 +29,7 @@
   },
   "engines": {
     "node": ">=22.19",
-    "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+    "dsh": ">=0.2.0-rc.1 <0.4.0-0"
   },
   "dsh": {
     "bundle": {

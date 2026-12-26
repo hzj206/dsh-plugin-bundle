@@ -2963,7 +2963,7 @@ window.__ModuleLoader__.load({
     function AccountEditorModal(props) {
       const row = props.row
       if (row === null) {
-        return h(Modal, { open: false, onClose: props.onClose, title: '' })
+        return h(Modal, { open: false, onClose: props.onClose, title: '', closeLabel: t('Close', '关闭') })
       }
       const draft = props.draft
       const busy = props.busy === true

@@ -43,11 +43,43 @@ function storedConfig(config: Config): Record<string, unknown> {
   return out
 }
 
-interface ImageStore {
-  readImageRequest(ref: unknown, target: { width: number; height: number; maxBytes: number }, signal?: AbortSignal): Promise<{ data: Uint8Array; mediaType: string }>
+/** Target passed to DSH's `attachments.readImageRequest`, compatible with both 0.2.x (`maxBytes`) and 0.3.x (`maxImageBytes` + `imageTargetBytes`). */
+export interface ImageRequestTargetLike {
+  width: number
+  height: number
+  maxImageBytes: number
+  imageTargetBytes: number
+  maxBytes?: number
 }
 
-const REQUEST_IMAGE_MAX_BYTES = 7 * 1024 * 1024
+interface ImageStore {
+  readImageRequest(ref: unknown, target: ImageRequestTargetLike, signal?: AbortSignal): Promise<{ data: Uint8Array; mediaType: string }>
+}
+
+/** Hard encoded-byte ceiling for one inline ACP request image (7 MiB). */
+export const REQUEST_IMAGE_MAX_BYTES = 7 * 1024 * 1024
+/** Preferred soft encoded-byte target before resolution shrinking (4 MiB; <= REQUEST_IMAGE_MAX_BYTES). */
+export const REQUEST_IMAGE_TARGET_BYTES = 4 * 1024 * 1024
+
+/** Build a dual-compatible image request target for DSH 0.2.x and 0.3.x attachment stores. */
+export function buildImageRequestTarget(ref: { width: number; height: number }): ImageRequestTargetLike {
+  return {
+    width: ref.width,
+    height: ref.height,
+    maxImageBytes: REQUEST_IMAGE_MAX_BYTES,
+    imageTargetBytes: REQUEST_IMAGE_TARGET_BYTES,
+    maxBytes: REQUEST_IMAGE_MAX_BYTES,
+  }
+}
+
+/**
+ * Whether a DSH session header represents a short-lived subagent child rather
+ * than a user-facing `side` or `rewind` session. Preserves compatibility with
+ * legacy 0.2.x headers that wrote `parentSession` without `origin`.
+ */
+export function isSubagentSessionHeader(header: { origin?: string; parentSession?: string } | undefined): boolean {
+  return header?.origin === 'subagent' || (header?.origin === undefined && header?.parentSession !== undefined)
+}
 
 /** Settings surface the boot write-back needs; the card writes through the same one. */
 interface SettingsWriter {
@@ -375,7 +407,7 @@ export function apply(ctx: Context, config: Config): void {
     const store = attachments()
     if (store === undefined) return undefined
     const ref = block.attachment
-    const image = await store.readImageRequest(ref, { width: ref.width, height: ref.height, maxBytes: REQUEST_IMAGE_MAX_BYTES })
+    const image = await store.readImageRequest(ref, buildImageRequestTarget(ref))
     return { data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType }
   }
 
@@ -401,8 +433,7 @@ export function apply(ctx: Context, config: Config): void {
     onModelsChanged: () => ctx.emit('llm/models-updated', config.provider),
     isSubagentSession: (sessionId) => {
       const sessions = ctx.get('sessions') as { get?(id: string): { header?: { origin?: string; parentSession?: string } } | undefined } | undefined
-      const header = sessions?.get?.(sessionId)?.header
-      return header?.origin === 'subagent' || header?.parentSession !== undefined
+      return isSubagentSessionHeader(sessions?.get?.(sessionId)?.header)
     },
   })
 

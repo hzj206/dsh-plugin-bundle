@@ -39,8 +39,8 @@ import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS, type Account
 import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice, type NativePermissionDenial, type ParkedCall } from './conversation.ts'
 import { latestSlotTokenState, readStoredCredentialFileRaw, readStoredCredentialRaw, unlockAccountKeychain, writeSlotCredentialFile, type ReadCredentialOptions } from './credential.ts'
 import {
-  AGENT_TOOL_PREFIX, canIncrementallyUpdateSystem, cloakProse, diffSystemUpdate, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest,
-  renderFullToolContracts, renderTranscript, replayPromptWithStats, sanitizeSystemPrompt, splitSystem, textOf, UNLOCKED_REPLAY_BUDGET_BYTES,
+  AGENT_TOOL_PREFIX, canIncrementallyUpdateSystem, classifySystemMessage, cloakProse, diffSystemUpdate, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest,
+  renderFullToolContracts, renderTranscript, replayPromptWithStats, resolveReplaySystemPrompt, sanitizeSystemPrompt, splitSystem, systemBaselineText, systemMessageText, UNLOCKED_REPLAY_BUDGET_BYTES,
   type AcpPromptBlock, type ImageResolver, type NativeSandboxMode, type NativeSessionContext,
 } from './history.ts'
 import { labeled } from './labels.ts'
@@ -2167,10 +2167,13 @@ export class AntigravityRuntime implements AccountAdmin {
     conv.writableRoots = writableRoots
     const freshSession = conv.sessionId === undefined
     if (freshSession) {
+      const openSystemText = engineMode === 'bridge' && plan.rebuild && plan.history.length > 0
+        ? resolveReplaySystemPrompt(options, plan.history, promptCloak)
+        : systemText
       conv.systemHash = digest(systemText)
       conv.leadingSystemText = systemText
-      conv.lastSystemText = systemText
-      await this.openSession(conv, slot, engineMode, promptCloak, effectiveCwd, systemText, activeSchemas, tools, proc)
+      conv.lastSystemText = openSystemText
+      await this.openSession(conv, slot, engineMode, promptCloak, effectiveCwd, openSystemText, activeSchemas, tools, proc)
     }
     const switched = await this.select(conv, proc, options.model, effort)
     const settleMs = this.host.config.coldSwitchSettleMs ?? 80
@@ -2183,10 +2186,10 @@ export class AntigravityRuntime implements AccountAdmin {
       : LOCKED_REPLAY_BUDGET_BYTES
     let blocks: AcpPromptBlock[]
     if (plan.rebuild) {
-      for (const m of [...plan.history, ...plan.input]) {
-        if (m.role === 'system') {
-          const raw = textOf(m.content)
-          conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(raw) : raw
+      for (const m of plan.input) {
+        if (m.role === 'system' && classifySystemMessage(m) !== 'delta') {
+          const baseline = systemBaselineText(m)
+          conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(baseline) : baseline
         }
       }
       const replayed = await replayPromptWithStats(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak)
@@ -2285,20 +2288,35 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.reanswer.granted = state.granted
       conv.reanswer.blocks = original
       conv.reanswer.blocksAreReplay = state.blocksAreReplay
+      let replayHistory: readonly RequestMessage[] = []
+      if (plan !== undefined) {
+        replayHistory = plan.history
+      } else if (original.length > 0) {
+        let cut = reanswerMessages.length
+        while (cut > 0) {
+          const role = reanswerMessages[cut - 1]?.role
+          if (role !== 'user' && role !== 'developer' && role !== 'system') break
+          cut--
+        }
+        replayHistory = reanswerMessages.slice(0, cut)
+      }
+      const openSystem = engineMode === 'bridge' && replayHistory.length > 0
+        ? resolveReplaySystemPrompt(options, replayHistory, promptCloak)
+        : system
       conv.systemHash = digest(system)
       conv.leadingSystemText = system
-      conv.lastSystemText = system
+      conv.lastSystemText = openSystem
       // Tag the replayed system text so the fresh session's first 2048-token block hashes
       // differently upstream: the fallback pool's prefix cache no longer matches this request.
-      await this.openSession(conv, slot, engineMode, promptCloak, effectiveCwd, `[reanswer:${conv.tag}:${state.granted}]\n\n${system}`, activeSchemas, tools, proc)
+      await this.openSession(conv, slot, engineMode, promptCloak, effectiveCwd, `[reanswer:${conv.tag}:${state.granted}]\n\n${openSystem}`, activeSchemas, tools, proc)
       const freshDb = sessionDbPath(slot.layout.geminiDir, conv.sessionId as string)
       this.pinUsageCursors(conv, freshDb)
       await this.select(conv, proc, options.model, effort)
       if (plan !== undefined) {
-        for (const m of [...plan.history, ...plan.input]) {
-          if (m.role === 'system') {
-            const raw = textOf(m.content)
-            conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(raw) : raw
+        for (const m of plan.input) {
+          if (m.role === 'system' && classifySystemMessage(m) !== 'delta') {
+            const baseline = systemBaselineText(m)
+            conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(baseline) : baseline
           }
         }
         const unlockStatus = slot.preflight?.unlock.status ?? 'unknown'
@@ -2319,10 +2337,10 @@ export class AntigravityRuntime implements AccountAdmin {
         conv.reanswer.blocksAreReplay = true
       } else {
         if (original.length > 0) {
-          for (const m of reanswerMessages) {
-            if (m.role === 'system') {
-              const raw = textOf(m.content)
-              conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(raw) : raw
+          for (const m of reanswerMessages.slice(replayHistory.length)) {
+            if (m.role === 'system' && classifySystemMessage(m) !== 'delta') {
+              const baseline = systemBaselineText(m)
+              conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(baseline) : baseline
             }
           }
         }
@@ -3536,8 +3554,23 @@ export class AntigravityRuntime implements AccountAdmin {
         out.push(message)
         continue
       }
-      const raw = textOf(message.content)
+      const raw = systemMessageText(message.content)
       const normalized = promptCloak ? sanitizeSystemPrompt(raw) : raw
+      const kind = classifySystemMessage(message)
+      if (kind === 'delta') {
+        if (normalized.length > 0) {
+          out.push({ ...message, content: [{ type: 'text', text: normalized }] })
+        }
+        continue
+      }
+      if (kind === 'reset') {
+        const baseline = systemBaselineText(message)
+        conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(baseline) : baseline
+        if (normalized.length > 0) {
+          out.push({ ...message, content: [{ type: 'text', text: normalized }] })
+        }
+        continue
+      }
       const delta = diffSystemUpdate(conv.lastSystemText, normalized)
       conv.lastSystemText = normalized
       if (delta.length > 0) {
@@ -3559,8 +3592,25 @@ export class AntigravityRuntime implements AccountAdmin {
         continue
       }
       if (message.role === 'system') {
-        const raw = textOf(message.content)
+        const raw = systemMessageText(message.content)
         const normalized = promptCloak ? sanitizeSystemPrompt(raw) : raw
+        const kind = classifySystemMessage(message)
+        if (kind === 'delta') {
+          if (normalized.length > 0) {
+            const body = promptCloak ? cloakProse(normalized) : normalized
+            noticeParts.push(`<system_update>\n${body}\n</system_update>`)
+          }
+          continue
+        }
+        if (kind === 'reset') {
+          const baseline = systemBaselineText(message)
+          conv.lastSystemText = promptCloak ? sanitizeSystemPrompt(baseline) : baseline
+          if (normalized.length > 0) {
+            const body = promptCloak ? cloakProse(normalized) : normalized
+            noticeParts.push(`<system_update>\n${body}\n</system_update>`)
+          }
+          continue
+        }
         const delta = diffSystemUpdate(conv.lastSystemText, normalized)
         conv.lastSystemText = normalized
         if (delta.length > 0) {

@@ -194,6 +194,127 @@ export function sanitizeSystemPrompt(text: string): string {
     .replace(/The browser provides no implicit DOM, route, or screenshot context\./g, 'The browser supplies no implicit DOM, route, or screenshot context.')
 }
 
+/** One section state record carried on DSH 0.3.x `system/message` sources. */
+export interface SystemPromptSectionLike {
+  readonly name?: unknown
+  readonly state?: unknown
+  readonly order?: unknown
+  readonly contentIndex?: unknown
+}
+
+/** Semantic category of one `role === 'system'` message. */
+export type SystemMessageKind = 'legacy' | 'reset' | 'delta'
+
+/**
+ * Classify a `role === 'system'` message into legacy whole-prompt (0.2.x),
+ * sectioned full reset/complete replacement, or sectioned incremental delta/retirement.
+ */
+export function classifySystemMessage(message: RequestMessage): SystemMessageKind {
+  if (message.role !== 'system') return 'legacy'
+  const source = (message as { source?: { reset?: unknown; complete?: unknown; sections?: unknown } }).source
+  if (!Array.isArray(source?.sections)) return 'legacy'
+  if (source.reset === true || source.complete === true) return 'reset'
+  return 'delta'
+}
+
+/**
+ * Join text blocks of a `role === 'system'` message with blank lines so DSH
+ * 0.3.x multi-block sectioned system messages keep proper paragraph separation
+ * while single-block legacy messages stay unchanged.
+ */
+export function systemMessageText(content: readonly ContentBlock[]): string {
+  return content
+    .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+    .map(b => b.text.trim())
+    .filter(Boolean)
+    .join('\n\n')
+}
+
+/**
+ * Extract canonical active-section instruction text from a sectioned `reset` /
+ * `complete` system message (excluding transient supersession notice blocks),
+ * falling back to {@link systemMessageText} for legacy messages.
+ */
+export function systemBaselineText(message: RequestMessage): string {
+  if (classifySystemMessage(message) === 'legacy') return systemMessageText(message.content)
+  const source = (message as { source?: { sections?: readonly SystemPromptSectionLike[] } }).source
+  const rawSections = source?.sections ?? []
+  const active: Array<{ name: string; order: number; text: string }> = []
+  for (const sec of rawSections) {
+    const secName = typeof sec?.name === 'string' ? sec.name : ''
+    if (secName.length === 0 || sec.state !== 'active' || typeof sec.contentIndex !== 'number') continue
+    const block = message.content[sec.contentIndex]
+    if (block?.type === 'text') {
+      active.push({
+        name: secName,
+        order: typeof sec.order === 'number' ? sec.order : 0,
+        text: block.text.trim(),
+      })
+    }
+  }
+  return active
+    .sort((a, b) => (a.order - b.order) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .map(sec => sec.text)
+    .filter(Boolean)
+    .join('\n\n')
+}
+
+function foldSystemMessageList(
+  leadingSystem: readonly RequestMessage[],
+  midHistorySystem: readonly RequestMessage[],
+): string[] {
+  const sections = new Map<string, { name: string; order: number; text: string }>()
+  let legacyParts: string[] = []
+
+  const applySystemMessage = (message: RequestMessage, isLeading: boolean): void => {
+    const kind = classifySystemMessage(message)
+    if (kind === 'legacy') {
+      const txt = systemMessageText(message.content)
+      if (isLeading) {
+        if (txt.length > 0) legacyParts.push(txt)
+      } else {
+        sections.clear()
+        legacyParts = txt.length > 0 ? [txt] : []
+      }
+      return
+    }
+    const source = (message as { source?: { sections?: readonly SystemPromptSectionLike[] } }).source
+    const rawSections = source?.sections ?? []
+    if (kind === 'reset') {
+      sections.clear()
+      legacyParts = []
+    } else if (rawSections.length === 0) {
+      return
+    }
+    for (const sec of rawSections) {
+      const secName = typeof sec?.name === 'string' ? sec.name : ''
+      if (secName.length === 0) continue
+      if (sec.state === 'retired') {
+        sections.delete(secName)
+      } else if (sec.state === 'active' && typeof sec.contentIndex === 'number') {
+        const block = message.content[sec.contentIndex]
+        if (block?.type === 'text') {
+          sections.set(secName, {
+            name: secName,
+            order: typeof sec.order === 'number' ? sec.order : 0,
+            text: block.text.trim(),
+          })
+        }
+      }
+    }
+  }
+
+  for (const message of leadingSystem) applySystemMessage(message, true)
+  for (const message of midHistorySystem) applySystemMessage(message, false)
+
+  const orderedSections = [...sections.values()]
+    .sort((a, b) => (a.order - b.order) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .map(sec => sec.text)
+    .filter(Boolean)
+
+  return [...legacyParts, ...orderedSections]
+}
+
 function collectLeadingInstructionRule(message: RequestMessage, sawAssistant: boolean, rules: string[]): boolean {
   if (sawAssistant || message.role !== 'user' || messageSourceKind(message) !== 'agent-instructions') {
     return false
@@ -214,11 +335,20 @@ function collectLeadingInstructionRule(message: RequestMessage, sawAssistant: bo
 export function splitSystem(options: GenerateOptions, cloak = false): SplitRequest {
   const parts: string[] = []
   if (options.system !== undefined && options.system.length > 0) parts.push(options.system)
+  const leadingSystem: RequestMessage[] = []
   let index = 0
   for (const message of options.messages) {
     if (message.role !== 'system') break
-    parts.push(textOf(message.content))
+    leadingSystem.push(message)
     index++
+  }
+  if (leadingSystem.length > 1 && leadingSystem.some(m => classifySystemMessage(m) !== 'legacy')) {
+    parts.push(...foldSystemMessageList(leadingSystem, []))
+  } else {
+    for (const message of leadingSystem) {
+      const text = systemMessageText(message.content)
+      if (text.length > 0) parts.push(text)
+    }
   }
   const rules: string[] = []
   const remaining: RequestMessage[] = []
@@ -234,6 +364,47 @@ export function splitSystem(options: GenerateOptions, cloak = false): SplitReque
   }
   const joined = parts.filter(Boolean).join('\n\n')
   return { system: cloak ? sanitizeSystemPrompt(joined) : joined, messages: remaining }
+}
+
+/**
+ * Compute the effective system prompt for an ACP session rebuild/replay by
+ * folding leading system messages together with any mid-history `role === 'system'`
+ * updates (both DSH 0.3.x sectioned deltas/retirements/resets and legacy full
+ * replacements). Ensures dynamically toggled sections (such as Plan Mode or
+ * skill/tool guidance) survive history replay even when older turns overflow
+ * the replay byte budget.
+ */
+export function resolveReplaySystemPrompt(
+  options: GenerateOptions,
+  history: readonly RequestMessage[],
+  cloak = false,
+): string {
+  const midHistorySystem = history.filter(m => m.role === 'system')
+  if (midHistorySystem.length === 0) return splitSystem(options, cloak).system
+
+  const leadingSystem: RequestMessage[] = []
+  let index = 0
+  for (const message of options.messages) {
+    if (message.role !== 'system') break
+    leadingSystem.push(message)
+    index++
+  }
+  const rules: string[] = []
+  let sawAssistant = false
+  for (let i = index; i < options.messages.length; i++) {
+    const message = options.messages[i] as RequestMessage
+    if (message.role === 'assistant') sawAssistant = true
+    collectLeadingInstructionRule(message, sawAssistant, rules)
+  }
+
+  const parts: string[] = []
+  if (options.system !== undefined && options.system.length > 0) parts.push(options.system)
+  parts.push(...foldSystemMessageList(leadingSystem, midHistorySystem))
+  if (rules.length > 0) {
+    parts.push(`<user_rules>\n${rules.join('\n\n')}\n</user_rules>`)
+  }
+  const joined = parts.filter(Boolean).join('\n\n')
+  return cloak ? sanitizeSystemPrompt(joined) : joined
 }
 
 function parseWorkingDirectory(text: string): string | undefined {
@@ -605,8 +776,10 @@ export function renderTranscript(messages: readonly RequestMessage[], cloak = fa
         break
       }
       case 'system': {
-        const body = renderBlocks(message.content)
-        lines.push(`<system_update>\n${cloak ? cloakProse(sanitizeSystemPrompt(body)) : body}\n</system_update>`)
+        const body = systemMessageText(message.content)
+        if (body.length > 0) {
+          lines.push(`<system_update>\n${cloak ? cloakProse(sanitizeSystemPrompt(body)) : body}\n</system_update>`)
+        }
         break
       }
       default:
