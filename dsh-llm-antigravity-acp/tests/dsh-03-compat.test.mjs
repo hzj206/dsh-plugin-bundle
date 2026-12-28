@@ -20,6 +20,7 @@ import {
   systemBaselineText,
   systemMessageText,
 } from '../lib/history.js'
+import { FALLBACK_PLUGIN_VERSION } from '../lib/run-fingerprint.js'
 import { AntigravityRuntime } from '../lib/runtime.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -440,7 +441,7 @@ test('runtime forwards sectioned system deltas without clobbering baseline, upda
 
 test('package.json engines.dsh accepts 0.2.2-rc.5 and 0.3.x while rejecting 0.4.0-alpha.*', () => {
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
-  assert.equal(pkg.version, '0.6.19')
+  assert.equal(pkg.version, FALLBACK_PLUGIN_VERSION)
   assert.equal(pkg.engines?.dsh, '>=0.2.0-rc.1 <0.4.0-0')
 
   // Minimal semver comparator matching npm/node-semver prerelease rules for ">=0.2.0-rc.1 <0.4.0-0".

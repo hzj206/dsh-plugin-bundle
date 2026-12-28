@@ -18,13 +18,13 @@ import { AccountPool, accountProfileOf, accountVisibleModels, buildLayouts, ensu
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from './catalog.js';
 import { isTosSuspensionText, isVerificationText, parseAcpTierMeta } from './cloudcode.js';
 import { asDegradeAction, asEffort, asEngineMode, current, EFFORTS } from './config.js';
-import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice } from './conversation.js';
-import { latestSlotTokenState, readStoredCredentialFileRaw, readStoredCredentialRaw, unlockAccountKeychain, writeSlotCredentialFile } from './credential.js';
+import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, INVALID_ARGUMENT_NOTICE, isModelCapacityFailure, isReanswerFailure, pumpStep, relayNotice } from './conversation.js';
+import { hasDualChannelCredentials, latestSlotTokenState, readStoredCredentialFileRaw, readStoredCredentialRaw, unlockAccountKeychain, writeSlotCredentialFile } from './credential.js';
 import { AGENT_TOOL_PREFIX, canIncrementallyUpdateSystem, classifySystemMessage, cloakProse, diffSystemUpdate, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest, renderFullToolContracts, renderTranscript, replayPromptWithStats, resolveReplaySystemPrompt, sanitizeSystemPrompt, splitSystem, systemBaselineText, systemMessageText, UNLOCKED_REPLAY_BUDGET_BYTES, } from './history.js';
 import { labeled } from './labels.js';
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.js';
 import { McpBridge } from './mcp-bridge.js';
-import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW, prepareHome, presetContextWindowFor, readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, } from './preflight.js';
+import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW, loginArgs, prepareHome, presetContextWindowFor, readVersion, resolveAgyBinary, supportsUnifiedLogin, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, } from './preflight.js';
 import { groupForModel, isWeeklyBucket, QuotaReader, resolveModelQuota } from './quota.js';
 import { RouteHealth } from './route-health.js';
 import { RunFingerprintCache } from './run-fingerprint.js';
@@ -34,7 +34,19 @@ import { answerPermission as decidePermission, boundBridgeContent, consumeToolDe
 import { countCheckpointSteps, countCompletedModelSteps, detectUsageTableSource, isGemini4Flagship, isHighReasoningEffort, peekSessionUsageState, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, } from './usage-db.js';
 import { UsageLedgerStore, } from './usage-stats.js';
 import { delay, digest, isPermanentAuthErrorText, KeyedMutex, nonInteractiveCliEnv, redactSecrets } from './util.js';
-import { parseImportedCredential, parseOAuthBlob, readWindowsCredential, writeWindowsCredential } from './wincred.js';
+import { parseImportedCredential, parseOAuthBlob, readWindowsCredential, WINCRED_TARGET, WINCRED_UNIFIED_TARGET, WINCRED_UNIFIED_USERNAME, WINCRED_USERNAME, writeWindowsCredential, } from './wincred.js';
+const DISCOVERY_TOOL_NAMES = new Set(['tool_list', 'ops_discover_tools']);
+/** Only a fresh session with a different tool set can repair a failed read-only discovery exchange. */
+function canRebuildDiscovery(conv, turn, messages) {
+    if (conv.purpose !== MAIN_PURPOSE || !conv.dshSessionId || turn.calls.size === 0 || turn.pendingCalls.size > 0)
+        return false;
+    if (turn.hasAnswerText || turn.abandoned)
+        return false;
+    if (![...conv.toolNames].some(name => !conv.advertisedToolNames.has(name)))
+        return false;
+    const completed = new Set(messages.flatMap(m => m.role === 'tool' && !m.isError ? [m.toolCallId] : []));
+    return [...turn.calls.values()].every(call => DISCOVERY_TOOL_NAMES.has(call.name) && completed.has(call.id));
+}
 // The tool-bridge helpers stay importable from this module for existing consumers.
 export { boundBridgeContent, boundBridgeToolText, compactBridgeTool, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, NATIVE_OVERLAPPING_DSH_TOOLS, resolveActiveToolSchemas, } from './tool-bridge.js';
 /** Parked calls answer with a still-running notice before Gemini cache TTL expiry and agy's 180-second MCP deadline. */
@@ -121,7 +133,7 @@ export class AntigravityRuntime {
     gateMutex = new KeyedMutex();
     /** Serializes binary unlock checks/patches per executable path across concurrent slots. */
     unlockMutex = new KeyedMutex();
-    /** Re-answer budget of each conversation's current user turn; survives ACP session replacement. */
+    /** Re-answer and one-shot discovery rebuild budget of each conversation's current user turn; survives ACP session replacement. */
     turnBudgets = new WeakMap();
     /** Latest real context window ceiling observed from `agy` `gen_metadata` (`f1.9.10.4`), keyed by `${accountId}\0${model}`. */
     observedAgyWindows = new Map();
@@ -918,11 +930,15 @@ export class AntigravityRuntime {
                 email: undefined,
                 hasRefreshToken: false,
                 raw: undefined,
+                authChannel: undefined,
+                dualChannel: false,
             }));
             if (this.disposed || this.identityEpoch !== epoch)
                 return;
             slot.email = identity.email;
             slot.hasRefreshToken = identity.hasRefreshToken;
+            slot.authChannel = identity.authChannel;
+            slot.dualChannel = identity.dualChannel;
             // Auto-heal stale `authError` records when the slot's local token file has
             // already been refreshed cleanly (either written after `authErrorAt` or
             // holding a currently valid future `access_token` expiry alongside a refresh_token).
@@ -1375,6 +1391,8 @@ export class AntigravityRuntime {
                 email: slot?.email ?? healthRec?.email ?? undefined,
                 ...(activeFlag !== undefined ? { active: activeFlag } : {}),
                 ...(slot?.hasRefreshToken === true ? { hasRefreshToken: true } : {}),
+                ...(slot?.authChannel !== undefined ? { authChannel: slot.authChannel } : {}),
+                ...(slot?.dualChannel === true ? { dualChannel: true } : {}),
                 ...(quotaSummary !== undefined ? { quotaSummary } : {}),
                 ...(slot?.verificationRequired === true ? {
                     verificationRequired: true,
@@ -1753,6 +1771,15 @@ export class AntigravityRuntime {
                             },
                             log: `antigravity-acp: account "${layout.id}" is briefly rate limited on ${options.model} (${message}); cooling down and moving to the next account`,
                             reason: 'The account serving this conversation is briefly rate limited.',
+                        });
+                        continue;
+                    }
+                    if (code === 'AUTH') {
+                        const message = error instanceof Error ? error.message : String(error);
+                        await this.failover(conv, slot, options.model, attempted, {
+                            reject: () => error,
+                            log: `antigravity-acp: account "${layout.id}" failed authentication (${message}); moving to the next account`,
+                            reason: 'The account serving this conversation requires sign-in or verification.',
                         });
                         continue;
                     }
@@ -3194,6 +3221,25 @@ export class AntigravityRuntime {
                 await this.resetSession(conv);
                 throw new LlmError(labeled('TRANSPORT', 'Antigravity refreshed its model list and this session was pinned to a model it no longer offers; the ACP session was rebuilt, retrying with the current catalog.'), 'TRANSPORT');
             }
+            if (turn.agentFailure === error
+                && failureCode(error) === 'INVALID_REQUEST'
+                && error instanceof Error
+                && error.message.includes(INVALID_ARGUMENT_NOTICE)
+                && canRebuildDiscovery(conv, turn, options.messages)) {
+                const budget = this.turnBudgets.get(conv);
+                if (budget !== undefined && budget.discoveryRebuilt !== true) {
+                    budget.discoveryRebuilt = true;
+                    conv.promptGen++;
+                    conv.reportedToolCalls.clear();
+                    if (conv.turn === turn)
+                        conv.turn = undefined;
+                    conv.dirty = true;
+                    this.sessions.forget(conv.dshSessionId);
+                    await this.resetSession(conv);
+                    this.host.log.warn(`antigravity-acp: [${slot.layout.id}] rebuilding ACP session once after streamed INVALID_ARGUMENT (400) following tool discovery`);
+                    throw new LlmError(labeled('TRANSPORT', 'Antigravity rejected the expanded tool session with INVALID_ARGUMENT (400); rebuilding the ACP session once with the discovered tools mounted.'), 'ACP_SESSION_REBUILD', { providerRetryAfterMs: 250, cause: error });
+                }
+            }
             const code = failureCode(error);
             const isWarmSession = conv.reanswer.rounds > 0
                 || turn.toolSteps > 0
@@ -3857,6 +3903,14 @@ export class AntigravityRuntime {
                 ...(slot.email !== undefined ? { email: slot.email } : {}),
                 error: msg,
             });
+            return;
+        }
+        if (failureCode(error) === 'AUTH' && !isModelCapacityFailure(msg)) {
+            slot.authError = msg;
+            this.health.recordAuthError(slot.layout.id, {
+                ...(slot.email !== undefined ? { email: slot.email } : {}),
+                error: msg,
+            });
         }
     }
     observeRuntimeSuccess(slot) {
@@ -3864,17 +3918,35 @@ export class AntigravityRuntime {
             slot.verificationRequired = false;
             slot.verificationUrl = undefined;
         }
+        if (slot.authError !== undefined) {
+            slot.authError = undefined;
+            this.health.clearAuthError(slot.layout.id);
+        }
         this.health.clearTosSuspended(slot.layout.id);
     }
-    async saveCurrentWinCredToOwningSlot() {
+    async saveCurrentWinCredToOwningSlot(preferredTarget) {
         if (this.platform !== 'win32')
             return {};
-        const currentRaw = await readWindowsCredential(this.host.runCommand).catch(() => undefined);
+        const targets = preferredTarget === WINCRED_UNIFIED_TARGET
+            ? [WINCRED_UNIFIED_TARGET, WINCRED_TARGET]
+            : [WINCRED_TARGET, WINCRED_UNIFIED_TARGET];
+        let currentRaw;
+        let matchedTarget;
+        for (const target of targets) {
+            const candidate = await readWindowsCredential(this.host.runCommand, target).catch(() => undefined);
+            if (candidate !== undefined) {
+                currentRaw = candidate;
+                matchedTarget = target;
+                break;
+            }
+        }
         if (currentRaw === undefined)
             return {};
         const parsed = parseOAuthBlob(currentRaw);
-        if (parsed === undefined || !parsed.hasRefreshToken)
-            return { raw: currentRaw };
+        if (parsed === undefined || !parsed.hasRefreshToken) {
+            return { raw: currentRaw, ...(matchedTarget !== undefined ? { target: matchedTarget } : {}) };
+        }
+        const channel = matchedTarget === WINCRED_UNIFIED_TARGET || parsed.unified === true ? 'unified' : 'legacy';
         const emailLower = parsed.email?.toLowerCase();
         let owner;
         if (emailLower !== undefined) {
@@ -3903,20 +3975,26 @@ export class AntigravityRuntime {
         }
         if (owner !== undefined) {
             // Never overwrite another account's saved permanent token if emails conflict.
-            const existing = readStoredCredentialFileRaw(owner.layout.appDir);
+            const existing = readStoredCredentialFileRaw(owner.layout.appDir, channel)
+                ?? readStoredCredentialFileRaw(owner.layout.appDir);
             const existingEmail = existing !== undefined ? parseOAuthBlob(existing)?.email?.toLowerCase() : undefined;
             if (existingEmail === undefined || emailLower === undefined || existingEmail === emailLower) {
                 try {
-                    writeSlotCredentialFile(owner.layout, parsed.rawJson, true);
+                    writeSlotCredentialFile(owner.layout, parsed.rawJson, true, channel);
                     owner.email = parsed.email ?? owner.email;
                     owner.hasRefreshToken = true;
+                    owner.authChannel = channel;
                 }
                 catch {
                     // Best-effort backup.
                 }
             }
         }
-        return { raw: parsed.rawJson, ...(parsed.email !== undefined ? { email: parsed.email } : {}) };
+        return {
+            raw: parsed.rawJson,
+            ...(parsed.email !== undefined ? { email: parsed.email } : {}),
+            ...(matchedTarget !== undefined ? { target: matchedTarget } : {}),
+        };
     }
     hasActiveTurnForSession(sessionId) {
         if (this.mutex.hasLockedPrefix(`${sessionId}|`))
@@ -4405,9 +4483,10 @@ export class AntigravityRuntime {
     /**
      * Prepare an account sandbox and start an interactive sign-in.
      * @param accountId - account to sign in.
-     * @returns the authorization URL and a terminal command fallback.
+     * @param channel - OAuth login channel (`unified` by default on `agy >= 1.5.28`, `legacy` otherwise).
+     * @returns the authorization URL, terminal fallback command, and active channel.
      */
-    async beginLogin(accountId) {
+    async beginLogin(accountId, channel = 'unified') {
         if (this.disposed)
             throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT');
         const slot = this.slotFor(accountId);
@@ -4423,24 +4502,45 @@ export class AntigravityRuntime {
         await ensureLayout(slot.layout, this.host.runCommand, this.platform, this.engineMode());
         if (isLoginStale())
             throw staleLoginError();
+        const version = slot.preflight?.version
+            ?? this.primaryPreflight()?.version
+            ?? await readVersion(binary, this.host.runCommand).catch(() => 'unknown');
+        if (isLoginStale())
+            throw staleLoginError();
+        const resolved = loginArgs(binary, version, channel, {
+            platform: this.platform,
+            system: slot.layout.system,
+            geminiDir: slot.layout.geminiDir,
+        });
+        const unifiedCli = supportsUnifiedLogin(version);
+        const loginEnv = unifiedCli
+            ? {
+                ...slot.env,
+                AGY_UNIFIED_LOGIN: resolved.channel === 'legacy' ? '0' : '1',
+                ...(!slot.layout.system && (this.platform === 'win32' || this.platform === 'linux')
+                    ? { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' }
+                    : {}),
+            }
+            : { ...slot.env };
         // On Windows, only the machine (`system: true`) slot touches Windows
         // Credential Manager; snapshot it beforehand so cancel/failure restores it.
         // Non-system Windows slots run under `WSL_INTEROP` + isolated `USERPROFILE`
-        // and write straight to `<appDir>/antigravity-oauth-token` without touching WinCred.
+        // (and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` for `agy login`) and write
+        // straight to their isolated token file without touching WinCred.
         let previousWinCred;
+        let previousWinCredTarget;
         const previousActiveAccountId = this.activeAccountId;
         if (this.platform === 'win32' && slot.layout.system) {
             this.invalidateWinCredCache();
-            const saved = await this.saveCurrentWinCredToOwningSlot();
+            const preferredTarget = resolved.channel === 'unified' ? WINCRED_UNIFIED_TARGET : WINCRED_TARGET;
+            const saved = await this.saveCurrentWinCredToOwningSlot(preferredTarget);
             previousWinCred = saved.raw;
+            previousWinCredTarget = saved.target ?? preferredTarget;
             if (isLoginStale())
                 throw staleLoginError();
         }
-        const command = loginCommand(slot.layout, binary, this.platform);
-        const argv = this.platform === 'win32' && !slot.layout.system
-            ? [binary, 'acp', '--gemini-dir', slot.layout.geminiDir, '--app-data-dir', 'agy', '--login']
-            : [binary, 'acp', '--login'];
-        const child = this.host.spawnAcp(argv, slot.layout.workspace, slot.env);
+        const command = loginCommand(slot.layout, binary, this.platform, { channel: resolved.channel, version });
+        const child = this.host.spawnAcp(resolved.argv, slot.layout.workspace, loginEnv);
         this.startingLogins.set(accountId, child);
         let url = '';
         let detail = '';
@@ -4473,12 +4573,15 @@ export class AntigravityRuntime {
         this.logins.set(accountId, {
             child,
             url,
+            channel: resolved.channel,
+            env: loginEnv,
             outputTail,
             ...(slot.email !== undefined ? { previousEmail: slot.email } : {}),
             ...(previousWinCred !== undefined ? { previousWinCred } : {}),
+            ...(previousWinCredTarget !== undefined ? { previousWinCredTarget } : {}),
             ...(previousActiveAccountId !== undefined ? { previousActiveAccountId } : {}),
         });
-        return { accountId, url, command };
+        return { accountId, url, command, channel: resolved.channel };
     }
     /**
      * Finish an interactive sign-in with the authorization code from the browser.
@@ -4500,6 +4603,7 @@ export class AntigravityRuntime {
         let loginTimer;
         const loginTimeout = new Promise((resolve) => {
             loginTimer = setTimeout(() => resolve('timeout'), 120_000);
+            loginTimer.unref?.();
         });
         const outcome = await Promise.race([session.child.exited, loginTimeout]).finally(() => {
             if (loginTimer !== undefined)
@@ -4514,14 +4618,31 @@ export class AntigravityRuntime {
                 return `${out} ${err}`.trim();
             return out || err;
         };
+        const restoreWinCred = async () => {
+            if (this.platform !== 'win32' || !slot.layout.system || session.previousWinCred === undefined)
+                return;
+            const target = session.previousWinCredTarget ?? WINCRED_TARGET;
+            const userName = target === WINCRED_UNIFIED_TARGET ? WINCRED_UNIFIED_USERNAME : WINCRED_USERNAME;
+            await writeWindowsCredential(this.host.runCommand, session.previousWinCred, {
+                target,
+                userName,
+                requireRefreshToken: false,
+            }).catch(() => undefined);
+        };
         if (outcome === 'timeout') {
             session.child.terminate();
-            if (this.platform === 'win32' && slot.layout.system && session.previousWinCred !== undefined) {
-                await writeWindowsCredential(this.host.runCommand, session.previousWinCred, { requireRefreshToken: false }).catch(() => undefined);
-            }
+            await restoreWinCred();
             return { ok: false, email: undefined, error: 'The sign-in did not finish within 120 seconds.' };
         }
-        const finalizeSignedInSlot = async (email, hasRefreshToken) => {
+        const loginLayout = { ...slot.layout, env: session.env };
+        const emptyIdentity = () => ({
+            email: undefined,
+            hasRefreshToken: false,
+            raw: undefined,
+            authChannel: undefined,
+            dualChannel: false,
+        });
+        const finalizeSignedInSlot = async (email, hasRefreshToken, authChannel, dualChannel = false) => {
             const prevEmailLower = (session.previousEmail ?? this.health.get(slot.layout.id)?.email)?.toLowerCase();
             const nextEmailLower = email?.toLowerCase();
             if (prevEmailLower !== undefined && nextEmailLower !== undefined && prevEmailLower !== nextEmailLower) {
@@ -4533,6 +4654,9 @@ export class AntigravityRuntime {
             this.health.clearAuthError(slot.layout.id);
             slot.email = email;
             slot.hasRefreshToken = hasRefreshToken;
+            if (authChannel !== undefined)
+                slot.authChannel = authChannel;
+            slot.dualChannel = dualChannel;
             if (slot.process !== undefined || slot.starting !== undefined) {
                 this.stopSlotProcess(slot, `Signed in account "${accountId}"; restarting ACP front.`);
             }
@@ -4543,25 +4667,63 @@ export class AntigravityRuntime {
         };
         if (this.platform === 'win32' && slot.layout.system) {
             if (outcome.code !== 0) {
-                if (session.previousWinCred !== undefined) {
-                    await writeWindowsCredential(this.host.runCommand, session.previousWinCred, { requireRefreshToken: false }).catch(() => undefined);
-                }
+                await restoreWinCred();
                 return { ok: false, email: undefined, error: `agy exited with code ${String(outcome.code)} ${failureDetail()}`.trim() };
             }
-            // Capture the freshly written WinCred blob into the system slot's backup file.
+            // Capture the freshly written credential from the matching WinCred target
+            // first, then from file-backed storage (e.g. `agy login --no-browser`),
+            // and only fall back to the opposite WinCred target if neither exists.
             this.invalidateWinCredCache();
+            const primaryTarget = session.channel === 'unified' ? WINCRED_UNIFIED_TARGET : WINCRED_TARGET;
+            const fallbackTarget = session.channel === 'unified' ? WINCRED_TARGET : WINCRED_UNIFIED_TARGET;
             let freshRaw;
+            let freshChannel = session.channel;
+            let dualChannel = false;
+            let fromWinCred = false;
             for (let attempt = 0; freshRaw === undefined && attempt < 4; attempt++) {
-                freshRaw = await readWindowsCredential(this.host.runCommand).catch(() => undefined);
-                if (freshRaw === undefined)
-                    await delay(150);
+                const primaryRaw = await readWindowsCredential(this.host.runCommand, primaryTarget).catch(() => undefined);
+                if (primaryRaw !== undefined) {
+                    freshRaw = primaryRaw;
+                    freshChannel = session.channel;
+                    fromWinCred = true;
+                    break;
+                }
+                syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, session.env);
+                const fileId = await readAccountIdentity(loginLayout, this.host.runCommand, this.platform, { ...this.credentialOptionsFor(slot), useWindowsCredentialManager: false }).catch(emptyIdentity);
+                if (fileId.raw !== undefined) {
+                    freshRaw = fileId.raw;
+                    freshChannel = fileId.authChannel ?? session.channel;
+                    dualChannel = fileId.dualChannel;
+                    break;
+                }
+                if (attempt === 3) {
+                    const fallbackRaw = await readWindowsCredential(this.host.runCommand, fallbackTarget).catch(() => undefined);
+                    if (fallbackRaw !== undefined) {
+                        freshRaw = fallbackRaw;
+                        freshChannel = fallbackTarget === WINCRED_UNIFIED_TARGET ? 'unified' : 'legacy';
+                        fromWinCred = true;
+                        break;
+                    }
+                }
+                await delay(150);
             }
             const parsed = freshRaw !== undefined ? parseOAuthBlob(freshRaw) : undefined;
             if (parsed !== undefined) {
+                if (parsed.unified === true)
+                    freshChannel = 'unified';
+                if (fromWinCred) {
+                    dualChannel = await hasDualChannelCredentials(loginLayout, this.host.runCommand, this.platform, { channel: freshChannel, storage: 'wincred' }, this.credentialOptionsFor(slot));
+                }
                 this.identityEpoch += 1;
-                writeSlotCredentialFile(slot.layout, parsed.rawJson, true);
-                await finalizeSignedInSlot(parsed.email, parsed.hasRefreshToken);
-                return { ok: true, email: parsed.email, error: undefined };
+                writeSlotCredentialFile(slot.layout, parsed.rawJson, true, freshChannel);
+                await finalizeSignedInSlot(parsed.email, parsed.hasRefreshToken, freshChannel, dualChannel);
+                return {
+                    ok: true,
+                    email: parsed.email,
+                    authChannel: freshChannel,
+                    ...(dualChannel ? { dualChannel: true } : {}),
+                    error: undefined,
+                };
             }
         }
         if (this.platform === 'win32' && !slot.layout.system) {
@@ -4569,34 +4731,36 @@ export class AntigravityRuntime {
                 return { ok: false, email: undefined, error: `agy exited with code ${String(outcome.code)} ${failureDetail()}`.trim() };
             }
             // Mirror freshly written isolated token between `<appDir>` and `<homeDir>/.gemini/antigravity-cli`.
-            syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir);
-            let identity = await readAccountIdentity(slot.layout, this.host.runCommand, this.platform, this.credentialOptionsFor(slot)).catch(() => ({
-                email: undefined,
-                hasRefreshToken: false,
-                raw: undefined,
-            }));
+            syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, session.env);
+            let identity = await readAccountIdentity(loginLayout, this.host.runCommand, this.platform, this.credentialOptionsFor(slot)).catch(emptyIdentity);
             for (let attempt = 0; identity.raw === undefined && attempt < 4; attempt++) {
                 await delay(150);
-                syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir);
-                identity = await readAccountIdentity(slot.layout, this.host.runCommand, this.platform, this.credentialOptionsFor(slot)).catch(() => ({
-                    email: undefined,
-                    hasRefreshToken: false,
-                    raw: undefined,
-                }));
+                syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, session.env);
+                identity = await readAccountIdentity(loginLayout, this.host.runCommand, this.platform, this.credentialOptionsFor(slot)).catch(emptyIdentity);
             }
             const parsed = identity.raw !== undefined ? parseOAuthBlob(identity.raw) : undefined;
             if (parsed !== undefined) {
+                const freshChannel = identity.authChannel ?? (parsed.unified === true ? 'unified' : session.channel);
                 this.identityEpoch += 1;
-                writeSlotCredentialFile(slot.layout, parsed.rawJson, true);
-                await finalizeSignedInSlot(parsed.email ?? identity.email, parsed.hasRefreshToken);
-                return { ok: true, email: slot.email, error: undefined };
+                writeSlotCredentialFile(slot.layout, parsed.rawJson, true, freshChannel);
+                await finalizeSignedInSlot(parsed.email ?? identity.email, parsed.hasRefreshToken, freshChannel, identity.dualChannel);
+                return {
+                    ok: true,
+                    email: slot.email,
+                    authChannel: freshChannel,
+                    ...(identity.dualChannel ? { dualChannel: true } : {}),
+                    error: undefined,
+                };
             }
         }
-        let email = await readAccountEmail(slot.layout, this.host.runCommand, this.platform, this.credentialOptionsFor(slot)).catch(() => undefined);
-        for (let attempt = 0; email === undefined && outcome.code === 0 && attempt < 3; attempt++) {
+        syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, session.env);
+        let identity = await readAccountIdentity(loginLayout, this.host.runCommand, this.platform, this.credentialOptionsFor(slot)).catch(emptyIdentity);
+        for (let attempt = 0; identity.email === undefined && outcome.code === 0 && attempt < 3; attempt++) {
             await delay(150);
-            email = await readAccountEmail(slot.layout, this.host.runCommand, this.platform, this.credentialOptionsFor(slot)).catch(() => undefined);
+            syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, session.env);
+            identity = await readAccountIdentity(loginLayout, this.host.runCommand, this.platform, this.credentialOptionsFor(slot)).catch(emptyIdentity);
         }
+        const email = identity.email;
         const ok = email !== undefined || outcome.code === 0;
         if (ok) {
             const prevEmailLower = (session.previousEmail ?? this.health.get(slot.layout.id)?.email)?.toLowerCase();
@@ -4609,6 +4773,9 @@ export class AntigravityRuntime {
             slot.authError = undefined;
             this.health.clearAuthError(slot.layout.id);
             slot.email = email;
+            slot.hasRefreshToken = identity.hasRefreshToken;
+            slot.authChannel = identity.authChannel ?? session.channel;
+            slot.dualChannel = identity.dualChannel;
             if (slot.process !== undefined || slot.starting !== undefined) {
                 this.stopSlotProcess(slot, `Signed in account "${accountId}"; restarting ACP front.`);
             }
@@ -4620,6 +4787,8 @@ export class AntigravityRuntime {
         return {
             ok,
             email,
+            ...(ok && slot.authChannel !== undefined ? { authChannel: slot.authChannel } : {}),
+            ...(ok && slot.dualChannel ? { dualChannel: true } : {}),
             error: ok ? undefined : `agy exited with code ${String(outcome.code)} ${failureDetail()}`.trim(),
         };
     }
@@ -4783,7 +4952,7 @@ function isQuotaFailure(error) {
     if (code === 'QUOTA' || code === 'RATE_LIMIT')
         return true;
     const message = error instanceof Error ? error.message : String(error);
-    return /quota|resource.?exhausted|limit reached|exceeded your|rate.?limit|429|too many requests/i.test(message);
+    return isModelCapacityFailure(message) || /quota|resource.?exhausted|limit reached|exceeded your|rate.?limit|429|too many requests/i.test(message);
 }
 /**
  * Whether a failure is agy reporting that the session's pinned model key no
@@ -4965,13 +5134,16 @@ export function mapError(error) {
     const message = redactSecrets(rawMessage);
     if (error instanceof JsonRpcClosedError)
         return new LlmError(labeled('TRANSPORT', `Antigravity ACP link closed: ${message}`), 'TRANSPORT', { cause: error });
+    if (isModelCapacityFailure(message)) {
+        return new LlmError(labeled('QUOTA', message), 'QUOTA', { cause: error });
+    }
     if (isVerificationText(message)) {
         return new LlmError(labeled('AUTH', `Antigravity 需要完成账号验证，请到插件设置页账号卡片点击「前往验证」：${message}`), 'AUTH', { cause: error });
     }
     if (isTosSuspensionText(message)) {
         return new LlmError(labeled('AUTH', `当前 Antigravity 账号因服务条款（ToS）被停用，请切换其他账号或在设置页提交申诉：${message}`), 'AUTH', { cause: error });
     }
-    if (/authentication required|not logged in|unauthenticated|sign in/i.test(message)) {
+    if (/authentication required|not logged in|not signed in|unauthenticated|sign in|\binvalid_grant\b|\bunauthorized_client\b|\binvalid_client\b|\bGOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT\b|\bUNSUPPORTED_CLIENT\b|\bSUBSCRIPTION_REQUIRED\b|you do not have a valid license of this product/i.test(message)) {
         return new LlmError(labeled('AUTH', message), 'AUTH', { cause: error });
     }
     if (/quota|resource.?exhausted|limit reached|exceeded your/i.test(message))

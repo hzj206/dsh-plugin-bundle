@@ -30,6 +30,8 @@ export function newSlot(layout, platform = process.platform) {
         readyAt: 0,
         email: undefined,
         hasRefreshToken: false,
+        authChannel: undefined,
+        dualChannel: false,
         verificationRequired: false,
         verificationUrl: undefined,
         subscriptionTier: undefined,

@@ -13,10 +13,14 @@
 import type { CommandRunner } from './preflight.ts'
 import { redactSecrets } from './util.ts'
 
-/** Windows Credential Manager target used by official `agy.exe`. */
+/** Windows Credential Manager target used by official `agy.exe` (legacy channel). */
 export const WINCRED_TARGET = 'gemini:antigravity'
-/** Windows Credential Manager username used by official `agy.exe`. */
+/** Windows Credential Manager username used by official `agy.exe` (legacy channel). */
 export const WINCRED_USERNAME = 'antigravity'
+/** Windows Credential Manager target used by `agy.exe` 2.40+ Unified login. */
+export const WINCRED_UNIFIED_TARGET = 'gemini:antigravity-unified'
+/** Windows Credential Manager username used by `agy.exe` 2.40+ Unified login. */
+export const WINCRED_UNIFIED_USERNAME = 'antigravity-unified'
 /** `CRED_TYPE_GENERIC` (1). */
 export const WINCRED_TYPE_GENERIC = 1
 /** `CRED_PERSIST_LOCAL_MACHINE` (2). */
@@ -29,7 +33,7 @@ const NOT_FOUND_MARKER = 'AGY_WINCRED_NOT_FOUND'
 
 /** Normalized metadata extracted from one Antigravity OAuth credential blob. */
 export interface ParsedOAuthBlob {
-  /** Normalized UTF-8 JSON payload ready to store in WinCred or `antigravity-oauth-token`. */
+  /** Normalized UTF-8 JSON payload ready to store in WinCred or `antigravity-oauth-token*`. */
   rawJson: string
   /** Account email from `id_token_email`, `email`, or JWT `id_token` claims. */
   email?: string
@@ -41,6 +45,16 @@ export interface ParsedOAuthBlob {
   expiryMs?: number
   /** True when a non-empty permanent `refresh_token` is present. */
   hasRefreshToken: boolean
+  /** True when the stored blob is a 2.40+ Unified OAuth payload. */
+  unified?: boolean
+  /** Upstream auth method recorded by the CLI (`oauth-personal`, `gcp`, `enterprise`, ...). */
+  authMethod?: string
+  /** CLI writer id recorded alongside the token. */
+  writerId?: string
+  /** Upstream user tier recorded alongside the token. */
+  userTier?: string
+  /** Whether this credential uses a GCP / enterprise TOS login track. */
+  isGcpTos?: boolean
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -122,6 +136,19 @@ export function parseOAuthBlob(raw: string): ParsedOAuthBlob | undefined {
     email = decodeJwtEmail(inner.id_token.trim())
   }
 
+  const unified = outer.unified === true
+  const authMethod = typeof outer.auth_method === 'string' && outer.auth_method.trim().length > 0
+    ? outer.auth_method.trim()
+    : undefined
+  const writerId = typeof outer.writer_id === 'string' && outer.writer_id.trim().length > 0
+    ? outer.writer_id.trim()
+    : undefined
+  const userTier = typeof outer.user_tier === 'string' && outer.user_tier.trim().length > 0
+    ? outer.user_tier.trim()
+    : undefined
+  const isGcpTos = outer.is_gcp_tos === true
+    || (authMethod !== undefined && /gcp|enterprise|workspace|vertex/i.test(authMethod))
+
   return {
     rawJson: jsonText,
     ...(email !== undefined ? { email } : {}),
@@ -129,6 +156,11 @@ export function parseOAuthBlob(raw: string): ParsedOAuthBlob | undefined {
     ...(refreshToken !== undefined ? { refreshToken } : {}),
     ...(expiryMs !== undefined ? { expiryMs } : {}),
     hasRefreshToken: refreshToken !== undefined,
+    ...(unified ? { unified: true } : {}),
+    ...(authMethod !== undefined ? { authMethod } : {}),
+    ...(writerId !== undefined ? { writerId } : {}),
+    ...(userTier !== undefined ? { userTier } : {}),
+    ...(isGcpTos ? { isGcpTos: true } : {}),
   }
 }
 

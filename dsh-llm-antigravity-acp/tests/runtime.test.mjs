@@ -110,7 +110,7 @@ test('resolveModel declares the context window, per-family efforts, and in-histo
   assert.equal(info.reasoning.defaultEffort, 'medium')
   assert.equal(info.systemPromptUpdate, 'in-history')
   const listed = await adapter.listModels('antigravity')
-  assert.deepEqual(listed.map(m => m.id), ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-oss-120b-medium'])
+  assert.deepEqual(listed.map(m => m.id), ['gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-oss-120b-medium'])
 })
 
 test('a tool call parks, ends the step, and resumes the same ACP turn with the DSH result', async () => {
@@ -596,7 +596,7 @@ test('acpClientVersion keeps the agy semver and falls back to 1.5.5', () => {
 test('every endpoint-advertised family including Sonnet and GPT-OSS appears in the picker and resolves cleanly', async () => {
   const { adapter } = makeRuntime()
   const listed = (await adapter.listModels('antigravity')).map(m => m.id)
-  assert.deepEqual(listed, ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-oss-120b-medium'])
+  assert.deepEqual(listed, ['gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-oss-120b-medium'])
   const claude = await adapter.resolveModel('antigravity', 'claude-opus-5-5')
   assert.deepEqual(claude.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'max'])
   assert.equal(claude.context.contextWindow, 256_000)

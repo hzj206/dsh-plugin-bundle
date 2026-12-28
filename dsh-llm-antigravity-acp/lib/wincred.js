@@ -10,10 +10,14 @@
  * @module dsh-llm-antigravity-acp/wincred
  */
 import { redactSecrets } from './util.js';
-/** Windows Credential Manager target used by official `agy.exe`. */
+/** Windows Credential Manager target used by official `agy.exe` (legacy channel). */
 export const WINCRED_TARGET = 'gemini:antigravity';
-/** Windows Credential Manager username used by official `agy.exe`. */
+/** Windows Credential Manager username used by official `agy.exe` (legacy channel). */
 export const WINCRED_USERNAME = 'antigravity';
+/** Windows Credential Manager target used by `agy.exe` 2.40+ Unified login. */
+export const WINCRED_UNIFIED_TARGET = 'gemini:antigravity-unified';
+/** Windows Credential Manager username used by `agy.exe` 2.40+ Unified login. */
+export const WINCRED_UNIFIED_USERNAME = 'antigravity-unified';
 /** `CRED_TYPE_GENERIC` (1). */
 export const WINCRED_TYPE_GENERIC = 1;
 /** `CRED_PERSIST_LOCAL_MACHINE` (2). */
@@ -108,6 +112,18 @@ export function parseOAuthBlob(raw) {
     else if (typeof inner.id_token === 'string' && inner.id_token.trim().length > 0) {
         email = decodeJwtEmail(inner.id_token.trim());
     }
+    const unified = outer.unified === true;
+    const authMethod = typeof outer.auth_method === 'string' && outer.auth_method.trim().length > 0
+        ? outer.auth_method.trim()
+        : undefined;
+    const writerId = typeof outer.writer_id === 'string' && outer.writer_id.trim().length > 0
+        ? outer.writer_id.trim()
+        : undefined;
+    const userTier = typeof outer.user_tier === 'string' && outer.user_tier.trim().length > 0
+        ? outer.user_tier.trim()
+        : undefined;
+    const isGcpTos = outer.is_gcp_tos === true
+        || (authMethod !== undefined && /gcp|enterprise|workspace|vertex/i.test(authMethod));
     return {
         rawJson: jsonText,
         ...(email !== undefined ? { email } : {}),
@@ -115,6 +131,11 @@ export function parseOAuthBlob(raw) {
         ...(refreshToken !== undefined ? { refreshToken } : {}),
         ...(expiryMs !== undefined ? { expiryMs } : {}),
         hasRefreshToken: refreshToken !== undefined,
+        ...(unified ? { unified: true } : {}),
+        ...(authMethod !== undefined ? { authMethod } : {}),
+        ...(writerId !== undefined ? { writerId } : {}),
+        ...(userTier !== undefined ? { userTier } : {}),
+        ...(isGcpTos ? { isGcpTos: true } : {}),
     };
 }
 /**

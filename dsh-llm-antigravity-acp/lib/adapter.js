@@ -6,8 +6,8 @@
  */
 import { LlmAdapter, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
 import { EFFORT_NAMES, nearestEffort } from './catalog.js';
-/** Degraded-route failures are re-asked by the harness retry layer with the identical request. */
-const RETRYABLE_CODES = ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'DEGRADED_ROUTE'];
+/** Only a guarded session rebuild or degraded-route re-ask is retryable; an ordinary INVALID_REQUEST is not. */
+const RETRYABLE_CODES = ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'DEGRADED_ROUTE', 'ACP_SESSION_REBUILD'];
 const ANTIGRAVITY_RETRY_POLICY = resolveRetryPolicy({
     mode: 'normal',
     maxRetries: 4,

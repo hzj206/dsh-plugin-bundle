@@ -82,6 +82,9 @@ const BUILTIN_MODEL_ENUMS = {
 export function referenceApiRatesFor(familyId, day) {
     const lower = familyId.toLowerCase();
     const postDec1 = typeof day === 'string' && day >= '2026-12-01';
+    if (lower.startsWith('gemini-helium')) {
+        return { inputPerM: 3.0, cacheReadPerM: 0.15, cacheWritePerM: 3.0, outputPerM: 15.0 };
+    }
     if (lower.includes('orchestrator-neon') || lower.startsWith('gemini-4-neon')) {
         return { inputPerM: 3.0, cacheReadPerM: 0.15, cacheWritePerM: 3.0, outputPerM: 15.0 };
     }
@@ -149,6 +152,8 @@ export function colorGroupForModel(familyId) {
         return 'carbon';
     if (lower.includes('orchestrator'))
         return 'orchestrator';
+    if (lower.includes('helium'))
+        return 'helium';
     if (lower.includes('neon'))
         return 'neon';
     if (lower.includes('hydrogen') || lower.includes('flash-worker'))

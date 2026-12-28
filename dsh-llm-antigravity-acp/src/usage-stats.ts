@@ -36,6 +36,7 @@ export type UsageGroupBy = 'family' | 'variant'
 
 /** Semantic palette key shared between backend aggregation and client charts. */
 export type ModelColorGroup =
+  | 'helium'
   | 'neon'
   | 'hydrogen'
   | 'argon'
@@ -279,6 +280,9 @@ export function referenceApiRatesFor(familyId: string, day?: string): ModelPrici
   const lower = familyId.toLowerCase()
   const postDec1 = typeof day === 'string' && day >= '2026-12-01'
 
+  if (lower.startsWith('gemini-helium')) {
+    return { inputPerM: 3.0, cacheReadPerM: 0.15, cacheWritePerM: 3.0, outputPerM: 15.0 }
+  }
   if (lower.includes('orchestrator-neon') || lower.startsWith('gemini-4-neon')) {
     return { inputPerM: 3.0, cacheReadPerM: 0.15, cacheWritePerM: 3.0, outputPerM: 15.0 }
   }
@@ -358,6 +362,7 @@ export function colorGroupForModel(familyId: string): ModelColorGroup {
   if (lower.includes('orchestrator-argon') || lower.includes('orchestrator-g1-pro')) return 'argon'
   if (lower.includes('orchestrator') && lower.includes('carbon')) return 'carbon'
   if (lower.includes('orchestrator')) return 'orchestrator'
+  if (lower.includes('helium')) return 'helium'
   if (lower.includes('neon')) return 'neon'
   if (lower.includes('hydrogen') || lower.includes('flash-worker')) return 'hydrogen'
   if (lower.includes('argon')) return 'argon'

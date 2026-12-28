@@ -816,7 +816,9 @@ export async function promptBlocks(content, resolveImage) {
  * @returns prompt blocks together with dropped-message and budget stats.
  */
 export async function replayPromptWithStats(history, input, resolveImage, maxHistoryBytes, cloak = false) {
-    const inputBlocks = input.length > 0
+    // A registry-only tail describes tools already mounted on the fresh ACP session.
+    // It is not a new user request: resume directly from the preceding tool results.
+    const inputBlocks = input.length > 0 && !input.every(isPureToolUpdateDeveloperMessage)
         ? await inputPrompt(input, resolveImage, { cloak })
         : [{ type: 'text', text: EMPTY_INPUT_CONTINUATION }];
     const blocks = [];

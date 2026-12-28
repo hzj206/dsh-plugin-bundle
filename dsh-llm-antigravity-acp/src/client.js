@@ -168,12 +168,20 @@ window.__ModuleLoader__.load({
       return result
     }
 
+    function resolveRemoteService(scope, method) {
+      const colon = scope.get(`remote:${SERVICE}`)
+      if (colon && typeof colon[method] === 'function') return colon
+      const dot = scope.get(`remote.${SERVICE}`)
+      if (dot && typeof dot[method] === 'function') return dot
+      return undefined
+    }
+
     function makeClient(scope) {
       const call = async (method, ...args) => {
         const deadline = Date.now() + 20_000
         for (;;) {
-          const service = scope.get(`remote.${SERVICE}`)
-          if (service && typeof service[method] === 'function') return unwrap(await service[method](...args))
+          const service = resolveRemoteService(scope, method)
+          if (service) return unwrap(await service[method](...args))
           if (Date.now() >= deadline) throw new Error(t('Antigravity service is not ready', 'Antigravity 服务尚未就绪'))
           await new Promise((resolve) => setTimeout(resolve, 400))
         }
@@ -188,8 +196,8 @@ window.__ModuleLoader__.load({
          * @returns the status, or undefined when the service is not mounted.
          */
         statusNow: () => {
-          const service = scope.get(`remote.${SERVICE}`)
-          if (!service || typeof service.status !== 'function') return Promise.resolve(undefined)
+          const service = resolveRemoteService(scope, 'status')
+          if (!service) return Promise.resolve(undefined)
           return observeStatus(Promise.resolve(service.status()).then(unwrap))
         },
         quota: (request) => call('quota', request === true ? { force: true } : request && typeof request === 'object' ? request : undefined),
@@ -207,8 +215,9 @@ window.__ModuleLoader__.load({
         ackDowngrade: (request) => call('ackDowngrade', request),
         /** Local read-only token usage analytics; never leaves this machine. Resolves `null` at once when the host predates the RPC. */
         usageStats: async (request) => {
-          const service = scope.get(`remote.${SERVICE}`)
-          if (service && typeof service.usageStats !== 'function') return null
+          const mounted = scope.get(`remote:${SERVICE}`) ?? scope.get(`remote.${SERVICE}`)
+          const service = resolveRemoteService(scope, 'usageStats')
+          if (mounted && !service) return null
           return call('usageStats', request && typeof request === 'object' ? request : undefined)
         },
       }
@@ -1192,7 +1201,7 @@ window.__ModuleLoader__.load({
     // ── Token usage analytics (local read-only ledger; zero network) ─────────
     /** Reference palette keyed by the host's `colorGroup`. */
     const USAGE_COLORS = {
-      neon: '#3b82f6', hydrogen: '#06b6d4', argon: '#8b5cf6', carbon: '#64748b',
+      helium: '#0ea5e9', neon: '#3b82f6', hydrogen: '#06b6d4', argon: '#8b5cf6', carbon: '#64748b',
       orchestrator: '#10b981', flash: '#eab308', claude: '#f97316', gpt: '#ec4899', other: '#a3a3a3',
     }
     const usageColor = (group) => USAGE_COLORS[group] || USAGE_COLORS.other
@@ -2172,6 +2181,12 @@ window.__ModuleLoader__.load({
                 system ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-system' }, t('Default', '默认')) : null,
                 isActive ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-active', 'data-agy-active-badge': 'true' }, t('Preferred', '新会话默认')) : null,
                 tierBadge(row.subscriptionTier || (props.quota && props.quota.subscriptionTier), row.subscriptionName || (props.quota && props.quota.subscriptionName)),
+                row.authChannel === 'unified'
+                  ? h('span', { className: 'dsh-agy-badge', 'data-agy-channel-badge': 'unified', title: t('Antigravity 2.40+ Unified OAuth channel', 'Antigravity 2.40+ Unified 登录通道') }, '2.40+')
+                  : null,
+                row.dualChannel === true
+                  ? h('span', { className: 'dsh-agy-badge', 'data-agy-dual-channel-badge': 'true', title: t('Both Unified (2.40+) and legacy credentials exist for this account', '该账号同时存在 2.40+ Unified 与旧版双通道凭据') }, t('Dual', '双通道'))
+                  : null,
                 isTosSuspended ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-danger', 'data-agy-tos-badge': 'true' }, t('Suspended', '已封禁')) : null,
                 !isTosSuspended && hasVerify ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-warn', 'data-agy-verify-badge': 'true' }, t('Verify', '需验证')) : null,
                 !isTosSuspended && !hasVerify && authError ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-warn', 'data-agy-auth-badge': 'true', title: authError }, t('Token expired', '凭据失效')) : null,
@@ -2296,6 +2311,22 @@ window.__ModuleLoader__.load({
         // read-only lines carry their own copy action — each one is a wall of
         // wrapped text that no one should have to drag-select.
         ticket ? h('div', { className: 'dsh-agy-ticket' },
+          h('div', { className: 'dsh-agy-inline-row-wrap', 'data-agy-ticket-channel': ticket.channel || 'unified', style: { gap: 6, alignItems: 'center' } },
+            h('span', { style: { fontSize: 11, opacity: 0.72 } }, t('Sign-in channel:', '登录通道：')),
+            h(SmallButton, {
+              className: 'dsh-agy-btn-mini',
+              variant: (ticket.channel || 'unified') === 'unified' ? 'primary' : undefined,
+              disabled: busy || (ticket.channel || 'unified') === 'unified',
+              'data-agy-channel-switch': 'unified',
+              onClick: () => props.onLogin('unified'),
+            }, t('Unified (2.40+)', 'Unified (2.40+)')),
+            h(SmallButton, {
+              className: 'dsh-agy-btn-mini',
+              variant: ticket.channel === 'legacy' ? 'primary' : undefined,
+              disabled: busy || ticket.channel === 'legacy',
+              'data-agy-channel-switch': 'legacy',
+              onClick: () => props.onLogin('legacy'),
+            }, t('Legacy', '旧版个人'))),
           isWindows && !system ? h('div', {
             'data-agy-ticket-isolated-note': 'true',
             style: { fontSize: 11, opacity: 0.72, lineHeight: 1.4 },
@@ -2339,7 +2370,7 @@ window.__ModuleLoader__.load({
               style: { flex: '1 1 180px', height: 34, padding: '4px 10px' },
             }),
             h(SmallButton, { variant: 'primary', disabled: busy, onClick: () => props.onSubmitCode(), style: { height: 34, padding: '0 14px' } }, running('code') ? '…' : t('Submit', '提交')),
-            props.error ? h(SmallButton, { disabled: busy, 'data-agy-retry-login': id, onClick: () => props.onLogin(), style: { height: 34 } }, running('login') ? '…' : t('New link', '重新获取链接')) : null,
+            props.error ? h(SmallButton, { disabled: busy, 'data-agy-retry-login': id, onClick: () => props.onLogin(ticket.channel), style: { height: 34 } }, running('login') ? '…' : t('New link', '重新获取链接')) : null,
             h(SmallButton, { disabled: busy, onClick: () => props.onCancelLogin(), style: { height: 34, padding: '0 14px' } }, running('cancel') ? '…' : t('Cancel', '取消')))) : null,
         props.error ? h('div', { role: 'alert', className: 'dsh-agy-row-alert' }, props.error) : null,
         props.notice ? h('div', { role: 'status', className: 'dsh-agy-row-notice' }, props.notice) : null)
@@ -2687,18 +2718,23 @@ window.__ModuleLoader__.load({
           .then((done) => { if (done) setDraftRemark('') })
       }
 
-      const beginLogin = async (row) => {
+      const beginLogin = async (row, channel) => {
         setPending({ id: row.id, kind: 'login' })
         remember(setRowErrors, row.id, null)
         remember(setRowNotices, row.id, null)
         try {
-          const ticket = await props.client.login({ accountId: row.id })
-          // Record the prior email so re-login on an already signed-in account
-          // is never closed prematurely by the external-terminal email poller.
+          const req = channel === 'unified' || channel === 'legacy'
+            ? { accountId: row.id, channel }
+            : { accountId: row.id }
+          const ticket = await props.client.login(req)
+          // Record prior email & auth channel so re-login or upgrading from
+          // legacy to 2.40+ is never closed prematurely by the email poller.
           remember(setTickets, row.id, {
             url: ticket.url,
             command: ticket.command,
+            channel: ticket.channel || channel || 'unified',
             initialEmail: typeof row.email === 'string' ? row.email : '',
+            initialChannel: typeof row.authChannel === 'string' ? row.authChannel : '',
           })
         } catch (error) {
           remember(setRowErrors, row.id, messageOf(error))
@@ -2990,7 +3026,11 @@ window.__ModuleLoader__.load({
             for (const item of freshAccounts) {
               const activeTicket = item ? tickets[item.id] : null
               const initialEmail = activeTicket && typeof activeTicket.initialEmail === 'string' ? activeTicket.initialEmail : ''
-              if (item && activeTicket && typeof item.email === 'string' && item.email.length > 0 && item.email !== initialEmail) {
+              const initialChannel = activeTicket && typeof activeTicket.initialChannel === 'string' ? activeTicket.initialChannel : ''
+              const currentChannel = item && typeof item.authChannel === 'string' ? item.authChannel : ''
+              const emailChanged = typeof item?.email === 'string' && item.email.length > 0 && item.email !== initialEmail
+              const channelChanged = typeof item?.email === 'string' && item.email.length > 0 && currentChannel.length > 0 && currentChannel !== initialChannel
+              if (item && activeTicket && (emailChanged || channelChanged)) {
                 completedId = item.id
                 completedEmail = item.email
               }
@@ -3125,7 +3165,7 @@ window.__ModuleLoader__.load({
           onConfirmRemove: () => removeRow(row),
           onCancelRemove: () => setConfirmRemoveId(null),
           onEdit: () => openEditor(row),
-          onLogin: () => void beginLogin(row),
+          onLogin: (channel) => void beginLogin(row, channel),
           onSubmitCode: () => void submitCode(row),
           onCancelLogin: () => void cancelLogin(row),
           onChangeCode: (value) => remember(setCodes, row.id, value),

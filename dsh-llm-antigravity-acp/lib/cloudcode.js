@@ -24,7 +24,7 @@ import { join } from 'node:path';
 import { DEFAULT_TOS_APPEAL_URL } from './account-health.js';
 import { envWithProxy, proxyUrlFromEnv } from './accounts.js';
 import { EFFORTS } from './config.js';
-import { decodeStoredCredential, persistRefreshedCredentialFile, readStoredCredentialRaw } from './credential.js';
+import { decodeStoredCredential, persistRefreshedCredentialFile, readStoredCredential } from './credential.js';
 /** Fallback order: Daily first (authoritative live usage), Sandbox second. Production `cloudcode-pa` rejects consumer OAuth tokens with HTTP 429 and is excluded. */
 export const CLOUD_CODE_HOSTS = [
     'https://daily-cloudcode-pa.googleapis.com',
@@ -41,7 +41,7 @@ export const CLOUD_CODE_HOSTS = [
 export function buildHubUserAgent(platform = process.platform, arch = process.arch) {
     const osType = platform === 'win32' ? 'windows' : platform === 'darwin' ? 'darwin' : 'linux';
     const goArch = arch === 'x64' ? 'amd64' : arch === 'ia32' ? '386' : arch;
-    return `antigravity/hub/2.29.0 (aidev_client; os_type=${osType}; arch=${goArch}; cl=1013060670)`;
+    return `antigravity/hub/2.42.0 (aidev_client; os_type=${osType}; arch=${goArch}; cl=1047352452)`;
 }
 /** Official Hub egress User-Agent aligned with this host's OS and architecture. */
 export const OFFICIAL_HUB_USER_AGENT = buildHubUserAgent();
@@ -59,6 +59,19 @@ const OAUTH_CANDIDATE_CLIENTS = [
 const TOKEN_REFRESH_SKEW_MS = 5 * 60_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const ENDPOINT_UNHEALTHY_TTL_MS = 60_000;
+/**
+ * Raised when OAuth credential renewal was permanently rejected
+ * (`unauthorized_client`, `invalid_grant`, `invalid_client`): the stored login
+ * is no longer usable and the account owner has to sign in again.
+ */
+export class AuthRejectedError extends Error {
+    code = 'AUTH_REJECTED';
+    /** @param message - upstream rejection text. */
+    constructor(message) {
+        super(message);
+        this.name = 'AuthRejectedError';
+    }
+}
 function orderedHosts(unhealthyUntil, now = Date.now()) {
     const healthy = [];
     const degraded = [];
@@ -90,7 +103,7 @@ function asRecord(value) {
  * @param raw - raw string from `security find-generic-password` or token file.
  * @returns decoded credential, or undefined when malformed or missing tokens.
  */
-export function parseStoredOAuthCredential(raw) {
+export function parseStoredOAuthCredential(raw, meta) {
     const jsonText = decodeStoredCredential(raw);
     if (jsonText === undefined)
         return undefined;
@@ -102,7 +115,9 @@ export function parseStoredOAuthCredential(raw) {
         const accessToken = typeof inner.access_token === 'string' ? inner.access_token.trim() : '';
         const refreshToken = typeof inner.refresh_token === 'string' && inner.refresh_token.trim().length > 0
             ? inner.refresh_token.trim()
-            : undefined;
+            : (typeof outer.refresh_token === 'string' && outer.refresh_token.trim().length > 0
+                ? outer.refresh_token.trim()
+                : undefined);
         if (accessToken.length === 0 && refreshToken === undefined)
             return undefined;
         let expiryMs;
@@ -117,11 +132,28 @@ export function parseStoredOAuthCredential(raw) {
         const email = typeof outer.id_token_email === 'string' && outer.id_token_email.trim().length > 0
             ? outer.id_token_email.trim()
             : (typeof outer.email === 'string' && outer.email.trim().length > 0 ? outer.email.trim() : undefined);
+        const unified = outer.unified === true || meta?.channel === 'unified';
+        const authMethod = typeof outer.auth_method === 'string' && outer.auth_method.trim().length > 0
+            ? outer.auth_method.trim()
+            : undefined;
+        const writerId = typeof outer.writer_id === 'string' && outer.writer_id.trim().length > 0
+            ? outer.writer_id.trim()
+            : undefined;
+        const userTier = typeof outer.user_tier === 'string' && outer.user_tier.trim().length > 0
+            ? outer.user_tier.trim()
+            : undefined;
+        const isGcpTos = outer.is_gcp_tos === true
+            || (authMethod !== undefined && /gcp|enterprise|workspace|vertex/i.test(authMethod));
         return {
             accessToken,
             ...(refreshToken !== undefined ? { refreshToken } : {}),
             ...(expiryMs !== undefined ? { expiryMs } : {}),
             ...(email !== undefined ? { email } : {}),
+            ...(unified ? { unified: true } : {}),
+            ...(authMethod !== undefined ? { authMethod } : {}),
+            ...(writerId !== undefined ? { writerId } : {}),
+            ...(userTier !== undefined ? { userTier } : {}),
+            ...(isGcpTos ? { isGcpTos: true } : {}),
         };
     }
     catch {
@@ -136,8 +168,8 @@ export function parseStoredOAuthCredential(raw) {
  * @returns the stored credential, or undefined when not signed in.
  */
 export async function readAccountOAuthCredential(layout, run, platform = process.platform, credentialOptions) {
-    const raw = await readStoredCredentialRaw(layout, run, platform, (blob) => parseStoredOAuthCredential(blob) !== undefined, credentialOptions);
-    return raw === undefined ? undefined : parseStoredOAuthCredential(raw);
+    const read = await readStoredCredential(layout, run, platform, (blob) => parseStoredOAuthCredential(blob) !== undefined, credentialOptions);
+    return read === undefined ? undefined : parseStoredOAuthCredential(read.raw, { channel: read.channel });
 }
 /**
  * Default HTTP POST transport. Uses `curl` whenever either the account overlay
@@ -223,10 +255,14 @@ export function createCloudCodeTransport(run, parentEnv = process.env) {
         return { status: response.status, body: parsed };
     };
 }
-async function refreshAccessToken(refreshToken, transport, env) {
+async function refreshAccessToken(refreshToken, transport, env, preferUnified = false) {
     let sawInvalidGrant = false;
+    let authRejectedCode;
     let lastNetworkError;
-    for (const client of OAUTH_CANDIDATE_CLIENTS) {
+    const clients = preferUnified
+        ? [OAUTH_CANDIDATE_CLIENTS[1], OAUTH_CANDIDATE_CLIENTS[0]]
+        : OAUTH_CANDIDATE_CLIENTS;
+    for (const client of clients) {
         const form = new URLSearchParams({
             client_id: client.id,
             client_secret: client.secret,
@@ -248,8 +284,9 @@ async function refreshAccessToken(refreshToken, transport, env) {
                     invalidGrant: false,
                 };
             }
-            if (res.status === 400 && typeof body?.error === 'string' && /invalid_grant/i.test(body.error)) {
+            if ((res.status === 400 || res.status === 401) && typeof body?.error === 'string' && /^(?:invalid_grant|unauthorized_client|invalid_client)$/i.test(body.error.trim())) {
                 sawInvalidGrant = true;
+                authRejectedCode = body.error.trim();
             }
             else if (res.status === 0 || res.status >= 500) {
                 lastNetworkError = `HTTP ${String(res.status)}`;
@@ -263,6 +300,7 @@ async function refreshAccessToken(refreshToken, transport, env) {
     }
     return {
         invalidGrant: sawInvalidGrant,
+        ...(authRejectedCode !== undefined ? { authRejectedCode } : {}),
         ...(lastNetworkError !== undefined ? { networkError: lastNetworkError } : {}),
     };
 }
@@ -470,6 +508,7 @@ function stripEffortLabel(displayName) {
     return displayName.replace(/\s*\((XHigh|Low|Medium|High|Max)\)\s*$/i, '').trim();
 }
 const DEFAULT_FAMILY_DISPLAY_NAMES = {
+    'gemini-helium': 'Gemini Helium',
     'gemini-4-carbon': 'Gemini 4 Carbon',
     'gemini-4-neon': 'Gemini 4 Neon',
     'gemini-4-argon': 'Gemini 4 Argon',
@@ -608,8 +647,9 @@ export function deriveAccountModels(body, summaryGroups, tier) {
     }
     // If upstream granted Argon via a dedicated Pro group or Ultra tier without
     // listing split Argon entries in `models`, inject `gemini-4-argon` (matching
-    // Antigravity-Manager lines 715-791).
-    if (argonEligible && !models.some(m => /argon/i.test(m.id)) && rawModels.length > 0) {
+    // Antigravity-Manager lines 715-791) unless the account already lists newer Gemini flagship models.
+    const hasNewerGemini = models.some(m => /hydrogen|neon|helium/i.test(m.id));
+    if (argonEligible && !models.some(m => /argon/i.test(m.id)) && rawModels.length > 0 && (summaryGroups.some(isGroupArgon) || !hasNewerGemini)) {
         models.unshift({ id: 'gemini-4-argon', name: 'Gemini 4 Argon' });
         effortsByModel['gemini-4-argon'] = ['low', 'medium', 'high'];
         maxTokensByModel['gemini-4-argon'] = 1_048_576;
@@ -648,6 +688,7 @@ export function summarizeClaudeGptLabel(models) {
     return hasGpt ? 'GPT-OSS' : 'Claude / GPT';
 }
 export function summarizeGeminiLabel(models, includeArgon) {
+    const hasHelium = models.some(m => m.id.toLowerCase().startsWith('gemini-helium'));
     const hasNeon = models.some(m => m.id.toLowerCase().startsWith('gemini-4-neon'));
     const hasCarbon = models.some(m => m.id.toLowerCase().startsWith('gemini-4-carbon'));
     const hasHydrogen = models.some(m => m.id.toLowerCase().startsWith('gemini-4-hydrogen'));
@@ -661,6 +702,10 @@ export function summarizeGeminiLabel(models, includeArgon) {
         gen4.push('Argon');
     if (hasHydrogen)
         gen4.push('Hydrogen');
+    if (hasHelium) {
+        const base = `Gemini ${['Helium', ...gen4].join(' / ')}`;
+        return hasFlash38 ? `${base} / 3.8` : base;
+    }
     if (gen4.length > 0) {
         const prefix = `Gemini 4 ${gen4.join(' / ')}`;
         return hasFlash38 ? `${prefix} / 3.8` : prefix;
@@ -823,11 +868,12 @@ export function normalizeCloudCodeQuotaGroups(summaryGroups, accountModels, rawM
     }
     return { groups: out, argonSharedWithGemini };
 }
-async function postWithFallback(path, accessToken, payload, transport, unhealthyUntil, env, platform) {
+async function postWithFallback(path, accessToken, payload, transport, unhealthyUntil, env, platform, extraHeaders) {
     const headers = {
         authorization: `Bearer ${accessToken}`,
         'content-type': 'application/json',
         'user-agent': platform !== undefined ? buildHubUserAgent(platform) : OFFICIAL_HUB_USER_AGENT,
+        ...extraHeaders,
     };
     const body = JSON.stringify(payload);
     const hosts = orderedHosts(unhealthyUntil);
@@ -839,8 +885,8 @@ async function postWithFallback(path, accessToken, payload, transport, unhealthy
                 markHostSuccess(unhealthyUntil, host);
                 return res;
             }
-            // 401/403 is an account auth/entitlement result, not a host outage.
-            if (res.status === 401 || res.status === 403) {
+            // 400/401/403 is an account auth/track/entitlement result, not a host outage.
+            if (res.status === 400 || res.status === 401 || res.status === 403) {
                 return res;
             }
             markHostFailure(unhealthyUntil, host);
@@ -983,6 +1029,26 @@ export function parseTosSuspended(body) {
     return { message, appealUrl };
 }
 /**
+ * Whether upstream rejected the request because the account's billing track
+ * (consumer vs. legacy/GCP) did not match the credential's login channel.
+ * A `VALIDATION_REQUIRED` demand or ToS suspension is never a track mismatch.
+ * @param res - upstream HTTP response.
+ * @returns true when retrying with the opposite `x-aicode-account-track` may succeed.
+ */
+export function isTrackMismatchError(res) {
+    if (res.status !== 403 && res.status !== 400)
+        return false;
+    if (parseVerificationRequired(res.body) !== undefined)
+        return false;
+    if (parseTosSuspended(res.body) !== undefined)
+        return false;
+    const text = typeof res.body === 'string' ? res.body : JSON.stringify(res.body ?? '');
+    return /\b(?:GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT|UNSUPPORTED_CLIENT|SUBSCRIPTION_REQUIRED|PERMISSION_DENIED)\b/i.test(text);
+}
+function trackHeaders(enabled) {
+    return enabled ? { 'x-aicode-account-track': 'consumer' } : undefined;
+}
+/**
  * Inspect one Antigravity account directly against Cloud Code PA (`loadCodeAssist`,
  * `retrieveUserQuotaSummary`, `fetchAvailableModels`).
  * @param options - account layout, environment, command runner, and optional transport override.
@@ -995,6 +1061,7 @@ export async function inspectCloudCodeAccount(options) {
         return undefined;
     const unhealthyHosts = options.unhealthyHosts ?? new Map();
     const transport = options.transport ?? createCloudCodeTransport(options.runCommand);
+    const credChannel = cred.unified === true ? 'unified' : 'legacy';
     let accessToken = cred.accessToken;
     let lastRefreshOutcome;
     let refreshedInCall = false;
@@ -1002,30 +1069,49 @@ export async function inspectCloudCodeAccount(options) {
         || (cred.expiryMs !== undefined && cred.expiryMs <= Date.now() + TOKEN_REFRESH_SKEW_MS);
     if (needsRefresh && cred.refreshToken !== undefined) {
         refreshedInCall = true;
-        lastRefreshOutcome = await refreshAccessToken(cred.refreshToken, transport, options.env);
+        lastRefreshOutcome = await refreshAccessToken(cred.refreshToken, transport, options.env, cred.unified === true);
         if (lastRefreshOutcome.token !== undefined) {
             accessToken = lastRefreshOutcome.token.accessToken;
-            persistRefreshedCredentialFile(options.layout.appDir, lastRefreshOutcome.token, options.layout);
+            persistRefreshedCredentialFile(options.layout.appDir, lastRefreshOutcome.token, options.layout, credChannel);
         }
     }
-    if (accessToken.length === 0)
+    if (accessToken.length === 0) {
+        if (lastRefreshOutcome?.invalidGrant) {
+            throw new AuthRejectedError(`Antigravity OAuth token expired or revoked (${lastRefreshOutcome.authRejectedCode ?? 'invalid_grant'})`);
+        }
         return undefined;
-    let loadRes = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, unhealthyHosts, options.env, options.platform);
+    }
+    let useConsumerTrack = cred.unified === true && cred.isGcpTos !== true;
+    let loadRes = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, unhealthyHosts, options.env, options.platform, trackHeaders(useConsumerTrack));
     // Retry once on 401 if a refresh token is available and we haven't already refreshed in this call.
     if (loadRes.status === 401 && !refreshedInCall && cred.refreshToken !== undefined) {
         refreshedInCall = true;
-        lastRefreshOutcome = await refreshAccessToken(cred.refreshToken, transport, options.env);
+        lastRefreshOutcome = await refreshAccessToken(cred.refreshToken, transport, options.env, cred.unified === true);
         if (lastRefreshOutcome.token !== undefined) {
             accessToken = lastRefreshOutcome.token.accessToken;
-            persistRefreshedCredentialFile(options.layout.appDir, lastRefreshOutcome.token, options.layout);
-            loadRes = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, unhealthyHosts, options.env, options.platform);
+            persistRefreshedCredentialFile(options.layout.appDir, lastRefreshOutcome.token, options.layout, credChannel);
+            loadRes = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, unhealthyHosts, options.env, options.platform, trackHeaders(useConsumerTrack));
         }
     }
     if (loadRes.status === 401) {
         if (lastRefreshOutcome?.networkError !== undefined && !lastRefreshOutcome.invalidGrant) {
             throw new Error(`OAuth token refresh network error (token may still be valid): ${lastRefreshOutcome.networkError}`);
         }
-        throw new Error('Antigravity OAuth token expired or revoked (HTTP 401)');
+        const detail = lastRefreshOutcome?.authRejectedCode !== undefined
+            ? `Antigravity OAuth token expired or revoked (HTTP 401; ${lastRefreshOutcome.authRejectedCode})`
+            : 'Antigravity OAuth token expired or revoked (HTTP 401)';
+        if (lastRefreshOutcome?.invalidGrant)
+            throw new AuthRejectedError(detail);
+        throw new Error(detail);
+    }
+    // Single track flip retry when Unified consumer vs. GCP/legacy track disagrees.
+    if (isTrackMismatchError(loadRes)) {
+        const flipped = !useConsumerTrack;
+        const retried = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, unhealthyHosts, options.env, options.platform, trackHeaders(flipped));
+        if (retried.status >= 200 && retried.status < 300) {
+            useConsumerTrack = flipped;
+            loadRes = retried;
+        }
     }
     if (loadRes.status === 403) {
         const verification = parseVerificationRequired(loadRes.body);
@@ -1041,9 +1127,10 @@ export async function inspectCloudCodeAccount(options) {
     const projectPayload = tierInfo.projectId !== undefined
         ? { project: tierInfo.projectId }
         : {};
+    const activeTrack = trackHeaders(useConsumerTrack);
     const [summaryRes, modelsRes] = await Promise.all([
-        postWithFallback('/v1internal:retrieveUserQuotaSummary', accessToken, projectPayload, transport, unhealthyHosts, options.env, options.platform),
-        postWithFallback('/v1internal:fetchAvailableModels', accessToken, projectPayload, transport, unhealthyHosts, options.env, options.platform),
+        postWithFallback('/v1internal:retrieveUserQuotaSummary', accessToken, projectPayload, transport, unhealthyHosts, options.env, options.platform, activeTrack),
+        postWithFallback('/v1internal:fetchAvailableModels', accessToken, projectPayload, transport, unhealthyHosts, options.env, options.platform, activeTrack),
     ]);
     // Check every 403 for verification or ToS suspension before judging the account fine.
     for (const res of [loadRes, summaryRes, modelsRes]) {

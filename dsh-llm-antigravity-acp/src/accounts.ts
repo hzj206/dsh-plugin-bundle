@@ -18,9 +18,25 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { TierDowngradeAlert, TierHistoryEntry } from './account-health.ts'
 import type { AccountProfile, EngineMode } from './config.ts'
-import { decodeStoredCredential, readStoredCredentialRaw, type ReadCredentialOptions } from './credential.ts'
-import { defaultHome, prepareHome, type AgyPresetContextWindow, type CommandRunner } from './preflight.ts'
+import {
+  decodeStoredCredential,
+  hasDualChannelCredentials,
+  readStoredCredential,
+  readStoredCredentialRaw,
+  type CredentialLayout,
+  type ReadCredentialOptions,
+} from './credential.ts'
+import {
+  defaultHome,
+  prepareHome,
+  supportsUnifiedLogin,
+  type AgyPresetContextWindow,
+  type CommandRunner,
+  type LoginChannel,
+} from './preflight.ts'
 import { parseOAuthBlob } from './wincred.ts'
+
+export type { LoginChannel } from './preflight.ts'
 
 /** Id of the implicit account that reuses this machine's own login. */
 export const SYSTEM_ACCOUNT_ID = 'default'
@@ -172,6 +188,10 @@ export interface AccountStatus {
   active?: boolean
   /** True when the account's stored credential holds a permanent `refresh_token`. */
   hasRefreshToken?: boolean
+  /** Login channel of the stored credential (`unified` for 2.40+ OAuth, `legacy` otherwise). */
+  authChannel?: LoginChannel
+  /** Both Unified and legacy credentials exist in this account's own storage. */
+  dualChannel?: boolean
   /** Cached weekly remaining fraction per quota family (`0..1`) for quick composer display. */
   quotaSummary?: {
     gemini?: number
@@ -230,12 +250,18 @@ export interface LoginTicket {
   url: string
   /** Command the user can run in a terminal instead, when the UI cannot finish the flow. */
   command: string
+  /** Login channel the CLI was started for (`unified` or `legacy`). */
+  channel?: LoginChannel
 }
 
 /** Result of finishing an interactive sign-in. */
 export interface LoginResult {
   ok: boolean
   email: string | undefined
+  /** Login channel of the credential written by this sign-in. */
+  authChannel?: LoginChannel
+  /** Both Unified and legacy credentials exist in this account's storage. */
+  dualChannel?: boolean
   error: string | undefined
 }
 
@@ -243,7 +269,7 @@ export interface LoginResult {
 export interface AccountAdmin {
   accounts(): AccountStatus[]
   /** Create the account's sandbox, then start an interactive sign-in and return its URL. */
-  beginLogin(accountId: string): Promise<LoginTicket>
+  beginLogin(accountId: string, channel?: LoginChannel): Promise<LoginTicket>
   /** Finish the sign-in with the authorization code the browser showed. */
   completeLogin(accountId: string, code: string): Promise<LoginResult>
   /** Abandon a pending sign-in. */
@@ -666,10 +692,41 @@ export function loginCommand(
   layout: AccountLayout,
   binary: string,
   platform?: NodeJS.Platform,
+  options?: { channel?: LoginChannel; version?: string },
 ): string {
   const isWin = platform !== undefined
     ? platform === 'win32'
     : /^[A-Za-z]:[\\/]|\\|\.exe$/i.test(binary)
+  if (options !== undefined && supportsUnifiedLogin(options.version)) {
+    const channel: LoginChannel = options.channel === 'legacy' ? 'legacy' : 'unified'
+    if (isWin) {
+      const parts: string[] = []
+      if (!layout.system) {
+        parts.push(
+          `$env:HOME=${psQuote(layout.homeDir)}`,
+          `$env:USERPROFILE=${psQuote(layout.homeDir)}`,
+          `$env:WSL_INTEROP='dsh-isolated-slot'`,
+          `$env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1'`,
+        )
+      }
+      if (channel === 'legacy') {
+        parts.push(`$env:AGY_UNIFIED_LOGIN='0'`)
+      } else if (!layout.system || process.env.AGY_UNIFIED_LOGIN === '0') {
+        parts.push(`$env:AGY_UNIFIED_LOGIN='1'`)
+      }
+      parts.push(`& ${psQuote(binary)} login --no-browser`)
+      return parts.join('; ')
+    }
+    const parts: string[] = []
+    if (!layout.system) parts.push(`HOME=${shellQuote(layout.homeDir)}`)
+    if (channel === 'legacy') {
+      parts.push('AGY_UNIFIED_LOGIN=0')
+    } else if (process.env.AGY_UNIFIED_LOGIN === '0') {
+      parts.push('AGY_UNIFIED_LOGIN=1')
+    }
+    const prefix = parts.length > 0 ? `${parts.join(' ')} ` : ''
+    return `${prefix}${shellQuote(binary)} login --no-browser`
+  }
   if (isWin) {
     if (layout.system) return `& ${psQuote(binary)} acp --login`
     return [
@@ -776,22 +833,43 @@ export async function readAccountEmail(
  * @returns email and refresh-token status.
  */
 export async function readAccountIdentity(
-  layout: AccountLayout,
+  layout: CredentialLayout,
   run: CommandRunner,
   platform: NodeJS.Platform = process.platform,
   credentialOptions?: ReadCredentialOptions,
-): Promise<{ email: string | undefined; hasRefreshToken: boolean; raw: string | undefined }> {
-  const raw = await readStoredCredentialRaw(
+): Promise<{
+  email: string | undefined
+  hasRefreshToken: boolean
+  raw: string | undefined
+  authChannel: LoginChannel | undefined
+  dualChannel: boolean
+}> {
+  const read = await readStoredCredential(
     layout,
     run,
     platform,
     (blob) => emailFromToken(blob) !== undefined || parseOAuthBlob(blob) !== undefined,
     credentialOptions,
   )
-  if (raw === undefined) return { email: undefined, hasRefreshToken: false, raw: undefined }
-  const parsed = parseOAuthBlob(raw)
-  const email = parsed?.email ?? emailFromToken(raw)
-  return { email, hasRefreshToken: parsed?.hasRefreshToken === true, raw }
+  if (read === undefined) {
+    return { email: undefined, hasRefreshToken: false, raw: undefined, authChannel: undefined, dualChannel: false }
+  }
+  const parsed = parseOAuthBlob(read.raw)
+  const email = parsed?.email ?? emailFromToken(read.raw)
+  const dualChannel = await hasDualChannelCredentials(
+    layout,
+    run,
+    platform,
+    { channel: read.channel, storage: read.storage },
+    credentialOptions,
+  )
+  return {
+    email,
+    hasRefreshToken: parsed?.hasRefreshToken === true,
+    raw: read.raw,
+    authChannel: read.channel,
+    dualChannel,
+  }
 }
 
 interface PoolEntry {

@@ -91,7 +91,16 @@ function parseAccountRequest(value, label) {
     return value;
 }
 function parseLoginRequest(value) {
-    return { accountId: parseAccountId(parseAccountRequest(value, 'login request').accountId, 'login request') };
+    const record = parseAccountRequest(value, 'login request');
+    const accountId = parseAccountId(record.accountId, 'login request');
+    let channel;
+    if (record.channel !== undefined && record.channel !== null) {
+        if (record.channel === 'unified' || record.channel === 'legacy')
+            channel = record.channel;
+        else
+            throw new TypeError('Invalid antigravity login request.channel');
+    }
+    return { accountId, ...(channel !== undefined ? { channel } : {}) };
 }
 function parseLoginCodeRequest(value) {
     const record = parseAccountRequest(value, 'loginCode request');
@@ -666,7 +675,8 @@ export class AntigravityRemote extends TypertRemoteService {
      * @returns the authorization URL and the equivalent terminal command.
      */
     login(request) {
-        return this.options.runtime.beginLogin(parseLoginRequest(request).accountId);
+        const parsed = parseLoginRequest(request);
+        return this.options.runtime.beginLogin(parsed.accountId, parsed.channel);
     }
     /**
      * Finish an interactive sign-in with the authorization code from the browser.

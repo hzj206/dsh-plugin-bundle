@@ -15,8 +15,8 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { decodeStoredCredential, readStoredCredentialRaw } from './credential.js';
-import { defaultHome, prepareHome } from './preflight.js';
+import { decodeStoredCredential, hasDualChannelCredentials, readStoredCredential, readStoredCredentialRaw, } from './credential.js';
+import { defaultHome, prepareHome, supportsUnifiedLogin, } from './preflight.js';
 import { parseOAuthBlob } from './wincred.js';
 /** Id of the implicit account that reuses this machine's own login. */
 export const SYSTEM_ACCOUNT_ID = 'default';
@@ -496,10 +496,38 @@ export function cliEnv(overlay, platform = process.platform, parent = process.en
  * @param platform - target platform; when omitted, inferred from Windows-style binary paths so POSIX paths stay POSIX.
  * @returns a copy-pasteable command.
  */
-export function loginCommand(layout, binary, platform) {
+export function loginCommand(layout, binary, platform, options) {
     const isWin = platform !== undefined
         ? platform === 'win32'
         : /^[A-Za-z]:[\\/]|\\|\.exe$/i.test(binary);
+    if (options !== undefined && supportsUnifiedLogin(options.version)) {
+        const channel = options.channel === 'legacy' ? 'legacy' : 'unified';
+        if (isWin) {
+            const parts = [];
+            if (!layout.system) {
+                parts.push(`$env:HOME=${psQuote(layout.homeDir)}`, `$env:USERPROFILE=${psQuote(layout.homeDir)}`, `$env:WSL_INTEROP='dsh-isolated-slot'`, `$env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1'`);
+            }
+            if (channel === 'legacy') {
+                parts.push(`$env:AGY_UNIFIED_LOGIN='0'`);
+            }
+            else if (!layout.system || process.env.AGY_UNIFIED_LOGIN === '0') {
+                parts.push(`$env:AGY_UNIFIED_LOGIN='1'`);
+            }
+            parts.push(`& ${psQuote(binary)} login --no-browser`);
+            return parts.join('; ');
+        }
+        const parts = [];
+        if (!layout.system)
+            parts.push(`HOME=${shellQuote(layout.homeDir)}`);
+        if (channel === 'legacy') {
+            parts.push('AGY_UNIFIED_LOGIN=0');
+        }
+        else if (process.env.AGY_UNIFIED_LOGIN === '0') {
+            parts.push('AGY_UNIFIED_LOGIN=1');
+        }
+        const prefix = parts.length > 0 ? `${parts.join(' ')} ` : '';
+        return `${prefix}${shellQuote(binary)} login --no-browser`;
+    }
     if (isWin) {
         if (layout.system)
             return `& ${psQuote(binary)} acp --login`;
@@ -582,12 +610,20 @@ export async function readAccountEmail(layout, run, platform = process.platform,
  * @returns email and refresh-token status.
  */
 export async function readAccountIdentity(layout, run, platform = process.platform, credentialOptions) {
-    const raw = await readStoredCredentialRaw(layout, run, platform, (blob) => emailFromToken(blob) !== undefined || parseOAuthBlob(blob) !== undefined, credentialOptions);
-    if (raw === undefined)
-        return { email: undefined, hasRefreshToken: false, raw: undefined };
-    const parsed = parseOAuthBlob(raw);
-    const email = parsed?.email ?? emailFromToken(raw);
-    return { email, hasRefreshToken: parsed?.hasRefreshToken === true, raw };
+    const read = await readStoredCredential(layout, run, platform, (blob) => emailFromToken(blob) !== undefined || parseOAuthBlob(blob) !== undefined, credentialOptions);
+    if (read === undefined) {
+        return { email: undefined, hasRefreshToken: false, raw: undefined, authChannel: undefined, dualChannel: false };
+    }
+    const parsed = parseOAuthBlob(read.raw);
+    const email = parsed?.email ?? emailFromToken(read.raw);
+    const dualChannel = await hasDualChannelCredentials(layout, run, platform, { channel: read.channel, storage: read.storage }, credentialOptions);
+    return {
+        email,
+        hasRefreshToken: parsed?.hasRefreshToken === true,
+        raw: read.raw,
+        authChannel: read.channel,
+        dualChannel,
+    };
 }
 /**
  * Priority-first, weighted load-balancing scheduler over the account layouts:

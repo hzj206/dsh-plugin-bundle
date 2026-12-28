@@ -15,6 +15,7 @@ const FAILURE_LABELS: Readonly<Record<string, string>> = {
   REFUSAL: '请求被拒绝',
   MAX_SESSIONS: '并发已满',
   UNKNOWN_MODEL: '模型不可用',
+  INVALID_REQUEST: '请求参数无效',
   INVALID_MODEL_CONFIG: '模型参数未生效',
   IMAGE_TOO_LARGE: '图片过大',
   EMPTY_RESPONSE: '空响应',

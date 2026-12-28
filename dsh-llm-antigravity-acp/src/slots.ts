@@ -11,7 +11,7 @@ import type { AcpProcess } from './acp-process.ts'
 import type { CatalogModel } from './catalog.ts'
 import type { SubscriptionTier } from './cloudcode.ts'
 import type { Effort, EngineMode } from './config.ts'
-import type { PreflightResult } from './preflight.ts'
+import type { LoginChannel, PreflightResult } from './preflight.ts'
 
 /** Everything owned by one account: its sandbox, its preflight facts, and its ACP front. */
 export interface AccountSlot {
@@ -40,6 +40,10 @@ export interface AccountSlot {
   email: string | undefined
   /** Whether the stored credential carries a permanent `refresh_token`. */
   hasRefreshToken: boolean
+  /** Login channel of the stored credential (`unified` for 2.40+ OAuth, `legacy` otherwise). */
+  authChannel: LoginChannel | undefined
+  /** True when both Unified and legacy credentials exist in this account's own storage. */
+  dualChannel: boolean
   /** True when Google asked this account to complete browser verification (403 VALIDATION_REQUIRED). */
   verificationRequired: boolean
   /** Browser verification link returned by Cloud Code PA, when any. */
@@ -90,6 +94,8 @@ export function newSlot(layout: AccountLayout, platform: NodeJS.Platform = proce
     readyAt: 0,
     email: undefined,
     hasRefreshToken: false,
+    authChannel: undefined,
+    dualChannel: false,
     verificationRequired: false,
     verificationUrl: undefined,
     subscriptionTier: undefined,

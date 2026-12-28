@@ -10,10 +10,10 @@
  * @module dsh-llm-antigravity-acp/preflight
  */
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { syncOAuthTokenFiles } from './credential-files.js';
 import { redactSecrets } from './util.js';
 /** Agent id installed in the isolated home. */
 export const BRIDGE_AGENT = 'dsh-bridge';
@@ -126,6 +126,52 @@ export function resolvePythonArgv(options = {}) {
         return [pyLauncher, '-3'];
     return ['python'];
 }
+/** Parse the semantic version tuple from `agy --version` output; returns undefined for non-semver diagnostic strings. */
+export function parseAgyVersion(version) {
+    if (typeof version !== 'string')
+        return undefined;
+    const match = /^(?:antigravity(?:\s+cli)?\s+)?v?(\d+)\.(\d+)\.(\d+)\b/i.exec(version.trim());
+    if (match === null)
+        return undefined;
+    return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+/**
+ * Whether `version` is at least `min`. Returns `undefined` when `version` is
+ * non-semver (such as test doubles like `fake-agy 0.0.1` or `unknown`).
+ */
+export function agyAtLeast(version, min) {
+    const parsed = parseAgyVersion(version);
+    if (parsed === undefined)
+        return undefined;
+    const [major, minor, patch] = parsed;
+    const [minMajor, minMinor, minPatch] = min;
+    return major > minMajor
+        || (major === minMajor && (minor > minMinor || (minor === minMinor && patch >= minPatch)));
+}
+/** Whether the installed `agy` CLI supports the 2.40+ Unified OAuth channel (`agy login --no-browser`). */
+export function supportsUnifiedLogin(version) {
+    return agyAtLeast(version, [1, 5, 28]) === true;
+}
+/**
+ * Arguments that start the official CLI's interactive sign-in for one channel.
+ * Modern CLIs (`>= 1.5.28`) use `agy login --no-browser`; older ones fall back
+ * to `agy acp --login` (which only supports the legacy channel).
+ */
+export function loginArgs(binary, version, channel = 'unified', options) {
+    if (supportsUnifiedLogin(version)) {
+        return { argv: [binary, 'login', '--no-browser'], channel };
+    }
+    const argv = options?.platform === 'win32' && options.system === false && options.geminiDir
+        ? [binary, 'acp', '--gemini-dir', options.geminiDir, '--app-data-dir', 'agy', '--login']
+        : [binary, 'acp', '--login'];
+    return { argv, channel: 'legacy' };
+}
+/** Unlike print mode, the dedicated `agy usage --json` command never initiates interactive OAuth. */
+export function usageCommand(binary, version) {
+    return agyAtLeast(version, [1, 5, 22]) === true
+        ? [binary, 'usage', '--json']
+        : [binary, '-p', '/usage', '--output-format', 'json'];
+}
 /**
  * Reject outdated official `agy` binaries that predate ACP multi-session support.
  * Non-semver diagnostic strings (`unknown`, test doubles) pass through.
@@ -133,18 +179,10 @@ export function resolvePythonArgv(options = {}) {
  * @param binary - resolved executable path.
  */
 export function assertSupportedAgyVersion(version, binary) {
-    const match = /^(?:antigravity(?:\s+cli)?\s+)?v?(\d+)\.(\d+)\.(\d+)\b/i.exec(version.trim());
-    if (match === null)
+    const supported = agyAtLeast(version, MIN_AGY_VERSION);
+    if (supported === undefined || supported)
         return;
-    const major = Number(match[1]);
-    const minor = Number(match[2]);
-    const patch = Number(match[3]);
-    const [minMajor, minMinor, minPatch] = MIN_AGY_VERSION;
-    const supported = major > minMajor
-        || (major === minMajor && (minor > minMinor || (minor === minMinor && patch >= minPatch)));
-    if (!supported) {
-        throw new Error(`antigravity-acp: Antigravity CLI ${version.trim()} at ${binary} is too old (requires >= 1.5.0); run \`agy update\` to upgrade`);
-    }
+    throw new Error(`antigravity-acp: Antigravity CLI ${version.trim()} at ${binary} is too old (requires >= 1.5.0); run \`agy update\` to upgrade`);
 }
 /**
  * Default isolated home.
@@ -155,61 +193,16 @@ export function defaultHome() {
     return join(dshHome, 'cache', 'antigravity-acp');
 }
 /**
- * Seed or refresh the isolated `antigravity-oauth-token` file from the account's
- * CLI home (`<userHome>/.gemini/antigravity-cli` or `<userHome>/.gemini/antigravity`)
- * whenever the host uses file-backed token storage (Windows / headless Linux)
- * or the user signed in again from a terminal.
+ * Seed or refresh the isolated active OAuth token file (`antigravity-oauth-token`
+ * or `antigravity-oauth-token-unified`) from the account's CLI home
+ * (`<userHome>/.gemini/antigravity-cli`, `agy`, or `antigravity`) whenever the
+ * host uses file-backed token storage or the user signed in again from a terminal.
  * @param home - isolated `--gemini-dir` root.
  * @param userHome - user home owning the source token file.
+ * @param env - optional account environment overlay (for `AGY_UNIFIED_LOGIN`).
  */
-export function syncOAuthToken(home, userHome = homedir()) {
-    const appData = join(home, 'agy');
-    const dst = join(appData, 'antigravity-oauth-token');
-    const sources = [
-        join(userHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
-        join(userHome, '.gemini', 'agy', 'antigravity-oauth-token'),
-        join(userHome, '.gemini', 'antigravity', 'antigravity-oauth-token'),
-    ];
-    let newestSrc;
-    for (const candidate of sources) {
-        try {
-            const st = statSync(candidate);
-            if (st.size > 0 && (newestSrc === undefined || st.mtimeMs > newestSrc.mtimeMs)) {
-                newestSrc = { path: candidate, mtimeMs: st.mtimeMs };
-            }
-        }
-        catch (_missingSrc) {
-            // Source token file does not exist.
-        }
-    }
-    if (newestSrc === undefined)
-        return;
-    try {
-        const dstStat = statSync(dst);
-        if (dstStat.size > 0 && dstStat.mtimeMs >= newestSrc.mtimeMs)
-            return;
-    }
-    catch (_missingDst) {
-        // Destination token file does not exist yet.
-    }
-    mkdirSync(appData, { recursive: true });
-    const payload = readFileSync(newestSrc.path);
-    const tmp = `${dst}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    try {
-        writeFileSync(tmp, payload, { mode: 0o600 });
-        try {
-            chmodSync(tmp, 0o600);
-        }
-        catch { /* Mode bits are advisory on Windows. */ }
-        renameSync(tmp, dst);
-    }
-    catch (error) {
-        try {
-            rmSync(tmp, { force: true });
-        }
-        catch { /* best-effort cleanup */ }
-        throw error;
-    }
+export function syncOAuthToken(home, userHome = homedir(), env) {
+    syncOAuthTokenFiles(home, userHome, env);
 }
 /**
  * Ensure the `dsh-bridge` agent directory matches the active engine mode:

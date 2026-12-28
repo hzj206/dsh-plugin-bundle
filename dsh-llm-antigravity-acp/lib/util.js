@@ -233,7 +233,7 @@ export function isInteractiveAuthPrompt(text) {
 export function classifyCliAuthPromptFromLog(logText) {
     if (logText.length === 0)
         return 'unknown';
-    if (/invalid_grant|saved token invalid|token has been expired or revoked|refresh token is not set|no refresh token available/i.test(logText)) {
+    if (/invalid_grant|unauthorized_client|invalid_client|saved token invalid|token has been expired or revoked|refresh token is not set|no refresh token available/i.test(logText)) {
         return 'invalid_grant';
     }
     if (/keyringAuth:\s*timed out after|token refresh failed due to network error|token validation failed due to network error|context deadline exceeded|tls handshake timeout|oauth2\.googleapis\.com\/token":\s*(?:eof|unexpected eof)|connection reset|connection refused|i\/o timeout|no such host|proxyconnect|network is unreachable/i.test(logText)) {
@@ -254,7 +254,7 @@ export function isPermanentAuthErrorText(text) {
     if (/timed out|timeout|deadline exceeded|network error|tls handshake|econnreset|econnrefused|proxyconnect|\beof\b|网络波动|网络超时|凭据未失效|稍后自动重试/i.test(text)) {
         return false;
     }
-    return /HTTP 401|\b401\b|invalid_grant|token has been expired or revoked|saved token invalid|revoked|unauthorized|authentication required|not logged in|please sign in|expired|凭据已失效/i.test(text);
+    return /HTTP 401|\b401\b|invalid_grant|unauthorized_client|invalid_client|GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT|UNSUPPORTED_CLIENT|token has been expired or revoked|saved token invalid|revoked|unauthorized|authentication required|not logged in|please sign in|expired|凭据已失效/i.test(text);
 }
 /**
  * Scrub OAuth tokens, authorization codes, and keyring payloads before an error

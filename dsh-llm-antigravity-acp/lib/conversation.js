@@ -33,6 +33,59 @@ const HIGH_TRAFFIC_MESSAGE = 'Our servers are experiencing high traffic right no
 const HIGH_TRAFFIC_HEAD = 'our servers are experiencing high traffic right now, please try again in a minute';
 /** Terminal 429 overload notice agy 1.5.22+ streams as message text after exhausting its internal retries. */
 const RESOURCE_EXHAUSTED_PREFIX = 'RESOURCE_EXHAUSTED';
+/** agy 1.6.1+ reports this upstream failure as assistant text followed by end_turn. */
+const INVALID_ARGUMENT_HEAD = 'INVALID_ARGUMENT (code 400):';
+/** Canonical streamed `INVALID_ARGUMENT (code 400)` notice text. */
+export const INVALID_ARGUMENT_NOTICE = `${INVALID_ARGUMENT_HEAD} Request contains an invalid argument.`;
+// agy 1.6 may omit both the HTTP code and the warning sign. Its conditional
+// license reminder is part of the quota notice, not a sign-in failure.
+const CAPACITY_HEAD = 'you have exhausted your capacity on this model';
+const CAPACITY_NOTICE = `${CAPACITY_HEAD}. if you believe this is an error, please confirm that there is a valid license associated with your account.`;
+const AUTH_NOTICE_HEADS = [
+    'unauthenticated',
+    'authentication required',
+    'not logged in',
+    'not signed in',
+    'invalid_grant',
+    'validation_required',
+    'unauthorized_client',
+    'invalid_client',
+    'google_tos_not_supported_by_client',
+    'unsupported_client',
+];
+/** Upstream OAuth/TOS rejections that only appear inside a marked notice. */
+const AUTH_NOTICE_PATTERNS = [
+    /oauth2:\s*"?unauthorized_client"?/i,
+    /GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT/i,
+    /UNSUPPORTED_CLIENT/i,
+];
+/**
+ * Quota notices agy streams behind a warning mark. Each entry is a complete
+ * opening; a shorter buffer that is still a prefix of one of them is held.
+ */
+const QUOTA_NOTICE_PHRASES = [
+    'individual quota reached',
+    'quota exceeded',
+    'quota limit',
+    'quota reached',
+    'model quota',
+    'weekly limit',
+    'five hour limit',
+    'five-hour limit',
+    '5-hour limit',
+    '5 hour limit',
+    'usage limit',
+    'you have reached your',
+    'you have exceeded your',
+    "you've reached your",
+    "you've exceeded your",
+    'insufficient quota',
+    'insufficient credits',
+];
+/** Personal or window exhaustion inside an otherwise generic 429 notice. */
+const QUOTA_WINDOW_SEMANTIC = /individual quota|quota (?:reached|limit|exceeded)|weekly limit|(?:five|5)[- ]?hour limit|upgrade your subscription|exceeded your|resets?\s+(?:in|after|at|on)\b/i;
+/** Unmarked prose that is exactly agy's individual-quota sentence, optionally followed by a reset clause. */
+const UNMARKED_QUOTA_HEAD = 'individual quota reached. please upgrade your subscription to increase your limits.';
 /**
  * agy streams this when the conversation is pinned to a model key that its
  * current `fetchAvailableModels` table no longer contains: a background catalog
@@ -44,9 +97,127 @@ const UNKNOWN_MODEL_KEY_HEAD = 'failed to construct executor: unknown model key'
 const UNKNOWN_MODEL_KEY_ALT_HEAD = 'unknown model key';
 /** Tail every variant of that notice ends with. */
 const UNKNOWN_MODEL_KEY_TAIL = 'model not found';
+/**
+ * @param message - provider error, possibly wrapped in an RPC or HTTP diagnostic.
+ * @returns whether the provider named the account's model capacity, not server load or sign-out.
+ */
+export function isModelCapacityFailure(message) {
+    return message.toLowerCase().includes(CAPACITY_HEAD);
+}
 /** Collapse agy's warning mark and line breaks so the notice can be recognized across chunks. */
 function noticeText(raw) {
-    return raw.replace(/⚠/g, ' ').replace(/\bError:/gi, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+    return raw.replace(/⚠\ufe0f?/g, ' ').replace(/\bError:/gi, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+/** `hit` starts a quota notice, `prefix` may still grow into one, `none` is ordinary text. */
+function matchQuotaPhrase(body) {
+    const text = body.trim().toLowerCase().replace(/\u2019/g, "'");
+    if (text.length === 0)
+        return 'none';
+    let prefix = false;
+    for (const phrase of QUOTA_NOTICE_PHRASES) {
+        if (text.startsWith(phrase))
+            return 'hit';
+        if (phrase.startsWith(text))
+            prefix = true;
+    }
+    return prefix ? 'prefix' : 'none';
+}
+/** Whether the warning line has closed, so a reset clause cannot still be in flight. */
+function warningLineEnded(raw) {
+    const at = raw.indexOf('⚠');
+    return at >= 0 && raw.slice(at + 1).includes('\n');
+}
+/**
+ * Hold a warning-prefixed quota notice until its line closes, then fail it as `QUOTA`.
+ * A buffer that is only a prefix of a quota phrase is held while the stream continues
+ * and emitted once the line ends without becoming one of those phrases.
+ */
+function classifyMarkedQuota(raw, exhaustedBody, final) {
+    if (!raw.includes('⚠'))
+        return undefined;
+    const line = exhaustedBody.split('\n')[0] ?? exhaustedBody;
+    const phrase = matchQuotaPhrase(line);
+    if (phrase === 'none')
+        return undefined;
+    const lineEnded = warningLineEnded(raw);
+    if (phrase === 'prefix')
+        return !final && !lineEnded ? { kind: 'hold' } : undefined;
+    if (!final && !lineEnded)
+        return { kind: 'hold' };
+    return { kind: 'error', code: 'QUOTA', message: line.trim() };
+}
+/** Whether a trailing `Resets ...` clause stays a standalone notice clause (no follow-up prose sentence). */
+function isStandaloneResetClause(tail) {
+    return /^resets?\b/.test(tail) && tail.length <= 120 && !/[.!?]\s+[a-z]/.test(tail);
+}
+/** Only a standalone notice may change accounts; a quoted error in an answer is text. */
+function classifyCapacity(raw, text, final) {
+    const marked = raw.trimStart().startsWith('⚠');
+    const short = `${CAPACITY_HEAD}.`;
+    let complete = text === CAPACITY_NOTICE || text === short || text === CAPACITY_HEAD;
+    if (!CAPACITY_NOTICE.startsWith(text)) {
+        if (!text.startsWith(short))
+            return undefined;
+        const base = text.startsWith(CAPACITY_NOTICE) ? CAPACITY_NOTICE : short;
+        const tail = text.slice(base.length).trimStart();
+        if (!final && 'resets'.startsWith(tail))
+            return { kind: 'hold' };
+        if (!isStandaloneResetClause(tail))
+            return undefined;
+        complete = true;
+    }
+    if (complete && (final || (marked && raw.endsWith('\n')))) {
+        return { kind: 'error', code: 'QUOTA', message: raw.trim().replace(/^⚠\s*(?:Error:\s*)?/i, '') };
+    }
+    if (!final)
+        return { kind: 'hold' };
+    return undefined;
+}
+/** Match only warning-prefixed ACP status codes or standalone sign-in prompts. */
+function classifyMarkedAuth(raw, body, final) {
+    const text = body.toLowerCase();
+    for (const head of AUTH_NOTICE_HEADS) {
+        if (!final && head.startsWith(text) && !warningLineEnded(raw))
+            return { kind: 'hold' };
+        if (!text.startsWith(head))
+            continue;
+        const tail = text.slice(head.length).trimStart();
+        if (tail !== '' && tail !== '.' && !tail.startsWith(':') && !tail.startsWith('('))
+            continue;
+        if (!final && !warningLineEnded(raw))
+            return { kind: 'hold' };
+        return { kind: 'error', code: 'AUTH', message: body };
+    }
+    if (AUTH_NOTICE_PATTERNS.some(pattern => pattern.test(body))) {
+        if (!final && !warningLineEnded(raw))
+            return { kind: 'hold' };
+        return { kind: 'error', code: 'AUTH', message: body };
+    }
+    if (!final && !warningLineEnded(raw) && text.length <= 80 && ('oauth2:'.startsWith(text) || text.startsWith('oauth2:'))) {
+        return { kind: 'hold' };
+    }
+    return undefined;
+}
+/**
+ * The unmarked individual-quota sentence is `QUOTA` only when the stream has ended.
+ * Any other sentence that merely mentions the words is model text.
+ */
+function classifyUnmarkedQuota(raw, text, final) {
+    if (raw.includes('⚠') || text.length === 0)
+        return undefined;
+    if (text.startsWith(UNMARKED_QUOTA_HEAD)) {
+        const tail = text.slice(UNMARKED_QUOTA_HEAD.length).trimStart();
+        const exact = tail.length === 0 || isStandaloneResetClause(tail);
+        if (exact) {
+            return final ? { kind: 'error', code: 'QUOTA', message: raw.trim() } : { kind: 'hold' };
+        }
+        if (!final && 'resets'.startsWith(tail.trim()))
+            return { kind: 'hold' };
+        return undefined;
+    }
+    if (!final && UNMARKED_QUOTA_HEAD.startsWith(text))
+        return { kind: 'hold' };
+    return undefined;
 }
 function matchTerminalNotice(raw, text, head, code, message, final) {
     const full = `${head}.`;
@@ -139,39 +310,66 @@ function classifyUnknownModelKeyNotice(raw, final) {
  * @returns how the turn should handle `raw`.
  */
 export function classifyAgentNotice(raw, final = false) {
-    const outputLimit = classifyOutputLimitNotice(raw);
+    const normalized = raw.replace(/⚠\ufe0f/g, '⚠');
+    const outputLimit = classifyOutputLimitNotice(normalized);
     if (outputLimit === 'drop')
         return { kind: 'drop' };
     if (outputLimit === 'hold')
         return final ? { kind: 'emit' } : { kind: 'hold' };
-    if (AGENT_RETRY_NOTICE.test(raw))
+    if (AGENT_RETRY_NOTICE.test(normalized))
         return { kind: 'drop' };
-    const unknownModel = classifyUnknownModelKeyNotice(raw, final);
+    const unknownModel = classifyUnknownModelKeyNotice(normalized, final);
     if (unknownModel !== undefined)
         return unknownModel;
-    const exhaustedBody = raw.trim().replace(/^⚠\s*(?:Error:\s*)?/i, '');
-    if (raw.includes('⚠') && /^RESOURCE_EXHAUSTED\b/i.test(exhaustedBody)) {
+    const exhaustedBody = normalized.trim().replace(/^⚠\s*(?:Error:\s*)?/i, '');
+    if (normalized.includes('⚠') && /^RESOURCE_EXHAUSTED\b/i.test(exhaustedBody)) {
         // agy's terminal notice after its own retry loop; hold until the line ends.
-        const lineEnded = /\n/.test(raw.slice(raw.search(/RESOURCE_EXHAUSTED/i)));
+        const lineEnded = /\n/.test(normalized.slice(normalized.search(/RESOURCE_EXHAUSTED/i)));
         if (!final && !lineEnded)
             return { kind: 'hold' };
-        return { kind: 'error', code: 'RATE_LIMIT', message: (exhaustedBody.split('\n')[0] ?? exhaustedBody).trim() };
+        const message = (exhaustedBody.split('\n')[0] ?? exhaustedBody).trim();
+        const code = QUOTA_WINDOW_SEMANTIC.test(exhaustedBody) || isModelCapacityFailure(message) ? 'QUOTA' : 'RATE_LIMIT';
+        return { kind: 'error', code, message };
     }
-    if (!final && raw.includes('⚠') && exhaustedBody.length > 0 && RESOURCE_EXHAUSTED_PREFIX.startsWith(exhaustedBody.toUpperCase())) {
+    if (!final && normalized.includes('⚠') && exhaustedBody.length > 0 && RESOURCE_EXHAUSTED_PREFIX.startsWith(exhaustedBody.toUpperCase())) {
         return { kind: 'hold' };
     }
-    if (!final && (WARNING_PREFIX.test(raw) || AGENT_RETRY_PREFIX.test(raw.trim()))) {
+    const markedQuota = classifyMarkedQuota(normalized, exhaustedBody, final);
+    if (markedQuota !== undefined)
+        return markedQuota;
+    if (!final && (WARNING_PREFIX.test(normalized) || AGENT_RETRY_PREFIX.test(normalized.trim()))) {
         return { kind: 'hold' };
     }
-    const text = noticeText(raw);
+    if (normalized.trimStart().startsWith('⚠') && exhaustedBody.length > 0) {
+        // Match the whole warning line, never a mention of 400 in a normal reply.
+        if (!final && !warningLineEnded(normalized) && INVALID_ARGUMENT_HEAD.startsWith(exhaustedBody))
+            return { kind: 'hold' };
+        if (exhaustedBody.startsWith(INVALID_ARGUMENT_HEAD) && !exhaustedBody.includes('\n')) {
+            if (!final && !warningLineEnded(normalized))
+                return { kind: 'hold' };
+            return { kind: 'error', code: 'INVALID_REQUEST', message: exhaustedBody };
+        }
+        const auth = classifyMarkedAuth(normalized, exhaustedBody, final);
+        if (auth !== undefined)
+            return auth;
+    }
+    const text = noticeText(normalized);
     if (text.length === 0)
         return { kind: 'emit' };
-    const network = matchTerminalNotice(raw, text, NETWORK_ISSUE_HEAD, 'TRANSPORT', NETWORK_ISSUE_MESSAGE, final);
+    if (text.startsWith('y')) {
+        const capacity = classifyCapacity(normalized, text, final);
+        if (capacity !== undefined)
+            return capacity;
+    }
+    const network = matchTerminalNotice(normalized, text, NETWORK_ISSUE_HEAD, 'TRANSPORT', NETWORK_ISSUE_MESSAGE, final);
     if (network !== undefined)
         return network;
-    const traffic = matchTerminalNotice(raw, text, HIGH_TRAFFIC_HEAD, 'RATE_LIMIT', HIGH_TRAFFIC_MESSAGE, final);
+    const traffic = matchTerminalNotice(normalized, text, HIGH_TRAFFIC_HEAD, 'RATE_LIMIT', HIGH_TRAFFIC_MESSAGE, final);
     if (traffic !== undefined)
         return traffic;
+    const unmarkedQuota = classifyUnmarkedQuota(normalized, text, final);
+    if (unmarkedQuota !== undefined)
+        return unmarkedQuota;
     return { kind: 'emit' };
 }
 /** Tool the agent calls to keep waiting on a relayed DSH tool result. */
@@ -262,6 +460,10 @@ export class AcpTurn {
     relaying = false;
     /** The turn produced visible text or a tool call. */
     produced = false;
+    /** The turn emitted non-empty assistant answer text (distinct from tool calls or thought chunks). */
+    hasAnswerText = false;
+    /** True once {@link abandon} terminated the turn. */
+    abandoned = false;
     /** Agent-side transport retry notices dropped from the output. */
     retryNotices = 0;
     /** Terminal transport or overload failure reported as message text by agy. */
@@ -396,7 +598,10 @@ export class AcpTurn {
      * @param update - the agent notification.
      */
     onUpdate(update) {
-        const text = update.content?.type === 'text' ? update.content.text ?? '' : '';
+        const content = update.content;
+        const text = content !== null && typeof content === 'object' && !Array.isArray(content) && 'type' in content && content.type === 'text'
+            ? content.text ?? ''
+            : '';
         if (update.sessionUpdate === 'agent_message_chunk' && text.length > 0) {
             this.consumeMessage(text);
             return;
@@ -456,6 +661,8 @@ export class AcpTurn {
             this.agentFailure = undefined;
             this.pendingNativeDenials.length = 0;
             this.lastMcpDenial = undefined;
+            if (!this.relaying)
+                this.hasAnswerText = true;
         }
         if (!this.relaying)
             this.events.push({ kind: 'text', text: combined });
@@ -488,6 +695,8 @@ export class AcpTurn {
             this.agentFailure = undefined;
             this.pendingNativeDenials.length = 0;
             this.lastMcpDenial = undefined;
+            if (!this.relaying)
+                this.hasAnswerText = true;
         }
         return this.relaying ? '' : held;
     }
@@ -505,6 +714,7 @@ export class AcpTurn {
      * @param reason - message delivered to the agent.
      */
     abandon(reason) {
+        this.abandoned = true;
         for (const call of this.calls.values()) {
             call.result.resolve({ content: [{ type: 'text', text: reason }], isError: true });
         }
