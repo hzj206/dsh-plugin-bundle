@@ -183,10 +183,14 @@ export function parseImportedCredential(content: string): ParsedOAuthBlob | unde
       const decoded = Buffer.from(wrapper.blobBase64.trim(), 'base64').toString('utf8')
       const inner = parseOAuthBlob(decoded)
       if (inner !== undefined) {
-        if (inner.email === undefined && typeof wrapper.email === 'string' && wrapper.email.includes('@')) {
-          return { ...inner, email: wrapper.email.trim() }
+        const wrapperUnified = wrapper.target === WINCRED_UNIFIED_TARGET || wrapper.channel === 'unified'
+        return {
+          ...inner,
+          ...(inner.email === undefined && typeof wrapper.email === 'string' && wrapper.email.includes('@')
+            ? { email: wrapper.email.trim() }
+            : {}),
+          ...(wrapperUnified ? { unified: true } : {}),
         }
-        return inner
       }
     }
   } catch {

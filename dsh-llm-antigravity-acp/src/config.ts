@@ -72,6 +72,16 @@ export const ENGINE_MODES = ['bridge', 'native'] as const
 /** One Antigravity ACP agent engine mode. */
 export type EngineMode = typeof ENGINE_MODES[number]
 
+/** Default proactive low-quota rotation threshold in percent (`0` switches only on exhaustion). */
+export const DEFAULT_QUOTA_SWITCH_THRESHOLD = 5
+
+/** Quota groups supported by 7-day weekly quota warmup. */
+export const WEEKLY_WARMUP_GROUPS = ['gemini', 'argon', 'claude'] as const
+/** One weekly warmup quota group. */
+export type WeeklyWarmupGroup = typeof WEEKLY_WARMUP_GROUPS[number]
+/** Default weekly warmup groups. */
+export const DEFAULT_WEEKLY_WARMUP_GROUPS: readonly WeeklyWarmupGroup[] = ['gemini', 'argon', 'claude']
+
 /** Validated plugin configuration. */
 export interface Config {
   /** Provider route id shown in the model picker. */
@@ -150,6 +160,19 @@ export interface Config {
    * extracting OAuth tokens or calling Google Cloud Code PA directly.
    */
   cliOnlyQuota: Volatile<boolean>
+  /**
+   * Proactive low-quota rotation threshold in percent (`0..50`, default `5`).
+   * Accounts whose active weekly or 5-hour window drops to or below this
+   * percentage are rotated off between turns when another healthier account can serve.
+   */
+  quotaSwitchThreshold?: Volatile<number>
+  /**
+   * Automatically warm 100%-full unstarted 7-day weekly quota buckets in the
+   * background (`false` by default for anti-risk hygiene; manual warmup remains available).
+   */
+  weeklyWarmup?: Volatile<boolean>
+  /** Quota groups included in 7-day weekly quota warmup (`gemini`, `argon`, `claude`). */
+  weeklyWarmupGroups?: Volatile<WeeklyWarmupGroup[]>
 }
 
 function maybeVolatile<T>(schema: T): T {
@@ -204,6 +227,9 @@ export const Config: z<Config> = z.object({
   promptCloak: maybeVolatile(z.boolean().default(true)),
   realUsageCompaction: maybeVolatile(z.boolean().default(true)),
   cliOnlyQuota: maybeVolatile(z.boolean().default(false)),
+  quotaSwitchThreshold: maybeVolatile(z.number().step(1).min(0).max(50).default(DEFAULT_QUOTA_SWITCH_THRESHOLD)),
+  weeklyWarmup: maybeVolatile(z.boolean().default(false)),
+  weeklyWarmupGroups: maybeVolatile(z.array(z.union(WEEKLY_WARMUP_GROUPS)).default([...DEFAULT_WEEKLY_WARMUP_GROUPS])),
   // The published schemastery declarations type `.volatile()` fields as plain values.
 }) as unknown as z<Config>
 
@@ -244,4 +270,31 @@ export function asDegradeAction(value: unknown): DegradeAction | undefined {
  */
 export function asEngineMode(value: unknown): EngineMode | undefined {
   return typeof value === 'string' && (ENGINE_MODES as readonly string[]).includes(value) ? value as EngineMode : undefined
+}
+
+/**
+ * Narrow an arbitrary proactive low-quota rotation threshold to an integer in `0..50`.
+ * @param value - requested threshold percentage.
+ * @returns normalized integer in `[0, 50]`, or undefined when invalid.
+ */
+export function asQuotaSwitchThreshold(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+  const rounded = Math.round(value)
+  if (rounded < 0 || rounded > 50) return undefined
+  return rounded
+}
+
+/**
+ * Narrow an arbitrary weekly warmup groups array to unique canonical group names.
+ * @param value - requested groups list.
+ * @returns deduplicated groups array (may be empty if caller passed empty), or undefined when invalid.
+ */
+export function asWeeklyWarmupGroups(value: unknown): WeeklyWarmupGroup[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: WeeklyWarmupGroup[] = []
+  for (const item of value) {
+    if (typeof item !== 'string' || !(WEEKLY_WARMUP_GROUPS as readonly string[]).includes(item)) return undefined
+    if (!out.includes(item as WeeklyWarmupGroup)) out.push(item as WeeklyWarmupGroup)
+  }
+  return out
 }

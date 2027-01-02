@@ -66,6 +66,12 @@ export interface AccountSlot {
   argonSharedWithGemini: boolean | undefined
   /** Latest OAuth authentication error observed on this account (e.g. HTTP 401 token revoked), cleared on next OK read. */
   authError: string | undefined
+  /** Cloud Code companion project id discovered from `loadCodeAssist`, used for direct warmup pings. */
+  projectId: string | undefined
+  /** Whether the consumer track header succeeded for this account. */
+  consumerTrack: boolean | undefined
+  /** Raw active upstream model ids discovered from `fetchAvailableModels` (for warmup model picking). */
+  rawModelIds: string[] | undefined
   /** Tokens reported for this account since the provider process started. */
   usage: { inputTokens: number; outputTokens: number; totalTokens: number }
 }
@@ -107,6 +113,9 @@ export function newSlot(layout: AccountLayout, platform: NodeJS.Platform = proce
     disabledModels: undefined,
     argonSharedWithGemini: undefined,
     authError: undefined,
+    projectId: undefined,
+    consumerTrack: undefined,
+    rawModelIds: undefined,
     usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
   }
 }

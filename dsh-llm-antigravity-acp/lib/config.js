@@ -29,6 +29,12 @@ export const DEGRADE_ACTIONS = ['observe', 'truncation', 'legacy'];
  *   session working directory, exposing non-overlapping DSH tools on MCP.
  */
 export const ENGINE_MODES = ['bridge', 'native'];
+/** Default proactive low-quota rotation threshold in percent (`0` switches only on exhaustion). */
+export const DEFAULT_QUOTA_SWITCH_THRESHOLD = 5;
+/** Quota groups supported by 7-day weekly quota warmup. */
+export const WEEKLY_WARMUP_GROUPS = ['gemini', 'argon', 'claude'];
+/** Default weekly warmup groups. */
+export const DEFAULT_WEEKLY_WARMUP_GROUPS = ['gemini', 'argon', 'claude'];
 function maybeVolatile(schema) {
     const candidate = schema;
     return typeof candidate.volatile === 'function' ? candidate.volatile() : schema;
@@ -80,6 +86,9 @@ export const Config = z.object({
     promptCloak: maybeVolatile(z.boolean().default(true)),
     realUsageCompaction: maybeVolatile(z.boolean().default(true)),
     cliOnlyQuota: maybeVolatile(z.boolean().default(false)),
+    quotaSwitchThreshold: maybeVolatile(z.number().step(1).min(0).max(50).default(DEFAULT_QUOTA_SWITCH_THRESHOLD)),
+    weeklyWarmup: maybeVolatile(z.boolean().default(false)),
+    weeklyWarmupGroups: maybeVolatile(z.array(z.union(WEEKLY_WARMUP_GROUPS)).default([...DEFAULT_WEEKLY_WARMUP_GROUPS])),
     // The published schemastery declarations type `.volatile()` fields as plain values.
 });
 /**
@@ -116,4 +125,34 @@ export function asDegradeAction(value) {
  */
 export function asEngineMode(value) {
     return typeof value === 'string' && ENGINE_MODES.includes(value) ? value : undefined;
+}
+/**
+ * Narrow an arbitrary proactive low-quota rotation threshold to an integer in `0..50`.
+ * @param value - requested threshold percentage.
+ * @returns normalized integer in `[0, 50]`, or undefined when invalid.
+ */
+export function asQuotaSwitchThreshold(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value))
+        return undefined;
+    const rounded = Math.round(value);
+    if (rounded < 0 || rounded > 50)
+        return undefined;
+    return rounded;
+}
+/**
+ * Narrow an arbitrary weekly warmup groups array to unique canonical group names.
+ * @param value - requested groups list.
+ * @returns deduplicated groups array (may be empty if caller passed empty), or undefined when invalid.
+ */
+export function asWeeklyWarmupGroups(value) {
+    if (!Array.isArray(value))
+        return undefined;
+    const out = [];
+    for (const item of value) {
+        if (typeof item !== 'string' || !WEEKLY_WARMUP_GROUPS.includes(item))
+            return undefined;
+        if (!out.includes(item))
+            out.push(item);
+    }
+    return out;
 }

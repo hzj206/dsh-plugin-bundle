@@ -12,9 +12,9 @@
  * @module dsh-llm-antigravity-acp/credential
  */
 import { randomBytes } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DESKTOP_UNIFIED_MARKER, LEGACY_TOKEN_FILE, loginFiles, setUnifiedMarker, UNIFIED_MARKER_FILE, UNIFIED_TOKEN_FILE, } from './credential-files.js';
+import { DESKTOP_UNIFIED_MARKER, hasFileSession, LEGACY_TOKEN_FILE, loginFiles, setUnifiedMarker, UNIFIED_MARKER_FILE, UNIFIED_TOKEN_FILE, } from './credential-files.js';
 import { parseOAuthBlob, readWindowsCredential, updateTokenJsonAfterRefresh, WINCRED_TARGET, WINCRED_UNIFIED_TARGET, } from './wincred.js';
 /** Prefix `agy` writes in front of the base64 JSON blob stored by `go-keyring`. */
 export const GO_KEYRING_BASE64_PREFIX = 'go-keyring-base64:';
@@ -56,15 +56,31 @@ export function blobUnified(raw) {
 export function writeStoredCredentialFile(appDir, rawJson, keepBackup = true, channel) {
     const effectiveChannel = channel ?? (blobUnified(rawJson) ? 'unified' : 'legacy');
     const file = credentialFilePath(appDir, effectiveChannel);
-    mkdirSync(appDir, { recursive: true });
-    if (keepBackup && existsSync(file)) {
+    mkdirSync(appDir, { recursive: true, mode: 0o700 });
+    if (keepBackup) {
         try {
-            const bak = `${file}.bak`;
-            copyFileSync(file, bak);
-            try {
-                chmodSync(bak, 0o600);
+            const srcStat = lstatSync(file, { throwIfNoEntry: false });
+            if (srcStat?.isFile() === true) {
+                const bak = `${file}.bak`;
+                const bakStat = lstatSync(bak, { throwIfNoEntry: false });
+                if (bakStat === undefined || bakStat.isFile()) {
+                    const bakTmp = `${bak}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+                    try {
+                        writeFileSync(bakTmp, readFileSync(file), { mode: 0o600 });
+                        try {
+                            chmodSync(bakTmp, 0o600);
+                        }
+                        catch { /* Windows ignores POSIX chmod */ }
+                        renameSync(bakTmp, bak);
+                    }
+                    catch {
+                        try {
+                            unlinkSync(bakTmp);
+                        }
+                        catch { /* best-effort temp cleanup */ }
+                    }
+                }
             }
-            catch { /* Windows ignores POSIX chmod */ }
         }
         catch {
             // Best-effort backup.
@@ -73,6 +89,10 @@ export function writeStoredCredentialFile(appDir, rawJson, keepBackup = true, ch
     const tmp = `${file}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
     try {
         writeFileSync(tmp, rawJson, { encoding: 'utf8', mode: 0o600 });
+        try {
+            chmodSync(tmp, 0o600);
+        }
+        catch { /* Windows ignores POSIX chmod */ }
         renameSync(tmp, file);
     }
     catch (error) {
@@ -376,11 +396,14 @@ export async function readStoredCredential(layout, run, platform = process.platf
     }
     if (platform === 'win32') {
         const useWinCred = options.useWindowsCredentialManager ?? layout.system;
-        const winCredEligible = useWinCred && !files.forced && (!files.unified || files.desktop);
+        // Only a file-backed CLI Unified session (in `.gemini/antigravity-cli`) or
+        // explicit `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` disables WinCred on the
+        // machine slot; our own `<appDir>` mirror marker must never disable WinCred.
+        const winCredEligible = useWinCred && !files.forced && !hasFileSession(layout.homeDir, layout.env);
         if (winCredEligible) {
             const targets = files.unified
-                ? [{ target: WINCRED_UNIFIED_TARGET, unified: true }]
-                : (files.enabled && !files.hasCli
+                ? [{ target: WINCRED_UNIFIED_TARGET, unified: true }, { target: WINCRED_TARGET, unified: false }]
+                : (files.enabled
                     ? [{ target: WINCRED_TARGET, unified: false }, { target: WINCRED_UNIFIED_TARGET, unified: true }]
                     : [{ target: WINCRED_TARGET, unified: false }]);
             for (const entry of targets) {

@@ -837,6 +837,7 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
     '提示词混淆开启（默认）',
     '压缩触发计量按真实账单校准（推荐）',
     '额度查询方式Cloud Code 直连（含套餐等级）',
+    '额度切号5%（默认）',
   ])
   assert.equal(rows.every((row) => row.props.disabled === false), true)
   const hint = (row) => findOne(row, (node) => node.props && node.props.className === 'dsh-agy-hint')
@@ -1168,7 +1169,7 @@ test('SettingsCard paints status with interactive choice rows while quota is sti
   // The status half is already on screen ...
   assert.match(textOf(view.tree), /已连接/)
   const rows = findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
-  assert.equal(rows.length, 8, 'all eight choice rows render before quota resolves')
+  assert.equal(rows.length, 9, 'all nine choice rows render before quota resolves')
   assert.deepEqual(rows.map(textOf), [
     '上下文窗口自动 (1M)',
     '默认思考High',
@@ -1178,6 +1179,7 @@ test('SettingsCard paints status with interactive choice rows while quota is sti
     '提示词混淆开启（默认）',
     '压缩触发计量按真实账单校准（推荐）',
     '额度查询方式Cloud Code 直连（含套餐等级）',
+    '额度切号5%（默认）',
   ])
   assert.equal(rows.every((row) => row.props.disabled === false), true,
     'a slow quota read must never disable or fade out the choice rows')
@@ -4022,5 +4024,170 @@ test('QuotaPill popover surfaces silent agy internal compaction and replay trunc
   assert.match(textOf(truncNotice), /会话重建因 160 KB 回放上限省略了较早的 18 条消息（当前 256K 未解锁）/)
 
   assert.equal(findOne(view.tree, (n) => n.props && n.props['data-agy-degrade-card'] === 'true'), null, 'flagship degradation card must stay hidden on Claude')
+  view.unmount()
+})
+
+test('QuotaPill surfaces a critical 5h bottleneck (<15%) over a healthy weekly window and updates console dot tone', async () => {
+  const { registered, mount } = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      status: async () => ({
+        state: 'ready',
+        version: '1.6.0',
+        contextWindow: 1_048_576,
+        configuredContextWindow: 0,
+        defaultEffort: 'high',
+        longDecodeContinuations: 3,
+        quotaSwitchThreshold: 5,
+        accounts: [{ id: 'default', label: '本机', email: 'u@example.com', system: true, enabled: true }],
+      }),
+      quota: async () => ({
+        status: 'ok',
+        model: 'gemini-4-argon',
+        updatedAt: new Date(FIXED_NOW).toISOString(),
+        groups: [{
+          kind: 'gemini',
+          name: 'Gemini',
+          description: '',
+          buckets: [
+            { id: 'g-wk', name: 'Weekly', window: 'weekly', remainingFraction: 0.85, resetTime: isoAfterHours(96) },
+            { id: 'g-5h', name: '5-hour', window: '5h', remainingFraction: 0.08, resetTime: isoAfterHours(2) },
+          ],
+        }],
+      }),
+    },
+  })
+  const slot = registered.get('conversation.input.right')
+  const view = mount(slot.Component, slot.meta.inject('sess-5h-bottleneck'))
+  await flush()
+
+  const trigger = findOne(view.tree, (n) => n.tag === 'button')
+  assert.match(textOf(trigger), /5 小时 8%/, 'collapsed pill surfaces critical 5h bottleneck instead of hiding it behind 85% weekly')
+  trigger.props.onClick()
+  await flush()
+  const dot = findOne(view.tree, (n) => n.props && n.props.className === 'agy-console-dot')
+  assert.equal(dot?.props['data-tone'], 'low', 'popover header dot matches critical 5h bottleneck tone')
+  view.unmount()
+})
+
+test('SettingsCard & AccountsPanel render Tier 1/2 controls: Quota rotation, Weekly warmup, Warmup buttons, Timer idle badge, cliOnlyQuota hiding, and 2.40+ Unified ticket switcher', async () => {
+  const patches = []
+  const warmupCalls = []
+  const loginCalls = []
+  let currentStatus = {
+    state: 'ready',
+    version: '1.6.0',
+    contextWindow: 1_048_576,
+    configuredContextWindow: 0,
+    defaultEffort: 'high',
+    longDecodeContinuations: 3,
+    cliOnlyQuota: false,
+    quotaSwitchThreshold: 5,
+    weeklyWarmup: false,
+    weeklyWarmupGroups: ['gemini', 'argon', 'claude'],
+    unlock: { status: 'unlocked' },
+    accounts: [
+      {
+        id: 'default',
+        label: '主力号',
+        email: 'pro@example.com',
+        system: true,
+        enabled: true,
+        authChannel: 'unified',
+        dualChannel: true,
+        weeklyWarmupPending: ['gemini', 'claude'],
+        env: {},
+        visibleModels: [],
+        priority: 1,
+        weight: 1,
+      },
+      {
+        id: 'acc-2',
+        label: '备用号',
+        email: '',
+        system: false,
+        enabled: true,
+        env: {},
+        visibleModels: [],
+        priority: 2,
+        weight: 1,
+      },
+    ],
+  }
+  const { registered, mount } = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      status: async () => currentStatus,
+      accounts: async () => currentStatus.accounts,
+      configure: async (patch) => {
+        patches.push(patch)
+        currentStatus = { ...currentStatus, ...patch }
+        return currentStatus
+      },
+      quotaWarmup: async (req) => {
+        warmupCalls.push(req)
+        currentStatus = {
+          ...currentStatus,
+          accounts: currentStatus.accounts.map(a => ({ ...a, weeklyWarmupPending: [] })),
+        }
+        return { triggeredAt: new Date(FIXED_NOW).toISOString(), mode: req?.accountId ? 'manual-account' : 'manual-all', warmed: 2, skipped: 0, failed: 0, items: [] }
+      },
+      login: async (req) => {
+        loginCalls.push(req)
+        return { accountId: req.accountId, url: 'https://accounts.google.com/o/oauth2/auth', command: 'agy login --no-browser', channel: req.channel || 'unified' }
+      },
+    },
+  })
+  const slot = registered.get('settings.section')
+  const view = mount(slot.Component, slot.meta.inject())
+  await flush()
+
+  // 1) Tier 1 Unified + Dual badges + Tier 2 Timer idle badge rendered on account card
+  assert.ok(findOne(view.tree, (n) => n.props && n.props['data-agy-channel-badge'] === 'unified'))
+  assert.ok(findOne(view.tree, (n) => n.props && n.props['data-agy-dual-channel-badge'] === 'true'))
+  const pendingBadge = findOne(view.tree, (n) => n.props && n.props['data-agy-warmup-pending'] === 'gemini,claude')
+  assert.ok(pendingBadge)
+  assert.match(textOf(pendingBadge), /待预热/)
+
+  // 2) SettingsCard exposes Quota rotation and Weekly warmup toggles and applies live patches
+  const choiceRows = findAll(view.tree, (n) => n.props && n.props['aria-expanded'] !== undefined)
+  const rotRow = choiceRows.find((n) => textOf(n).includes('额度切号'))
+  const warmRow = choiceRows.find((n) => textOf(n).includes('7天周配额预热'))
+  assert.ok(rotRow && warmRow)
+  rotRow.props.onClick()
+  await flush()
+  const opt10 = findAll(view.tree, (n) => n.tag === 'button' && n.props['aria-checked'] !== undefined).find((n) => textOf(n) === '10%')
+  opt10.props.onClick()
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(patches[0])), { quotaSwitchThreshold: 10 })
+
+  // 3) Warmup all & per-account Warmup call quotaWarmup RPC
+  const warmBtn = findOne(view.tree, (n) => n.props && n.props['data-agy-warmup-btn'] === 'default')
+  assert.ok(warmBtn)
+  warmBtn.props.onClick()
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(warmupCalls[0])), { accountId: 'default' })
+  assert.equal(findOne(view.tree, (n) => n.props && n.props['data-agy-warmup-pending']), null, 'Timer idle badge clears after warmup')
+
+  // 4) Login ticket renders Unified (2.40+) / Legacy channel switch buttons and passes channel to RPC
+  const signInBtn = findAll(view.tree, (n) => n.tag === 'button' && textOf(n) === '登录')[0]
+  assert.ok(signInBtn)
+  signInBtn.props.onClick()
+  await flush()
+  const legacySwitch = findOne(view.tree, (n) => n.props && n.props['data-agy-channel-switch'] === 'legacy')
+  assert.ok(legacySwitch)
+  legacySwitch.props.onClick()
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(loginCalls)), [{ accountId: 'acc-2' }, { accountId: 'acc-2', channel: 'legacy' }])
+
+  // 5) Switching to cliOnlyQuota hides Warmup / Warmup all controls cleanly
+  const queryRow = findAll(view.tree, (n) => n.props && n.props['aria-expanded'] !== undefined).find((n) => textOf(n).includes('额度查询方式'))
+  queryRow.props.onClick()
+  await flush()
+  const cliOpt = findAll(view.tree, (n) => n.tag === 'button' && n.props['aria-checked'] !== undefined).find((n) => textOf(n).includes('纯 agy 进程'))
+  cliOpt.props.onClick()
+  await flush()
+  assert.equal(findOne(view.tree, (n) => n.props && n.props['data-agy-warmup-all-btn'] === 'true'), null)
+  assert.equal(findOne(view.tree, (n) => n.props && n.props['data-agy-warmup-btn'] === 'default'), null)
   view.unmount()
 })

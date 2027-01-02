@@ -17,7 +17,7 @@
  *    Argon weekly bucket (`gemini-argon-wtu-weekly`) separately from Gemini 3.8.
  * @module dsh-llm-antigravity-acp/cloudcode
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,6 +25,7 @@ import { DEFAULT_TOS_APPEAL_URL } from './account-health.js';
 import { envWithProxy, proxyUrlFromEnv } from './accounts.js';
 import { EFFORTS } from './config.js';
 import { decodeStoredCredential, persistRefreshedCredentialFile, readStoredCredential } from './credential.js';
+import { redactSecrets } from './util.js';
 /** Fallback order: Daily first (authoritative live usage), Sandbox second. Production `cloudcode-pa` rejects consumer OAuth tokens with HTTP 429 and is excluded. */
 export const CLOUD_CODE_HOSTS = [
     'https://daily-cloudcode-pa.googleapis.com',
@@ -1163,16 +1164,262 @@ export async function inspectCloudCodeAccount(options) {
             argonEligible: checkArgonEligibility(summaryGroups, [], tierInfo.subscriptionTier),
         };
     const normalized = normalizeCloudCodeQuotaGroups(summaryGroups, derived.models, derived.rawModels, tierInfo.subscriptionTier, derived.argonEligible);
+    const rawModelIds = derived.rawModels
+        .filter(m => !m.disabled && isCompliantAgentModel(m.id) && (!/argon/i.test(m.id) || derived.argonEligible))
+        .map(m => m.id);
     return {
         ...(cred.email !== undefined ? { email: cred.email } : {}),
         ...(tierInfo.projectId !== undefined ? { projectId: tierInfo.projectId } : {}),
+        consumerTrack: useConsumerTrack,
         ...(tierInfo.subscriptionTier !== undefined ? { subscriptionTier: tierInfo.subscriptionTier } : {}),
         ...(tierInfo.subscriptionName !== undefined ? { subscriptionName: tierInfo.subscriptionName } : {}),
         groups: normalized.groups,
         models: derived.models,
+        rawModelIds,
         effortsByModel: derived.effortsByModel,
         maxTokensByModel: derived.maxTokensByModel,
         disabledModels: derived.disabledModels,
         argonSharedWithGemini: normalized.argonSharedWithGemini,
+    };
+}
+const DEFAULT_WARMUP_PROJECT = 'aicode-consumers';
+const PLACEHOLDER_PROJECTS = new Set(['aicode-consumers', 'test-project', 'project-id']);
+function isCustomGcpProject(project) {
+    return project.length > 0 && !PLACEHOLDER_PROJECTS.has(project);
+}
+/** Detect upstream 2xx payloads that actually report a retired or unavailable model. */
+export function isRetiredModelResponse(body) {
+    const text = typeof body === 'string' ? body : JSON.stringify(body ?? '');
+    return /no longer available|is not available|is retired|Please switch to/i.test(text);
+}
+function isGenerationConfigBudgetError(res) {
+    if (res.status !== 400)
+        return false;
+    const text = typeof res.body === 'string' ? res.body : JSON.stringify(res.body ?? '');
+    return /maxOutputTokens|max_output_tokens|thinking|budget/i.test(text);
+}
+function formatWarmupErrorBody(body, status) {
+    const raw = typeof body === 'string'
+        ? body
+        : (() => {
+            const rec = asRecord(body);
+            const err = asRecord(rec?.error);
+            if (typeof err?.message === 'string' && err.message.trim().length > 0)
+                return err.message.trim();
+            try {
+                return JSON.stringify(body ?? '');
+            }
+            catch {
+                return '';
+            }
+        })();
+    const safe = redactSecrets(raw).replace(/\s+/g, ' ').trim();
+    if (safe.length === 0)
+        return `HTTP ${String(status)}`;
+    const clipped = safe.length > 220 ? `${safe.slice(0, 219)}…` : safe;
+    return `HTTP ${String(status)}: ${clipped}`;
+}
+/**
+ * Build a minimal, official-shaped `v1internal` generateContent envelope in the
+ * exact field order expected by Cloud Code PA (`project`, `requestId`,
+ * `request`, `model`, `userAgent`, optional `enabledCreditTypes`).
+ */
+export function buildWarmupRequestEnvelope(model, projectId, options) {
+    const project = projectId !== undefined && projectId.trim().length > 0
+        ? projectId.trim()
+        : DEFAULT_WARMUP_PROJECT;
+    const now = Date.now();
+    const sessionId = `warmup_${String(now)}_${randomBytes(4).toString('hex')}`;
+    const convHash = createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
+    const trajectory = randomBytes(4).toString('hex');
+    const requestId = `agent/${convHash}/${String(now)}/${trajectory}/1`;
+    const lower = model.toLowerCase();
+    const isClaude = lower.includes('claude');
+    const isImage = lower.includes('image') || lower.includes('imagen');
+    const isThinking = lower.includes('thinking');
+    const generationConfig = isImage
+        ? { maxOutputTokens: 10, temperature: 0, responseModalities: ['TEXT'] }
+        : (options?.omitMaxOutputTokens === true || isThinking)
+            ? { temperature: 0 }
+            : isClaude
+                ? { maxOutputTokens: 1, temperature: 0 }
+                : { maxOutputTokens: 8, temperature: 0 };
+    const innerRequest = {
+        contents: [{ role: 'user', parts: [{ text: isClaude ? 'ping' : 'Say hi' }] }],
+        generationConfig,
+        sessionId,
+    };
+    const envelope = {
+        project,
+        requestId,
+        request: innerRequest,
+        model,
+        userAgent: 'antigravity',
+    };
+    if (isCustomGcpProject(project)) {
+        envelope.enabledCreditTypes = ['GOOGLE_ONE_AI'];
+    }
+    return { envelope, project };
+}
+function warmupHeaders(model, project, consumer) {
+    const out = {};
+    if (consumer)
+        out['x-aicode-account-track'] = 'consumer';
+    if (/claude/i.test(model) && isCustomGcpProject(project)) {
+        out['x-goog-user-project'] = project;
+    }
+    return out;
+}
+/**
+ * Send one ultra-lightweight (~1 output token) warmup ping directly to Cloud
+ * Code PA to start an untouched 7-day weekly quota countdown without spawning
+ * an ACP session.
+ * @throws {VerificationRequiredError} when Google demands browser verification.
+ * @throws {TosSuspendedError} when the account is ToS-suspended.
+ * @throws {AuthRejectedError} when OAuth renewal was permanently rejected.
+ */
+export async function pingCloudCodeWarmup(options) {
+    const startedAt = Date.now();
+    const cred = await readAccountOAuthCredential(options.layout, options.runCommand, options.platform, options.credentialOptions);
+    if (cred === undefined) {
+        return { ok: false, status: 401, durationMs: Date.now() - startedAt, error: 'Account is not signed in.' };
+    }
+    const unhealthyHosts = options.unhealthyHosts ?? new Map();
+    const transport = options.transport ?? createCloudCodeTransport(options.runCommand);
+    const credChannel = cred.unified === true ? 'unified' : 'legacy';
+    let accessToken = cred.accessToken;
+    let refreshedInCall = false;
+    let lastRefreshOutcome;
+    const needsRefresh = accessToken.length === 0
+        || (cred.expiryMs !== undefined && cred.expiryMs <= Date.now() + TOKEN_REFRESH_SKEW_MS);
+    if (needsRefresh && cred.refreshToken !== undefined) {
+        refreshedInCall = true;
+        lastRefreshOutcome = await refreshAccessToken(cred.refreshToken, transport, options.env, cred.unified === true);
+        if (lastRefreshOutcome.token !== undefined) {
+            accessToken = lastRefreshOutcome.token.accessToken;
+            persistRefreshedCredentialFile(options.layout.appDir, lastRefreshOutcome.token, options.layout, credChannel);
+        }
+    }
+    if (accessToken.length === 0) {
+        if (lastRefreshOutcome?.invalidGrant) {
+            throw new AuthRejectedError(`Antigravity OAuth token expired or revoked (${lastRefreshOutcome.authRejectedCode ?? 'invalid_grant'})`);
+        }
+        return { ok: false, status: 401, durationMs: Date.now() - startedAt, error: 'OAuth access token unavailable.' };
+    }
+    let useConsumerTrack = options.consumerTrack !== undefined
+        ? options.consumerTrack
+        : (cred.unified === true && cred.isGcpTos !== true);
+    let projectId = options.projectId?.trim() || undefined;
+    if (projectId === undefined) {
+        let loadRes = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, unhealthyHosts, options.env, options.platform, trackHeaders(useConsumerTrack));
+        if (loadRes.status === 401 && !refreshedInCall && cred.refreshToken !== undefined) {
+            refreshedInCall = true;
+            lastRefreshOutcome = await refreshAccessToken(cred.refreshToken, transport, options.env, cred.unified === true);
+            if (lastRefreshOutcome.token !== undefined) {
+                accessToken = lastRefreshOutcome.token.accessToken;
+                persistRefreshedCredentialFile(options.layout.appDir, lastRefreshOutcome.token, options.layout, credChannel);
+                loadRes = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, unhealthyHosts, options.env, options.platform, trackHeaders(useConsumerTrack));
+            }
+            else if (lastRefreshOutcome.invalidGrant) {
+                throw new AuthRejectedError(`Antigravity OAuth token expired or revoked (${lastRefreshOutcome.authRejectedCode ?? 'invalid_grant'})`);
+            }
+        }
+        if (isTrackMismatchError(loadRes)) {
+            const flipped = !useConsumerTrack;
+            const retriedLoad = await postWithFallback('/v1internal:loadCodeAssist', accessToken, { metadata: { ideType: 'ANTIGRAVITY' } }, transport, unhealthyHosts, options.env, options.platform, trackHeaders(flipped));
+            if (retriedLoad.status >= 200 && retriedLoad.status < 300) {
+                useConsumerTrack = flipped;
+                loadRes = retriedLoad;
+            }
+        }
+        if (loadRes.status === 403) {
+            const verification = parseVerificationRequired(loadRes.body);
+            if (verification !== undefined)
+                throw new VerificationRequiredError(verification.message, verification.verificationUrl);
+            const tos = parseTosSuspended(loadRes.body);
+            if (tos !== undefined)
+                throw new TosSuspendedError(tos.message, tos.appealUrl);
+        }
+        if (loadRes.status >= 200 && loadRes.status < 300) {
+            const tierInfo = parseLoadCodeAssist(loadRes.body);
+            if (tierInfo.projectId !== undefined)
+                projectId = tierInfo.projectId;
+            if (tierInfo.subscriptionTier === 'ENTERPRISE')
+                useConsumerTrack = false;
+        }
+    }
+    const preferNonStream = /flash-lite|2\.5-pro/i.test(options.model);
+    const primaryPath = preferNonStream ? '/v1internal:generateContent' : '/v1internal:streamGenerateContent?alt=sse';
+    const sendOnce = async (path, consumer, omitMaxOutputTokens = false) => {
+        const { envelope, project } = buildWarmupRequestEnvelope(options.model, projectId, { omitMaxOutputTokens });
+        const headers = warmupHeaders(options.model, project, consumer);
+        return postWithFallback(path, accessToken, envelope, transport, unhealthyHosts, options.env, options.platform, headers);
+    };
+    let res = await sendOnce(primaryPath, useConsumerTrack);
+    if (res.status === 401 && !refreshedInCall && cred.refreshToken !== undefined) {
+        refreshedInCall = true;
+        lastRefreshOutcome = await refreshAccessToken(cred.refreshToken, transport, options.env, cred.unified === true);
+        if (lastRefreshOutcome.token !== undefined) {
+            accessToken = lastRefreshOutcome.token.accessToken;
+            persistRefreshedCredentialFile(options.layout.appDir, lastRefreshOutcome.token, options.layout, credChannel);
+            res = await sendOnce(primaryPath, useConsumerTrack);
+        }
+        else if (lastRefreshOutcome.invalidGrant) {
+            throw new AuthRejectedError(`Antigravity OAuth token expired or revoked (${lastRefreshOutcome.authRejectedCode ?? 'invalid_grant'})`);
+        }
+    }
+    if (isTrackMismatchError(res)) {
+        const flipped = !useConsumerTrack;
+        const retried = await sendOnce(primaryPath, flipped);
+        if (retried.status >= 200 && retried.status < 300) {
+            useConsumerTrack = flipped;
+            res = retried;
+        }
+    }
+    if (isGenerationConfigBudgetError(res)) {
+        res = await sendOnce(primaryPath, useConsumerTrack, true);
+    }
+    if (!preferNonStream && (res.status === 0 || res.status === 404 || res.status >= 500)) {
+        const fallbackRes = await sendOnce('/v1internal:generateContent', useConsumerTrack);
+        if (fallbackRes.status >= 200 && fallbackRes.status < 300) {
+            res = fallbackRes;
+        }
+        else if (res.status === 0) {
+            res = fallbackRes;
+        }
+    }
+    const durationMs = Date.now() - startedAt;
+    if (res.status === 403) {
+        const verification = parseVerificationRequired(res.body);
+        if (verification !== undefined)
+            throw new VerificationRequiredError(verification.message, verification.verificationUrl);
+        const tos = parseTosSuspended(res.body);
+        if (tos !== undefined)
+            throw new TosSuspendedError(tos.message, tos.appealUrl);
+        return {
+            ok: false,
+            status: 403,
+            durationMs,
+            forbidden: true,
+            error: formatWarmupErrorBody(res.body, 403),
+        };
+    }
+    if (res.status >= 200 && res.status < 300) {
+        if (isRetiredModelResponse(res.body)) {
+            return {
+                ok: false,
+                status: res.status,
+                durationMs,
+                retired: true,
+                error: `Model "${options.model}" is retired or unavailable.`,
+            };
+        }
+        return { ok: true, status: res.status, durationMs };
+    }
+    return {
+        ok: false,
+        status: res.status,
+        durationMs,
+        error: formatWarmupErrorBody(res.body, res.status),
     };
 }

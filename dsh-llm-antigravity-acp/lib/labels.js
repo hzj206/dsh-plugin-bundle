@@ -12,6 +12,7 @@ const FAILURE_LABELS = {
     TRANSPORT: '连接中断',
     SERVER: '服务端错误',
     REFUSAL: '请求被拒绝',
+    CONTENT_REFUSED: '安全策略拦截',
     MAX_SESSIONS: '并发已满',
     UNKNOWN_MODEL: '模型不可用',
     INVALID_REQUEST: '请求参数无效',

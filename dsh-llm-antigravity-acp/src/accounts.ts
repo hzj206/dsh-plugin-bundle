@@ -229,6 +229,10 @@ export interface AccountStatus {
   argonSharedWithGemini?: boolean
   /** Latest OAuth authentication error (e.g. HTTP 401 token expired/revoked). */
   authError?: string
+  /** Quota families currently holding an unstarted 100% 7-day weekly bucket eligible for warmup. */
+  weeklyWarmupPending?: readonly ('gemini' | 'argon' | 'claude')[]
+  /** ISO timestamp of the last successful weekly quota warmup on this account. */
+  lastWarmedAt?: string
   /** Context-window override in tokens. `0` follows the provider default. */
   contextWindow: number
   /** Families this account narrows out of the provider's visible list; empty inherits it. */
@@ -877,6 +881,8 @@ interface PoolEntry {
   cooldowns: Map<CooldownKey, number>
   /** Last upstream error that parked each bucket, kept beside its cooldown. */
   reasons: Map<CooldownKey, string>
+  /** Epoch ms when each active cooldown was recorded (guards against stale cached snapshots clearing fresh parks). */
+  setAt: Map<CooldownKey, number>
   lastUsed: number
   picks: number
 }
@@ -908,8 +914,8 @@ export class AccountPool {
       next.set(
         layout.id,
         existing !== undefined
-          ? { layout, cooldowns: existing.cooldowns, reasons: existing.reasons, lastUsed: existing.lastUsed, picks: existing.picks }
-          : { layout, cooldowns: new Map(), reasons: new Map(), lastUsed: 0, picks: 0 },
+          ? { layout, cooldowns: existing.cooldowns, reasons: existing.reasons, setAt: existing.setAt, lastUsed: existing.lastUsed, picks: existing.picks }
+          : { layout, cooldowns: new Map(), reasons: new Map(), setAt: new Map(), lastUsed: 0, picks: 0 },
       )
     }
     this.entries = next
@@ -943,6 +949,7 @@ export class AccountPool {
     if (remaining <= 0) {
       entry.cooldowns.delete(family)
       entry.reasons.delete(family)
+      entry.setAt.delete(family)
       return 0
     }
     return remaining
@@ -962,6 +969,16 @@ export class AccountPool {
   }
 
   /**
+   * Epoch ms when the active cooldown for `family` was recorded, or undefined when not parked.
+   */
+  cooldownSetAt(id: string, family: CooldownKey, now = Date.now()): number | undefined {
+    const entry = this.entries.get(id)
+    if (entry === undefined) return undefined
+    if (this.cooldownMs(id, family, now) <= 0) return undefined
+    return entry.setAt.get(family)
+  }
+
+  /**
    * @param id - account id.
    * @param now - clock injection for tests.
    * @returns one row per open cooldown.
@@ -975,6 +992,7 @@ export class AccountPool {
       else {
         entry.cooldowns.delete(family)
         entry.reasons.delete(family)
+        entry.setAt.delete(family)
       }
     }
     return rows
@@ -990,9 +1008,11 @@ export class AccountPool {
   exhaust(id: string, family: CooldownKey, until: number, reason?: string): void {
     const entry = this.entries.get(id)
     if (entry === undefined) return
+    const now = Date.now()
     const existing = entry.cooldowns.get(family) ?? 0
-    const nextUntil = Math.max(existing, until, Date.now() + 1_000)
+    const nextUntil = Math.max(existing, until, now + 1_000)
     entry.cooldowns.set(family, nextUntil)
+    entry.setAt.set(family, now)
     if (reason !== undefined && reason.length > 0) entry.reasons.set(family, reason)
     else entry.reasons.delete(family)
   }
@@ -1022,9 +1042,11 @@ export class AccountPool {
     if (family === undefined) {
       entry.cooldowns.clear()
       entry.reasons.clear()
+      entry.setAt.clear()
     } else {
       entry.cooldowns.delete(family)
       entry.reasons.delete(family)
+      entry.setAt.delete(family)
     }
   }
 
@@ -1064,6 +1086,7 @@ export class AccountPool {
     now = Date.now(),
     accept?: (layout: AccountLayout) => boolean,
     activeLoad?: (id: string) => number,
+    quotaOf?: (id: string) => number | undefined,
   ): AccountLayout | undefined {
     const usable = this.list().filter(layout =>
       layout.enabled
@@ -1079,10 +1102,18 @@ export class AccountPool {
     }
     const tier = usable.filter(layout => layout.priority === minPriority)
 
+    const effectiveWeight = (layout: AccountLayout): number => {
+      if (quotaOf === undefined) return layout.weight
+      const remaining = quotaOf(layout.id)
+      const factor = remaining !== undefined && Number.isFinite(remaining)
+        ? Math.max(0.1, Math.min(1, remaining))
+        : 1
+      return layout.weight * factor
+    }
     const activeScore = (layout: AccountLayout): number =>
-      activeLoad === undefined ? 0 : activeLoad(layout.id) / layout.weight
+      activeLoad === undefined ? 0 : activeLoad(layout.id) / effectiveWeight(layout)
     const pickScore = (layout: AccountLayout): number =>
-      (this.entries.get(layout.id)?.picks ?? 0) / layout.weight
+      (this.entries.get(layout.id)?.picks ?? 0) / effectiveWeight(layout)
 
     return tier.reduce((best, candidate) => {
       const candActive = activeScore(candidate)
@@ -1094,6 +1125,13 @@ export class AccountPool {
       const bestPick = pickScore(best)
       if (Math.abs(candPick - bestPick) > 1e-9) {
         return candPick < bestPick ? candidate : best
+      }
+      if (quotaOf !== undefined) {
+        const candQuota = quotaOf(candidate.id)
+        const bestQuota = quotaOf(best.id)
+        if (candQuota !== undefined && bestQuota !== undefined && Math.abs(candQuota - bestQuota) > 1e-6) {
+          return candQuota > bestQuota ? candidate : best
+        }
       }
       return this.lastUsed(candidate.id) < this.lastUsed(best.id) ? candidate : best
     })

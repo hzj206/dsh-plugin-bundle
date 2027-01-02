@@ -648,8 +648,8 @@ export class AccountPool {
         for (const layout of layouts) {
             const existing = this.entries.get(layout.id);
             next.set(layout.id, existing !== undefined
-                ? { layout, cooldowns: existing.cooldowns, reasons: existing.reasons, lastUsed: existing.lastUsed, picks: existing.picks }
-                : { layout, cooldowns: new Map(), reasons: new Map(), lastUsed: 0, picks: 0 });
+                ? { layout, cooldowns: existing.cooldowns, reasons: existing.reasons, setAt: existing.setAt, lastUsed: existing.lastUsed, picks: existing.picks }
+                : { layout, cooldowns: new Map(), reasons: new Map(), setAt: new Map(), lastUsed: 0, picks: 0 });
         }
         this.entries = next;
     }
@@ -681,6 +681,7 @@ export class AccountPool {
         if (remaining <= 0) {
             entry.cooldowns.delete(family);
             entry.reasons.delete(family);
+            entry.setAt.delete(family);
             return 0;
         }
         return remaining;
@@ -700,6 +701,17 @@ export class AccountPool {
         return entry.reasons.get(family);
     }
     /**
+     * Epoch ms when the active cooldown for `family` was recorded, or undefined when not parked.
+     */
+    cooldownSetAt(id, family, now = Date.now()) {
+        const entry = this.entries.get(id);
+        if (entry === undefined)
+            return undefined;
+        if (this.cooldownMs(id, family, now) <= 0)
+            return undefined;
+        return entry.setAt.get(family);
+    }
+    /**
      * @param id - account id.
      * @param now - clock injection for tests.
      * @returns one row per open cooldown.
@@ -715,6 +727,7 @@ export class AccountPool {
             else {
                 entry.cooldowns.delete(family);
                 entry.reasons.delete(family);
+                entry.setAt.delete(family);
             }
         }
         return rows;
@@ -730,9 +743,11 @@ export class AccountPool {
         const entry = this.entries.get(id);
         if (entry === undefined)
             return;
+        const now = Date.now();
         const existing = entry.cooldowns.get(family) ?? 0;
-        const nextUntil = Math.max(existing, until, Date.now() + 1_000);
+        const nextUntil = Math.max(existing, until, now + 1_000);
         entry.cooldowns.set(family, nextUntil);
+        entry.setAt.set(family, now);
         if (reason !== undefined && reason.length > 0)
             entry.reasons.set(family, reason);
         else
@@ -763,10 +778,12 @@ export class AccountPool {
         if (family === undefined) {
             entry.cooldowns.clear();
             entry.reasons.clear();
+            entry.setAt.clear();
         }
         else {
             entry.cooldowns.delete(family);
             entry.reasons.delete(family);
+            entry.setAt.delete(family);
         }
     }
     /**
@@ -797,7 +814,7 @@ export class AccountPool {
      * @param activeLoad - optional live session count per account id.
      * @returns the chosen layout, or undefined when every account is parked or disabled.
      */
-    choose(family, stickyId, now = Date.now(), accept, activeLoad) {
+    choose(family, stickyId, now = Date.now(), accept, activeLoad, quotaOf) {
         const usable = this.list().filter(layout => layout.enabled
             && this.cooldownMs(layout.id, family, now) === 0
             && (accept === undefined || accept(layout)));
@@ -812,8 +829,17 @@ export class AccountPool {
                 minPriority = layout.priority;
         }
         const tier = usable.filter(layout => layout.priority === minPriority);
-        const activeScore = (layout) => activeLoad === undefined ? 0 : activeLoad(layout.id) / layout.weight;
-        const pickScore = (layout) => (this.entries.get(layout.id)?.picks ?? 0) / layout.weight;
+        const effectiveWeight = (layout) => {
+            if (quotaOf === undefined)
+                return layout.weight;
+            const remaining = quotaOf(layout.id);
+            const factor = remaining !== undefined && Number.isFinite(remaining)
+                ? Math.max(0.1, Math.min(1, remaining))
+                : 1;
+            return layout.weight * factor;
+        };
+        const activeScore = (layout) => activeLoad === undefined ? 0 : activeLoad(layout.id) / effectiveWeight(layout);
+        const pickScore = (layout) => (this.entries.get(layout.id)?.picks ?? 0) / effectiveWeight(layout);
         return tier.reduce((best, candidate) => {
             const candActive = activeScore(candidate);
             const bestActive = activeScore(best);
@@ -824,6 +850,13 @@ export class AccountPool {
             const bestPick = pickScore(best);
             if (Math.abs(candPick - bestPick) > 1e-9) {
                 return candPick < bestPick ? candidate : best;
+            }
+            if (quotaOf !== undefined) {
+                const candQuota = quotaOf(candidate.id);
+                const bestQuota = quotaOf(best.id);
+                if (candQuota !== undefined && bestQuota !== undefined && Math.abs(candQuota - bestQuota) > 1e-6) {
+                    return candQuota > bestQuota ? candidate : best;
+                }
             }
             return this.lastUsed(candidate.id) < this.lastUsed(best.id) ? candidate : best;
         });

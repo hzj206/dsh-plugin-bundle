@@ -760,6 +760,7 @@ window.__ModuleLoader__.load({
       { id: `${PACKAGE}#${SERVICE}/recheckAccount`, service: SERVICE, namespace: SERVICE, method: 'recheckAccount', invocation: { kind: 'direct' }, parameters: [{ name: 'request', wire: 'request', source: 'json', acceptsUndefined: false, codec: codec('LoginRequest', anyObject) }], result: codec('RecheckResult', anyObject) },
       { id: `${PACKAGE}#${SERVICE}/ackDowngrade`, service: SERVICE, namespace: SERVICE, method: 'ackDowngrade', invocation: { kind: 'direct' }, parameters: [{ name: 'request', wire: 'request', source: 'json', acceptsUndefined: false, codec: codec('LoginRequest', anyObject) }], result: codec('Status', anyObject) },
       { id: `${PACKAGE}#${SERVICE}/usageStats`, service: SERVICE, namespace: SERVICE, method: 'usageStats', invocation: { kind: 'direct' }, parameters: [{ name: 'request', wire: 'request', source: 'json', acceptsUndefined: true, codec: codec('UsageStatsRequest', optionalObject) }], result: codec('UsageStats', anyObject) },
+      { id: `${PACKAGE}#${SERVICE}/quotaWarmup`, service: SERVICE, namespace: SERVICE, method: 'quotaWarmup', invocation: { kind: 'direct' }, parameters: [{ name: 'request', wire: 'request', source: 'json', acceptsUndefined: true, codec: codec('QuotaWarmupRequest', optionalObject) }], result: codec('QuotaWarmupResult', anyObject) },
     ]
 
     // A Typert call envelope is `{ ok: true, value }` or `{ ok: false, error:
@@ -829,6 +830,8 @@ window.__ModuleLoader__.load({
           if (mounted && !service) return null
           return call('usageStats', request && typeof request === 'object' ? request : undefined)
         },
+        /** Manually warm untouched 100%-full 7-day weekly quota buckets on one or all accounts. */
+        quotaWarmup: (request) => call('quotaWarmup', request && typeof request === 'object' ? request : undefined),
       }
     }
 
@@ -1599,7 +1602,63 @@ window.__ModuleLoader__.load({
     const USE_SYSTEM_PENDING = '__system__'
     const SNAPSHOT_PENDING = '__snapshot__'
     const IMPORT_PENDING = '__import__'
+    const WARMUP_ALL_PENDING = '__warmup_all__'
     const DEFAULT_TOS_APPEAL_URL = 'https://forms.gle/hGzM9MEUv2azZsrb9'
+
+    const weeklyWarmupGroupLabel = (group) => ({
+      gemini: 'Gemini',
+      argon: 'Argon',
+      claude: 'Claude / GPT',
+    }[group] || String(group || ''))
+
+    const formatWarmupOutcome = (summary) => {
+      if (!summary || typeof summary !== 'object') {
+        return { isError: false, text: t('Warmup completed', '预热已完成') }
+      }
+      const warmed = Number(summary.warmed) || 0
+      const skipped = Number(summary.skipped) || 0
+      const failed = Number(summary.failed) || 0
+      const items = Array.isArray(summary.items) ? summary.items : []
+      if (warmed > 0 && failed === 0) {
+        return {
+          isError: false,
+          text: skipped > 0
+            ? t(`Warmed ${warmed} weekly bucket(s), skipped ${skipped}.`, `已预热 ${warmed} 个周配额组，跳过 ${skipped} 个。`)
+            : t(`Warmed ${warmed} weekly bucket(s). 7-day countdown started.`, `已预热 ${warmed} 个周配额组，7 天倒计时已启动。`),
+        }
+      }
+      if (warmed > 0 && failed > 0) {
+        return {
+          isError: true,
+          text: t(`Warmed ${warmed} bucket(s), ${failed} failed.`, `已预热 ${warmed} 个配额组，${failed} 个失败。`),
+        }
+      }
+      if (failed > 0) {
+        const firstErr = items.find((i) => i && i.status === 'failed' && typeof i.error === 'string' && i.error.length > 0)?.error
+        const detail = firstErr ? `: ${firstErr}` : ''
+        return {
+          isError: true,
+          text: t(`Warmup failed (${failed})${detail}`, `预热失败（${failed}）${detail}`),
+        }
+      }
+      const reasons = new Set(items.map((i) => (i && typeof i.reason === 'string' ? i.reason : '')).filter(Boolean))
+      if (reasons.has('cli-only-quota')) {
+        return { isError: false, text: t('Direct warmup is skipped while Pure agy CLI (zero OAuth extract) mode is enabled.', '当前处于纯 agy 进程（零 OAuth 提取）模式，已跳过直连预热。') }
+      }
+      if (reasons.has('verification-required')) {
+        return { isError: true, text: t('Account requires Google verification before warmup.', '该账号需要先完成 Google 验证后再预热。') }
+      }
+      if (reasons.has('tos-suspended')) {
+        return { isError: true, text: t('Account is suspended for ToS violation.', '该账号因服务条款（ToS）被停用，无法预热。') }
+      }
+      if (reasons.has('relogin-required')) {
+        return { isError: true, text: t('Account OAuth token expired; sign in again first.', '该账号凭据已失效，请先重新登录。') }
+      }
+      if (reasons.has('manual-cooldown')) {
+        return { isError: false, text: t('Recently warmed (within 4h cooldown); no action needed.', '近期已预热（4 小时冷却内），无需重复触发。') }
+      }
+      return { isError: false, text: t('All 7-day weekly timers are already running; no warmup needed.', '所有 7 天周配额倒计时均已启动，无需预热。') }
+    }
     const PROXY_ENV_NAMES = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'NO_PROXY', 'no_proxy']
     const LOOPBACK_NO_PROXY = '127.0.0.1,localhost,::1'
 
@@ -2800,6 +2859,16 @@ window.__ModuleLoader__.load({
                 !isTosSuspended && hasVerify ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-warn', 'data-agy-verify-badge': 'true' }, t('Verify', '需验证')) : null,
                 !isTosSuspended && !hasVerify && authError ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-warn', 'data-agy-auth-badge': 'true', title: authError }, t('Token expired', '凭据失效')) : null,
                 downgradeAlert ? h('span', { className: 'dsh-agy-badge dsh-agy-badge-warn', 'data-agy-downgrade-badge': 'true' }, `${downgradeAlert.fromTier}→${downgradeAlert.toTier}`) : null,
+                Array.isArray(row.weeklyWarmupPending) && row.weeklyWarmupPending.length > 0 && row.enabled !== false && signedIn(row) && !isTosSuspended && !hasVerify && !authError
+                  ? h('span', {
+                    className: 'dsh-agy-badge dsh-agy-badge-warn',
+                    'data-agy-warmup-pending': row.weeklyWarmupPending.join(','),
+                    title: t(
+                      `7-day weekly timer not started: ${row.weeklyWarmupPending.map(weeklyWarmupGroupLabel).join(', ')}`,
+                      `7 天周配额倒计时未启动：${row.weeklyWarmupPending.map(weeklyWarmupGroupLabel).join('、')}`,
+                    ),
+                  }, t('Timer idle', '待预热'))
+                  : null,
                 schedBadge(row)),
               h('div', { className: 'dsh-agy-account-sub' },
                 (!system && !remarkOf(row) && signedIn(row))
@@ -2831,6 +2900,15 @@ window.__ModuleLoader__.load({
               disabled: busy,
               onClick: () => props.onToggleQuota(),
             }, t('Quota', '额度'), miniChevron(!!props.quotaOpen)) : null,
+            props.cliOnlyQuota !== true && typeof props.onWarmup === 'function' && row.enabled !== false && signedIn(row) && !isTosSuspended && !hasVerify && !authError
+              ? h(SmallButton, {
+                className: 'dsh-agy-btn-row',
+                'data-agy-warmup-btn': id,
+                title: t('Send a lightweight ping to start untouched 7-day weekly timers on this account', '发送轻量探活请求以启动此账号未开始的 7 天周配额倒计时'),
+                disabled: busy,
+                onClick: () => props.onWarmup(),
+              }, running('warmup') ? '…' : t('Warmup', '预热'))
+              : null,
             system ? null : h(SmallButton, { className: 'dsh-agy-btn-row', disabled: busy, onClick: () => props.onToggleEnabled() }, running('toggle') ? '…' : row.enabled === false ? t('Enable', '启用') : t('Disable', '停用')),
             signedIn(row)
               ? h(SmallButton, { className: 'dsh-agy-btn-row', disabled: busy, onClick: () => props.onEdit() }, running('save') ? '…' : t('Edit', '编辑'))
@@ -3599,6 +3677,45 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const warmupAccount = async (row) => {
+        if (busy || typeof props.client.quotaWarmup !== 'function') return
+        setPending({ id: row.id, kind: 'warmup' })
+        remember(setRowErrors, row.id, null)
+        remember(setRowNotices, row.id, null)
+        try {
+          const summary = await props.client.quotaWarmup({ accountId: row.id })
+          const outcome = formatWarmupOutcome(summary)
+          if (outcome.isError) remember(setRowErrors, row.id, outcome.text)
+          else remember(setRowNotices, row.id, outcome.text)
+          const status = await props.client.status().catch(() => null)
+          if (status && typeof props.onStatus === 'function') props.onStatus(status)
+          if (openQuotas[row.id]) void loadAccountQuota(row, true)
+        } catch (error) {
+          remember(setRowErrors, row.id, messageOf(error))
+        } finally {
+          setPending(null)
+        }
+      }
+
+      const warmupAll = async () => {
+        if (busy || typeof props.client.quotaWarmup !== 'function') return
+        setPending({ id: WARMUP_ALL_PENDING, kind: 'warmup' })
+        setPanelError(null)
+        setPanelNotice(null)
+        try {
+          const summary = await props.client.quotaWarmup({})
+          const outcome = formatWarmupOutcome(summary)
+          if (outcome.isError) setPanelError(outcome.text)
+          else setPanelNotice(outcome.text)
+          const status = await props.client.status().catch(() => null)
+          if (status && typeof props.onStatus === 'function') props.onStatus(status)
+        } catch (error) {
+          setPanelError(messageOf(error))
+        } finally {
+          setPending(null)
+        }
+      }
+
       // Clear stale cached quota drawers when the parent SettingsCard runs an explicit Refresh.
       const openQuotasRef = React.useRef(openQuotas)
       openQuotasRef.current = openQuotas
@@ -3674,12 +3791,24 @@ window.__ModuleLoader__.load({
 
       const activeEditorRow = editorId === null ? null : (rows.filter((entry) => entry && entry.id === editorId)[0] || null)
       const hasSystem = rows.some((entry) => entry !== null && typeof entry === 'object' && entry.system === true)
+      const supportsQuotaWarmup = typeof props.client.quotaWarmup === 'function' && props.cliOnlyQuota !== true
+      const hasWarmableRow = rows.some((entry) => entry !== null && typeof entry === 'object' && entry.enabled !== false && signedIn(entry) && entry.tosSuspended !== true && entry.verificationRequired !== true && !(typeof entry.authError === 'string' && entry.authError.trim().length > 0))
       const shownError = listLoaded ? panelError : messageOf(accountsNotLoaded())
 
       return h('div', { className: 'dsh-agy-accounts' },
         h('div', { className: 'dsh-agy-accounts-head' },
           h('span', { className: 'dsh-agy-accounts-title' }, t('Accounts', '账号')),
-          h('span', { className: 'dsh-agy-count' }, listLoaded ? t(`${rows.length} configured`, `共 ${rows.length} 个`) : '—')),
+          h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 8 } },
+            supportsQuotaWarmup && listLoaded && hasWarmableRow
+              ? h(SmallButton, {
+                className: 'dsh-agy-btn-mini',
+                'data-agy-warmup-all-btn': 'true',
+                title: t('Warm all eligible accounts whose 7-day weekly quota timer has not started yet', '一键预热所有未开始 7 天周配额倒计时的健康账号'),
+                disabled: busy,
+                onClick: () => void warmupAll(),
+              }, running(WARMUP_ALL_PENDING, 'warmup') ? t('Warming…', '预热中…') : t('Warmup all', '一键预热'))
+              : null,
+            h('span', { className: 'dsh-agy-count' }, listLoaded ? t(`${rows.length} configured`, `共 ${rows.length} 个`) : '—'))),
         isWindows && listLoaded ? h('div', { className: 'dsh-agy-win-toolbar', 'data-agy-win-toolbar': 'true' },
           h('p', { className: 'dsh-agy-win-toolbar-note' },
             t(
@@ -3765,6 +3894,8 @@ window.__ModuleLoader__.load({
           onSwitchAccount: typeof props.client.switchAccount === 'function' ? () => void switchAccount(row) : undefined,
           onRecheck: typeof props.client.recheckAccount === 'function' ? () => void recheckAccount(row) : undefined,
           onAckDowngrade: typeof props.client.ackDowngrade === 'function' ? () => void ackDowngrade(row) : undefined,
+          onWarmup: typeof props.client.quotaWarmup === 'function' ? () => void warmupAccount(row) : undefined,
+          cliOnlyQuota: props.cliOnlyQuota === true,
           onToggleQuota: () => toggleAccountQuota(row),
           onRefreshQuota: () => loadAccountQuota(row, true),
           onToggleEnabled: () => toggleRow(row),
@@ -4245,8 +4376,14 @@ window.__ModuleLoader__.load({
       const primary = rawBuckets.find(isWeeklyBucket) || rawBuckets[0]
       const short = buckets.find((b) => isShortBucket(b) && !bucketPaused(b))
       const secondary = primary ? buckets.filter((b) => b !== primary) : []
-      const pillPrefix = !primary ? (unavailable ? familyShort : t('Wk', '周')) : (isWeeklyBucket(primary) ? t('Wk', '周') : windowLabel(primary))
-      const pillValue = primary ? pct(primary.remainingFraction) : unavailable ? t('n/a', '未开通') : error ? '!' : '…'
+      // Surface a critically low or exhausted 5-hour window right on the collapsed
+      // pill so a 0%/<15% 5h bottleneck is never hidden behind a healthy weekly bar.
+      const pillBucket = short && (
+        short.remainingFraction <= 0.005
+        || (short.remainingFraction < 0.15 && (!primary || short.remainingFraction < primary.remainingFraction))
+      ) ? short : primary
+      const pillPrefix = !pillBucket ? (unavailable ? familyShort : t('Wk', '周')) : (isWeeklyBucket(pillBucket) ? t('Wk', '周') : windowLabel(pillBucket))
+      const pillValue = pillBucket ? pct(pillBucket.remainingFraction) : unavailable ? t('n/a', '未开通') : error ? '!' : '…'
       const baseTooltip = unavailable
         ? `${family}${t(' is not included in this account', ' 未包含在当前账号的订阅中')}${attribution ? ` · ${attribution}` : ''}`
         : pillTitle(primary, short, error, family)
@@ -4298,14 +4435,14 @@ window.__ModuleLoader__.load({
             cursor: 'pointer',
           },
         },
-          primary ? bar(primary.remainingFraction, 24, 4) : null,
+          pillBucket ? bar(pillBucket.remainingFraction, 24, 4) : null,
           h('span', { style: { display: 'inline-flex', alignItems: 'baseline', gap: 3, fontVariantNumeric: 'tabular-nums' } },
             h('span', { style: { opacity: 0.72, fontSize: 11 } }, pillPrefix),
             ' ',
             h('span', {
               style: {
                 fontWeight: 500,
-                color: !primary && error ? '#d9534f' : 'inherit',
+                color: !pillBucket && error ? '#d9534f' : 'inherit',
                 opacity: unavailable ? 0.66 : 1,
               },
             }, pillValue)),
@@ -4369,9 +4506,9 @@ window.__ModuleLoader__.load({
                     'aria-hidden': 'true',
                     'data-tone': showUsageTab
                       ? 'usage'
-                      : (isTosSuspended || (!primary && error) || (primary && primary.remainingFraction < 0.15))
+                      : (isTosSuspended || (!pillBucket && error) || (pillBucket && pillBucket.remainingFraction < 0.15))
                         ? 'low'
-                        : (needsVerify || isDegraded || (primary && primary.remainingFraction < 0.35))
+                        : (needsVerify || isDegraded || (pillBucket && pillBucket.remainingFraction < 0.35))
                           ? 'mid'
                           : 'ok',
                   }),
@@ -4526,7 +4663,10 @@ window.__ModuleLoader__.load({
                         : 'linear-gradient(90deg,var(--aui-teal),var(--aui-blue))',
                   },
                 })),
-              h('span', { className: 'agy-meter-row-value' }, paused ? t('n/a', '不适用') : pct(b.remainingFraction)),
+              h('span', {
+                className: 'agy-meter-row-value',
+                ...(!paused && b.remainingFraction < 0.15 ? { style: { color: '#d9534f' } } : {}),
+              }, paused ? t('n/a', '不适用') : pct(b.remainingFraction)),
               h('span', { className: 'agy-meter-row-reset' }, paused ? '' : resetLabel(b.resetTime)))
           })) : null,
           showSessionAccountPanel ? h('div', {
@@ -4722,6 +4862,21 @@ window.__ModuleLoader__.load({
     const quotaQueryOptions = () => [
       { value: true, label: t('Pure agy CLI (zero OAuth extract)', '纯 agy 进程（零 OAuth 提取）') },
       { value: false, label: t('Cloud Code direct (with plan tier)', 'Cloud Code 直连（含套餐等级）') },
+    ]
+
+    /** Proactive low-quota rotation threshold choices. */
+    const quotaSwitchOptions = () => [
+      { value: 0, label: t('Off (exhausted only)', '关闭（耗尽再切）') },
+      { value: 5, label: t('5% (default)', '5%（默认）') },
+      { value: 10, label: '10%' },
+      { value: 15, label: '15%' },
+      { value: 20, label: '20%' },
+    ]
+
+    /** 7-day weekly quota warmup scheduler mode. */
+    const weeklyWarmupOptions = () => [
+      { value: false, label: t('Off (manual only)', '关闭（仅手动）') },
+      { value: true, label: t('Auto background warmup', '开启自动预热') },
     ]
 
     /** Long-decode choices: Antigravity's control over how far one reply may run. */
@@ -5017,7 +5172,33 @@ window.__ModuleLoader__.load({
               open: openKey === 'quotaQuery',
               onToggle: (next) => setOpenKey(next ? 'quotaQuery' : null),
               onChange: (v) => void applyPatch({ cliOnlyQuota: v }),
-            }))
+            }),
+            h(ChoiceRow, {
+              label: t('Quota rotation', '额度切号'),
+              hint: t(
+                'Proactively switch away from a low-quota account when its active weekly or 5-hour window drops to or below this threshold while another healthier account is available. When all accounts are below the threshold, remaining quota is still used down to 0%.',
+                '当某个账号的周额度或 5 小时窗口剩余比例降至该阈值及以下，且账号池内仍有更健康账号时，平滑切换到备用账号，避免硬撞 0% 中断。所有账号都低于阈值时仍会继续用完余量。',
+              ),
+              options: quotaSwitchOptions(),
+              value: typeof status.quotaSwitchThreshold === 'number' ? status.quotaSwitchThreshold : 5,
+              disabled: busy,
+              open: openKey === 'quotaSwitch',
+              onToggle: (next) => setOpenKey(next ? 'quotaSwitch' : null),
+              onChange: (v) => void applyPatch({ quotaSwitchThreshold: v }),
+            }),
+            typeof status.weeklyWarmup === 'boolean' ? h(ChoiceRow, {
+              label: t('Weekly warmup', '7天周配额预热'),
+              hint: t(
+                'Standby accounts at 100% weekly quota do not start their 7-day reset timer until touched by one lightweight request.\nOff (manual only): no background pings; you can still trigger Warmup manually on accounts below.\nAuto background warmup: checks every 5 minutes (with 6-day success cooldown) and is automatically skipped in Pure agy CLI mode.',
+                '备用账号停在 100% 周额度时，需发送 1 次轻量请求才会启动 7 天重置倒计时。\n关闭（仅手动）：默认不主动后台探活，可在下方账号列表随时手动预热。\n开启自动预热：每 5 分钟巡检一次未启动的 100% 周桶（成功后 6 天内不重复，纯 agy 进程模式下自动跳过）。',
+              ),
+              options: weeklyWarmupOptions(),
+              value: status.weeklyWarmup === true,
+              disabled: busy,
+              open: openKey === 'weeklyWarmup',
+              onToggle: (next) => setOpenKey(next ? 'weeklyWarmup' : null),
+              onChange: (v) => void applyPatch({ weeklyWarmup: v }),
+            }) : null)
             : null,
           status ? h(UsageDashboard, {
             client: props.client,
@@ -5038,6 +5219,7 @@ window.__ModuleLoader__.load({
             accounts: status.accounts,
             platform: status.platform,
             activeAccountId: status.activeAccountId,
+            cliOnlyQuota: status.cliOnlyQuota === true,
             refreshNonce,
             client: props.client,
             onStatus: adoptStatus,

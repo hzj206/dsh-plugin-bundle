@@ -19,6 +19,7 @@ import type { TierDowngradeAlert } from './account-health.ts'
 import { SYSTEM_ACCOUNT_ID, type AccountLayout } from './accounts.ts'
 import type { CatalogModel } from './catalog.ts'
 import {
+  AuthRejectedError,
   inspectCloudCodeAccount,
   parseTosSuspended,
   parseVerificationRequired,
@@ -31,7 +32,7 @@ import {
 } from './cloudcode.ts'
 import { EFFORTS, type Effort } from './config.ts'
 import { cliHomeCredentialDir, slotHasLocalRefreshToken, syncSlotCredentialMirror, type ReadCredentialOptions } from './credential.ts'
-import { GPT_OSS_CONTEXT_WINDOW, UNLOCKED_CONTEXT_WINDOW, type CommandRunner } from './preflight.ts'
+import { GPT_OSS_CONTEXT_WINDOW, UNLOCKED_CONTEXT_WINDOW, usageCommand, type CommandRunner } from './preflight.ts'
 import {
   classifyCliAuthPromptFromLog,
   delay,
@@ -53,6 +54,9 @@ export interface QuotaBucket {
   disabled?: boolean
 }
 
+/** Remaining fraction at or below which an active quota window is treated as exhausted (`<= 0.5%`, displays as `0%`). */
+export const QUOTA_EXHAUSTED_FRACTION = 0.005
+
 /**
  * Whether one window is the weekly (7-day) bucket. Upstream either names the
  * window `weekly` or encodes it in the bucket id (`gemini-weekly`, `3p-7d`), so
@@ -63,6 +67,101 @@ export interface QuotaBucket {
  */
 export function isWeeklyBucket(bucket: Pick<QuotaBucket, 'id' | 'window'>): boolean {
   return /week|7d/i.test(`${bucket.window} ${bucket.id}`)
+}
+
+/**
+ * Whether one window is the short rolling (5-hour) bucket.
+ * @param bucket - quota window.
+ * @returns true when the bucket represents the 5-hour rolling cap.
+ */
+export function isShortBucket(bucket: Pick<QuotaBucket, 'id' | 'window' | 'name'>): boolean {
+  if (bucket.window === '5h') return true
+  return /\b5\s*h\b|five[-_\s]*hour|5\s*小时/i.test(`${bucket.window} ${bucket.id} ${bucket.name}`)
+}
+
+/**
+ * Whether a quota bucket is actively constraining traffic at `now`.
+ * Disabled buckets (e.g. a 5h window paused once the weekly window hits 0%)
+ * and buckets whose `resetTime` has already elapsed are inactive.
+ * @param bucket - quota window.
+ * @param now - current epoch ms.
+ * @returns true when the bucket is active.
+ */
+export function isBucketActive(bucket: QuotaBucket, now = Date.now()): boolean {
+  if (bucket.disabled === true) return false
+  if (bucket.resetTime.trim().length > 0) {
+    const resetMs = Date.parse(bucket.resetTime)
+    if (Number.isFinite(resetMs) && resetMs <= now) return false
+  }
+  return true
+}
+
+/** Active bucket whose remaining fraction is at or below a threshold. */
+export interface ExhaustedBucket {
+  bucket: QuotaBucket
+  kind: 'weekly' | 'short'
+  resetMs: number | undefined
+}
+
+/**
+ * Return the active bucket (weekly, 5-hour, or other rolling window) that
+ * blocks traffic for `group` at `now` because its remaining fraction is at or
+ * below `threshold`. When multiple buckets are blocked, picks the one that
+ * stays blocked the longest (preferring weekly on ties).
+ * @param group - model quota group.
+ * @param now - current epoch ms.
+ * @param threshold - remaining fraction ceiling (default {@link QUOTA_EXHAUSTED_FRACTION}).
+ * @returns the blocking bucket, or undefined when every active bucket is above `threshold`.
+ */
+export function blockingExhaustedBucket(
+  group: QuotaGroup | undefined,
+  now = Date.now(),
+  threshold = QUOTA_EXHAUSTED_FRACTION,
+): ExhaustedBucket | undefined {
+  if (group === undefined) return undefined
+  let best: ExhaustedBucket | undefined
+  for (const bucket of group.buckets) {
+    if (!isBucketActive(bucket, now)) continue
+    if (bucket.remainingFraction > threshold) continue
+    const parsedReset = bucket.resetTime.trim().length > 0 ? Date.parse(bucket.resetTime) : Number.NaN
+    const candidate: ExhaustedBucket = {
+      bucket,
+      kind: isWeeklyBucket(bucket) ? 'weekly' : 'short',
+      resetMs: Number.isFinite(parsedReset) ? parsedReset : undefined,
+    }
+    if (best === undefined) {
+      best = candidate
+      continue
+    }
+    if (candidate.resetMs !== undefined && best.resetMs !== undefined) {
+      if (candidate.resetMs > best.resetMs || (candidate.resetMs === best.resetMs && candidate.kind === 'weekly' && best.kind !== 'weekly')) {
+        best = candidate
+      }
+    } else if (candidate.kind === 'weekly' && best.kind !== 'weekly') {
+      best = candidate
+    } else if (candidate.kind === best.kind && candidate.resetMs !== undefined && best.resetMs === undefined) {
+      best = candidate
+    }
+  }
+  return best
+}
+
+/**
+ * Effective remaining fraction of one quota group at `now`: the tightest
+ * (minimum) remaining fraction across all active windows (weekly, 5h, etc.).
+ * @param group - model quota group.
+ * @param now - current epoch ms.
+ * @returns clamped fraction in `[0, 1]`, or undefined when no active bucket exists.
+ */
+export function effectiveRemainingFraction(group: QuotaGroup | undefined, now = Date.now()): number | undefined {
+  if (group === undefined) return undefined
+  let min: number | undefined
+  for (const bucket of group.buckets) {
+    if (!isBucketActive(bucket, now)) continue
+    const fraction = Math.max(0, Math.min(1, bucket.remainingFraction))
+    if (min === undefined || fraction < min) min = fraction
+  }
+  return min
 }
 
 /** One model group sharing its windows. */
@@ -103,6 +202,12 @@ export interface QuotaSnapshot {
   disabledModels?: string[]
   /** True on Ultra/Enterprise where Argon shares the Gemini pool instead of a split bucket. */
   argonSharedWithGemini?: boolean
+  /** Cloud Code companion project id from `loadCodeAssist`, when discovered. */
+  projectId?: string
+  /** Whether the consumer track header succeeded for this account. */
+  consumerTrack?: boolean
+  /** Raw active upstream model ids discovered from `fetchAvailableModels` (for warmup target picking). */
+  rawModelIds?: string[]
   /**
    * Account this snapshot was read from. Set by the runtime so a caller can
    * tell which subscription a number belongs to instead of assuming the account
@@ -241,22 +346,75 @@ function normalizeUsageResetTime(raw: unknown): string {
   return value
 }
 
+function extractUsageError(parsed: {
+  status?: unknown
+  response?: unknown
+  error?: unknown
+  command?: { name?: unknown; data?: { groups?: unknown; error?: unknown } }
+}): string | undefined {
+  const candidates = [
+    parsed.command?.data?.error,
+    parsed.error,
+    parsed.status === 'ERROR' ? parsed.response : undefined,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim()
+    if (candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      const message = (candidate as { message?: unknown }).message
+      if (typeof message === 'string' && message.trim().length > 0) return message.trim()
+    }
+  }
+  return undefined
+}
+
+function usageRequiresLogin(stdout: string, stderr: string): boolean {
+  let error: string | undefined
+  if (stdout.trim()) {
+    try {
+      const parsed = JSON.parse(stdout) as {
+        status?: unknown
+        response?: unknown
+        error?: unknown
+        command?: { name?: unknown; data?: { groups?: unknown; error?: unknown } }
+      }
+      error = extractUsageError(parsed)
+    } catch {
+      // Non-JSON stdout (e.g. plain error line); fall through to text check.
+    }
+  }
+  return /^(?:error:\s*)?(?:please sign in to view account usage|(?:you are |account is )?not (?:signed|logged) in|authentication required)\b/im.test((error ?? stderr ?? stdout).trim())
+}
+
 /**
- * Parse `agy -p /usage --output-format json` output.
+ * Parse `agy usage --json` or `agy -p /usage --output-format json` output.
  * @param stdout - command stdout.
  * @returns the quota groups.
  */
 export function parseUsage(stdout: string): QuotaGroup[] {
-  const parsed = JSON.parse(stdout) as { command?: { data?: { groups?: unknown[] } } }
-  const groups = parsed.command?.data?.groups
-  if (!Array.isArray(groups)) throw new Error('agy /usage returned no quota groups')
+  const parsed = JSON.parse(stdout) as {
+    status?: unknown
+    response?: unknown
+    error?: unknown
+    groups?: unknown
+    command?: { name?: unknown; data?: { groups?: unknown; error?: unknown } }
+  }
+  const explicitError = extractUsageError(parsed)
+  if (explicitError !== undefined) throw new Error(`agy /usage failed: ${explicitError}`)
+  const groups = parsed.command?.data?.groups !== undefined ? parsed.command.data.groups : parsed.groups
+  if (groups === null && parsed.status === 'SUCCESS' && parsed.command?.name === 'usage') return []
+  if (!Array.isArray(groups)) {
+    const response = typeof parsed.response === 'string' && parsed.response.trim().length > 0 && parsed.status !== 'SUCCESS'
+      ? parsed.response.trim()
+      : undefined
+    throw new Error(response !== undefined ? `agy /usage failed: ${response}` : 'agy /usage returned no quota groups')
+  }
   return groups.map((raw) => {
     const group = raw as { name?: string; description?: string; buckets?: unknown[] }
     const name = String(group.name ?? '')
     const lower = name.toLowerCase()
     const kind: QuotaGroup['kind'] = lower.includes('argon')
       ? 'argon'
-      : (lower.includes('claude') || lower.includes('gpt') || lower.includes('3p') ? 'claude' : 'gemini')
+      : (/claude|gpt|oss|3p|third[-_\s]*party/.test(lower) ? 'claude' : 'gemini')
     const rawBuckets: QuotaBucket[] = (Array.isArray(group.buckets) ? group.buckets : []).map((b) => {
       const bucket = b as Record<string, unknown>
       return {
@@ -324,13 +482,13 @@ export function groupForModel(groups: readonly QuotaGroup[], model: string): Quo
   if (lower.includes('argon')) {
     const argonGroup = groups.find(g => g.kind === 'argon' || (/\bargon\b/i.test(g.name) && g.kind !== 'gemini'))
     if (argonGroup !== undefined) return argonGroup
-    return groups.find(g => g.kind === 'gemini' || (/gemini/i.test(g.name) && !/claude|gpt|3p/i.test(g.name)))
+    return groups.find(g => g.kind === 'gemini' || (/gemini/i.test(g.name) && !/claude|gpt|oss|3p|third[-_\s]*party/i.test(g.name)))
   }
   const gemini = lower.includes('gemini')
   if (gemini) {
     return groups.find(g => g.kind === 'gemini' || (/gemini/i.test(g.name) && g.kind !== 'argon'))
   }
-  return groups.find(g => g.kind === 'claude' || /claude|gpt|3p/i.test(g.name))
+  return groups.find(g => g.kind === 'claude' || /claude|gpt|oss|3p|third[-_\s]*party/i.test(g.name))
 }
 
 /**
@@ -346,8 +504,8 @@ export function quotaFamilyFor(model: string): QuotaFamily {
 }
 
 /** Kind of one group, deriving it from the name when upstream omitted it. */
-function groupKindOf(group: QuotaGroup): QuotaFamily {
-  return group.kind ?? (/argon/i.test(group.name) ? 'argon' : (/claude|gpt|3p/i.test(group.name) ? 'claude' : 'gemini'))
+export function groupKindOf(group: QuotaGroup): QuotaFamily {
+  return group.kind ?? (/argon/i.test(group.name) ? 'argon' : (/claude|gpt|oss|3p|third[-_\s]*party/i.test(group.name) ? 'claude' : 'gemini'))
 }
 
 /**
@@ -466,7 +624,11 @@ interface QuotaReaderOptions {
   maxCliConcurrency?: number
   modelsTtlMs?: number
   transientAuthRetryDelayMs?: number
+  /** Optional getter returning the resolved `agy` semver string so `agy >= 1.5.22` uses `agy usage --json`. */
+  version?: () => string | undefined
 }
+
+const DANGEROUS_CACHE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 /**
  * Cached quota reader. Every account keeps its own cache entry, error-backoff
@@ -485,6 +647,7 @@ export class QuotaReader {
   private readonly cacheFile: string | undefined
   private readonly modelsTtlMs: number
   private readonly transientAuthRetryDelayMs: number
+  private readonly version: (() => string | undefined) | undefined
 
   /**
    * @param binary - returns the agy executable for CLI fallback.
@@ -507,6 +670,7 @@ export class QuotaReader {
     this.cacheFile = options.cacheFile
     this.modelsTtlMs = Math.max(0, options.modelsTtlMs ?? DEFAULT_MODELS_TTL_MS)
     this.transientAuthRetryDelayMs = Math.max(0, options.transientAuthRetryDelayMs ?? DEFAULT_TRANSIENT_AUTH_RETRY_DELAY_MS)
+    this.version = options.version
     this.cliSemaphore = new Semaphore(Math.max(1, options.maxCliConcurrency ?? DEFAULT_MAX_CLI_CONCURRENCY))
     this.loadDiskCache()
   }
@@ -519,6 +683,7 @@ export class QuotaReader {
       if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
       const now = Date.now()
       for (const [accountId, value] of Object.entries(parsed as Record<string, unknown>)) {
+        if (DANGEROUS_CACHE_KEYS.has(accountId)) continue
         if (value === null || typeof value !== 'object' || Array.isArray(value)) continue
         const entry = value as Partial<PersistedQuotaEntry>
         if (typeof entry.at !== 'number' || !Number.isFinite(entry.at)) continue
@@ -560,7 +725,28 @@ export class QuotaReader {
             buckets,
           })
         }
-        this.cached.set(accountId, { snapshot: { ...snap, groups }, at: entry.at })
+        const safeRawModels = Array.isArray(snap.rawModelIds)
+          ? snap.rawModelIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          : undefined
+        const safeDisabled = Array.isArray(snap.disabledModels)
+          ? snap.disabledModels.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          : undefined
+        const {
+          projectId: rawProjectId,
+          consumerTrack: rawConsumerTrack,
+          rawModelIds: _rawModelIds,
+          disabledModels: _disabledModels,
+          ...baseSnap
+        } = snap
+        const sanitized: QuotaSnapshot = {
+          ...baseSnap,
+          groups,
+          ...(typeof rawProjectId === 'string' && rawProjectId.trim().length > 0 ? { projectId: rawProjectId.trim() } : {}),
+          ...(typeof rawConsumerTrack === 'boolean' ? { consumerTrack: rawConsumerTrack } : {}),
+          ...(safeRawModels !== undefined ? { rawModelIds: safeRawModels } : {}),
+          ...(safeDisabled !== undefined ? { disabledModels: safeDisabled } : {}),
+        }
+        this.cached.set(accountId, { snapshot: sanitized, at: entry.at })
         if (typeof entry.modelsFetchedAt === 'number' && Number.isFinite(entry.modelsFetchedAt)) {
           this.modelsFetchedAt.set(accountId, entry.modelsFetchedAt)
         }
@@ -611,6 +797,18 @@ export class QuotaReader {
   isFresh(accountId: string): boolean {
     const hit = this.cached.get(accountId)
     return hit !== undefined && Date.now() - hit.at < this.ttlMs
+  }
+
+  /**
+   * Milliseconds elapsed since the cached snapshot of one account was recorded.
+   * @param accountId - account key.
+   * @param now - clock injection for tests.
+   * @returns age in ms, or undefined when no cached snapshot exists.
+   */
+  ageMsFor(accountId: string, now = Date.now()): number | undefined {
+    const hit = this.cached.get(accountId)
+    if (hit === undefined) return undefined
+    return Math.max(0, now - hit.at)
   }
 
   /**
@@ -771,6 +969,9 @@ export class QuotaReader {
             maxTokensByModel: inspected.maxTokensByModel,
             disabledModels: inspected.disabledModels,
             argonSharedWithGemini: inspected.argonSharedWithGemini,
+            ...(inspected.projectId !== undefined ? { projectId: inspected.projectId } : {}),
+            ...(inspected.consumerTrack !== undefined ? { consumerTrack: inspected.consumerTrack } : {}),
+            ...(inspected.rawModelIds !== undefined ? { rawModelIds: inspected.rawModelIds } : {}),
           }
           if (this.isGenerationCurrent(accountId, globalGen, accountGen)) {
             this.errorBackoff.delete(accountId)
@@ -810,6 +1011,14 @@ export class QuotaReader {
             tosAppealUrl: cloudError.appealUrl,
           }, true, globalGen, accountGen)
         }
+        if (cloudError instanceof AuthRejectedError) {
+          return this.recordError(accountId, {
+            status: 'error',
+            updatedAt: new Date().toISOString(),
+            groups: this.cached.get(accountId)?.snapshot.groups ?? [],
+            error: redactSecrets(cloudError.message),
+          }, true, globalGen, accountGen)
+        }
         const message = redactSecrets(cloudError instanceof Error ? cloudError.message : String(cloudError))
         const isAuth = isPermanentAuthErrorText(message) || /HTTP 403|forbidden/i.test(message)
         return this.recordError(accountId, {
@@ -833,26 +1042,30 @@ export class QuotaReader {
       || !hasCachedModels
       || (Date.now() - lastModelsAt >= this.modelsTtlMs)
     )
+    const usageArgv = usageCommand(binary, this.version?.())
+    const isDedicatedUsage = usageArgv[1] === 'usage'
     const probeEnv = nonInteractiveCliEnv(env)
     const release = await this.cliSemaphore.acquire()
     try {
-      // Run `/usage` first and `models` sequentially afterwards so two `agy`
+      // Run `usage` first and `models` sequentially afterwards so two `agy`
       // processes never race to refresh/write the same OAuth credential file,
       // and error paths (ToS/auth/offline) skip the extra `models` spawn.
       // `agy`'s `keyringAuth` has a hard 10s timeout with zero retries and falls
-      // through to an interactive login prompt on transient network EOF/TLS spikes;
-      // detect those via `cli.log` and retry once instead of falsely branding the
-      // account as permanently expired.
+      // through to an interactive login prompt (or sign-in error) on transient
+      // network EOF/TLS spikes; detect those via `cli.log` and retry once
+      // instead of falsely branding the account as permanently expired.
       let result = { code: null as number | null, stdout: '', stderr: '' }
       let runStartedAt = Date.now()
       let elapsedMs = 0
       for (let attempt = 0; attempt < 2; attempt += 1) {
         runStartedAt = Date.now()
-        result = await this.run([binary, '-p', '/usage', '--output-format', 'json'], 45_000, probeEnv)
+        result = await this.run(usageArgv, 45_000, probeEnv)
         elapsedMs = Date.now() - runStartedAt
         if (result.code === 0) break
         const attemptErr = [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join('\n')
-        if (!isInteractiveAuthPrompt(attemptErr)) break
+        const looksAuthPrompt = isInteractiveAuthPrompt(attemptErr)
+          || (isDedicatedUsage && usageRequiresLogin(result.stdout, result.stderr))
+        if (!looksAuthPrompt) break
         const logCause = classifyCliAuthPromptFromLog(readRecentCliLogTail(layout, runStartedAt))
         if (logCause === 'invalid_grant') break
         if (attempt === 0 && (logCause === 'transient_network' || hasLocalRefresh)) {
@@ -869,7 +1082,7 @@ export class QuotaReader {
       }
       if (result.code !== 0) {
         const rawErr = combinedErrorText() || `agy /usage exited with code ${String(result.code)}`
-        if (isInteractiveAuthPrompt(rawErr)) {
+        if (isInteractiveAuthPrompt(rawErr) || (isDedicatedUsage && usageRequiresLogin(result.stdout, result.stderr))) {
           const logCause = classifyCliAuthPromptFromLog(readRecentCliLogTail(layout, runStartedAt))
           const isTransientRefresh = logCause === 'transient_network'
             || (logCause !== 'invalid_grant' && hasLocalRefresh && elapsedMs >= KEYRING_TIMEOUT_ELAPSED_MS)

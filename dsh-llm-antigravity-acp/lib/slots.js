@@ -43,6 +43,9 @@ export function newSlot(layout, platform = process.platform) {
         disabledModels: undefined,
         argonSharedWithGemini: undefined,
         authError: undefined,
+        projectId: undefined,
+        consumerTrack: undefined,
+        rawModelIds: undefined,
         usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
     };
 }
