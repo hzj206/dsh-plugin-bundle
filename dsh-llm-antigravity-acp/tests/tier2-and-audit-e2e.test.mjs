@@ -1022,3 +1022,67 @@ test('v0.6.22 E2E: pinned session failover releases stale pin and syncs status/q
   assert.ok(subCall, 'isolated non-system slot invoked agy usage --json')
   assert.ok(subCall.env.SSH_CONNECTION, 'non-system slot keeps nonInteractiveCliEnv isolation')
 })
+
+test('v0.6.23 Cordis 4.x strict-inject regression: lib/client.js registers and injects all slots cleanly under real sibling-plugin Context (with and without sessions)', async () => {
+  const vm = await import('node:vm')
+  const clientCode = readFileSync(join(here, '..', 'lib', 'client.js'), 'utf8')
+  const runUnderRealCordis = async (provideSessions) => {
+    let loadedSpec = null
+    vm.runInNewContext(clientCode, {
+      window: { __ModuleLoader__: { load(spec) { loadedSpec = spec } } },
+      document: { addEventListener() {}, removeEventListener() {}, head: null, createElement: () => ({}) },
+      navigator: { language: 'zh-CN' },
+      console, TypeError, Error, Promise, Object, Array, Number, String, Math, RegExp, setTimeout, clearTimeout, setInterval, clearInterval,
+    }, { filename: 'lib/client.js' })
+    assert.ok(loadedSpec)
+    const plugin = loadedSpec.factory((pkg) => {
+      if (pkg === 'react') return { createElement: () => null, useState: (v) => [v, () => {}], useRef: (v) => ({ current: v }), useEffect() {}, useCallback: (fn) => fn, useSyncExternalStore: (_s, g) => g() }
+      if (pkg === '@deepseek-ai/dsh-client-ui-primitives') return { Modal: () => null, Button: () => null, Tooltip: () => null }
+      throw new Error(`unexpected require(${pkg})`)
+    })
+
+    const root = new Context()
+    const registered = new Map()
+    const fakeStore = { getSnapshot: () => ({ current: { provider: 'antigravity', model: 'gemini-4-neon' } }), subscribe: () => () => {} }
+    const fakeSessions = { list: { getSnapshot: () => ({ byId: { 'sess-1': { id: 'sess-1', running: false } } }), subscribe: () => () => {} } }
+
+    // Mirror real Desktop DSH: core services are provided by sibling plugins, NOT on root!
+    root.plugin({
+      name: 'mock-dsh-siblings',
+      apply(ctx) {
+        ctx.provide('remote')
+        ctx.provide('slots')
+        ctx.provide('modelDirectories')
+        ctx.set('remote', { $mount: () => () => undefined })
+        ctx.set('slots', {
+          inject: (_name, fn) => fn(),
+          register: (meta, Component) => {
+            registered.set(meta.id || meta.name, { meta, Component })
+            return () => registered.delete(meta.id || meta.name)
+          },
+        })
+        ctx.set('modelDirectories', { directoryFor: () => ({ store: fakeStore }) })
+        if (provideSessions) {
+          ctx.provide('sessions')
+          ctx.set('sessions', fakeSessions)
+        }
+      },
+    })
+    root.plugin(plugin)
+    await new Promise(r => setTimeout(r, 40))
+
+    assert.ok(registered.has('antigravity-acp-quota'), 'QuotaPill slot must register under real Cordis 4.x')
+    assert.ok(registered.has('antigravity-acp-parameters'), 'ModelParameterRows slot must register under real Cordis 4.x')
+    assert.ok(registered.has('antigravity-acp'), 'SettingsCard slot must register under real Cordis 4.x')
+    for (const [id, entry] of registered.entries()) {
+      const injected = entry.meta.inject('sess-1')
+      assert.ok(injected && typeof injected === 'object', `slot ${id} inject() must succeed without throwing`)
+    }
+    const quotaProps = registered.get('antigravity-acp-quota').meta.inject('sess-1')
+    assert.equal(Boolean(quotaProps.sessions?.list), provideSessions, `sessions.list presence must match sibling provision (${provideSessions})`)
+    await root.stop?.()
+  }
+
+  await runUnderRealCordis(true)
+  await runUnderRealCordis(false)
+})

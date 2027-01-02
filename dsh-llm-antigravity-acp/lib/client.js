@@ -5502,6 +5502,13 @@ window.__ModuleLoader__.load({
           inject: () => ({ adapter: antigravityModelAdapter(client) }),
         }, MS.ModelSelectionBlock)), 'antigravity-acp: model catalog card')
         ctx.inject(['slots', 'modelDirectories'], (scope) => {
+          const readOptionalSessions = () => {
+            try {
+              return typeof scope.get === 'function' ? scope.get('sessions') : undefined
+            } catch {
+              return undefined
+            }
+          }
           scope.effect(() => scope.slots.inject('conversation.input.right', () => scope.slots.register({
             name: 'conversation.input.right',
             id: 'antigravity-acp-quota',
@@ -5510,7 +5517,7 @@ window.__ModuleLoader__.load({
               store: scope.modelDirectories.directoryFor(sessionId).store,
               client,
               sessionId,
-              sessions: scope.sessions || (typeof scope.get === 'function' ? scope.get('sessions') : undefined),
+              sessions: readOptionalSessions(),
             }),
           }, QuotaPill)), 'antigravity-acp: quota pill')
           scope.effect(() => scope.slots.inject('conversation.input.model.parameters', () => scope.slots.register({

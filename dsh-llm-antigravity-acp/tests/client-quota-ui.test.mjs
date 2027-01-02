@@ -336,31 +336,53 @@ function loadClientPlugin({ language = 'zh-CN', remoteService, sessions, uiWorks
     },
   }
 
-  const ctx = {
+  const sessionsService = sessions || {
+    binding: () => undefined,
+    list: { getSnapshot: () => ({ byId: {} }) },
+    create: async () => 'child-session-default',
+    fork: async () => 'child-session-forked',
+    retain: () => ({ ready: Promise.resolve({ session: { beginSubmission: () => ({ requestId: 'r1', abandon: () => {} }), prompt: async () => ({ ok: true }) } }), release: () => {} }),
+  }
+  const uiWorkspaceService = uiWorkspace || { openSession: () => {} }
+  const serviceMap = {
     remote: { $mount: () => () => undefined, session: { selectModel: async () => undefined } },
     slots,
     modelDirectories: { directoryFor: () => ({ store }) },
-    sessions: sessions || {
-      binding: () => undefined,
-      list: { getSnapshot: () => ({ byId: {} }) },
-      create: async () => 'child-session-default',
-      fork: async () => 'child-session-forked',
-      retain: () => ({ ready: Promise.resolve({ session: { beginSubmission: () => ({ requestId: 'r1', abandon: () => {} }), prompt: async () => ({ ok: true }) } }), release: () => {} }),
-    },
-    uiWorkspace: uiWorkspace || { openSession: () => {} },
-    effect(fn) {
-      fn()
-    },
-    get(key) {
-      if (key === 'remote.antigravityAcp') return service
-      return undefined
-    },
-    inject(_deps, cb) {
-      cb(ctx)
-    },
+    sessions: sessionsService,
+    uiWorkspace: uiWorkspaceService,
+    'remote.antigravityAcp': service,
+  }
+  const makeScopedCtx = (declared) => {
+    const allowed = new Set(Array.isArray(declared) ? declared : Object.keys(declared || {}))
+    const base = {
+      effect(fn) {
+        fn()
+      },
+      get(key) {
+        return Object.prototype.hasOwnProperty.call(serviceMap, key) ? serviceMap[key] : undefined
+      },
+      inject(deps, cb) {
+        const nextAllowed = new Set(allowed)
+        const extra = Array.isArray(deps) ? deps : Object.keys(deps || {})
+        for (const dep of extra) nextAllowed.add(dep)
+        cb(makeScopedCtx([...nextAllowed]))
+      },
+    }
+    return new Proxy(base, {
+      get(target, prop, receiver) {
+        if (typeof prop !== 'string' || prop in target) return Reflect.get(target, prop, receiver)
+        if (Object.prototype.hasOwnProperty.call(serviceMap, prop)) {
+          if (!allowed.has(prop)) {
+            throw new Error(`cannot get property "${prop}" without inject`)
+          }
+          return serviceMap[prop]
+        }
+        return undefined
+      },
+    })
   }
 
-  plugin.apply(ctx)
+  plugin.apply(makeScopedCtx(plugin.inject || []))
   return { registered, mount, document, store, intervals }
 }
 
