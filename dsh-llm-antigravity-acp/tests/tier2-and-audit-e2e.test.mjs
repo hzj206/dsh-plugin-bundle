@@ -855,3 +855,170 @@ test('Audit Regressions: BUG-1 WinCred Unified mirror, BUG-2 Unified snapshot/ex
   }
   assert.ok(readFileSync(tokenFile, 'utf8').includes('new-secret'))
 })
+
+// ── 5. v0.6.22 Regressions: Pinned failover sync, dual-window quotaSummary, & WinCred usage preservation ──
+
+test('v0.6.22 E2E: pinned session failover releases stale pin and syncs status/quotaForModel, exposes 5h quotaSummary, and preserves Windows system WinCred on agy usage --json', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-v0622-sync-'))
+  const futureReset = new Date(Date.now() + 4 * 3_600_000).toISOString()
+  const weeklyReset = new Date(Date.now() + 5 * 86_400_000).toISOString()
+
+  const quotaState = {
+    'at-a': {
+      groups: [{
+        displayName: 'Gemini Models',
+        buckets: [
+          { bucketId: 'g-wk', window: 'weekly', remainingFraction: 0.75, resetTime: weeklyReset },
+          { bucketId: 'g-5h', window: '5h', remainingFraction: 0, resetTime: futureReset },
+        ],
+      }],
+    },
+    'at-b': {
+      groups: [{
+        displayName: 'Gemini Models',
+        buckets: [
+          { bucketId: 'g-wk', window: 'weekly', remainingFraction: 0.87, resetTime: weeklyReset },
+          { bucketId: 'g-5h', window: '5h', remainingFraction: 0.52, resetTime: futureReset },
+        ],
+      }],
+    },
+  }
+
+  const runtime = new AntigravityRuntime({
+    platform: 'linux',
+    cloudCodeTransport: makeQuotaTransport(quotaState),
+    config: {
+      provider: 'antigravity',
+      displayName: 'Antigravity',
+      command: fakeAgy,
+      home,
+      accounts: [
+        { id: 'acc-a', displayName: 'Account A', home: '', enabled: true, env: {}, contextWindow: 0, visibleModels: [], priority: 1, weight: 1 },
+        { id: 'acc-b', displayName: 'Account B', home: '', enabled: true, env: {}, contextWindow: 0, visibleModels: [], priority: 2, weight: 1 },
+      ],
+      contextWindow: 0,
+      defaultEffort: 'high',
+      autoPatch: false,
+      patchScript: join(home, 'missing.py'),
+      maxLiveSessions: 8,
+      idleSessionTtlMs: 600_000,
+      parkSettleMs: 10,
+      keepAliveMs: 1_000,
+      longDecodeContinuations: 2,
+      warmup: false,
+      quotaTtlMs: 60_000,
+      promptCloak: false,
+      quotaSwitchThreshold: 5,
+    },
+    spawnAcp: (_argv, _cwd, env) => {
+      const acc = String(env?.HOME ?? '').includes('acc-a') ? 'acc-a' : 'acc-b'
+      return makeMockAcpChild((msg, send) => {
+        const sid = msg.params.sessionId
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `served-by-${acc}` } } } })
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      })
+    },
+    runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? '1.6.0' : '{}', stderr: '' }),
+    readImage: async () => ({ data: 'aW1n', mimeType: 'image/png' }),
+    canReadImages: () => true,
+    log: { info: () => undefined, warn: () => undefined },
+    onModelsChanged: () => undefined,
+  })
+  runtimes.push(runtime)
+
+  writeStoredCredentialFile(join(home, 'accounts', 'acc-a', 'gemini', 'agy'), makeOAuthBlob('a@example.com', 'at-a'), false, 'legacy')
+  writeStoredCredentialFile(join(home, 'accounts', 'acc-b', 'gemini', 'agy'), makeOAuthBlob('b@example.com', 'at-b'), false, 'legacy')
+  await runtime.refreshAccountEmails(true)
+
+  // 1) Dual-window quotaSummary surfaces both weekly (75%) and 5h bottleneck (0%)
+  const rowsBefore = runtime.accounts()
+  const rowA = rowsBefore.find(a => a.id === 'acc-a')
+  const rowB = rowsBefore.find(a => a.id === 'acc-b')
+  assert.equal(rowA?.quotaSummary?.gemini, 0.75)
+  assert.equal(rowA?.quotaSummary?.geminiShort, 0, 'exhausted 5h window must be exposed in quotaSummary.geminiShort')
+  assert.equal(rowB?.quotaSummary?.gemini, 0.87)
+  assert.equal(rowB?.quotaSummary?.geminiShort, 0.52)
+
+  // 2) Pin sess-sub to acc-a; a subagent failover must NOT release the main session's pin
+  const remote = new AntigravityRemote(makeFakeContext(), { runtime, settingsNs: 'dsh-llm-antigravity-acp' })
+  await remote.switchAccount({ accountId: 'acc-a', sessionId: 'sess-sub' })
+  let subOut = ''
+  for await (const chunk of runtime.stream({
+    model: 'gemini-3.8-flash',
+    sessionId: 'sess-sub',
+    purpose: 'subagent',
+    messages: [{ id: 's1', role: 'user', content: [{ type: 'text', text: 'sub task' }], source: { kind: 'user' } }],
+  })) {
+    if (chunk.type === 'text-delta') subOut += chunk.text
+  }
+  assert.equal(subOut, 'served-by-acc-b')
+  assert.equal(remote.status().pinnedSessions?.['sess-sub'], 'acc-a', 'subagent failover must not clear main session pin')
+
+  // 3) Pin sess-pin-fo to exhausted acc-a; main turn auto-switches to acc-b, releases stale pin, and updates status + quotaForModel immediately
+  await remote.switchAccount({ accountId: 'acc-a', sessionId: 'sess-pin-fo' })
+  assert.equal(remote.status().pinnedSessions?.['sess-pin-fo'], 'acc-a')
+  let mainOut = ''
+  for await (const chunk of runtime.stream({
+    model: 'gemini-3.8-flash',
+    sessionId: 'sess-pin-fo',
+    purpose: 'main',
+    messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'main task' }], source: { kind: 'user' } }],
+  })) {
+    if (chunk.type === 'text-delta') mainOut += chunk.text
+  }
+  assert.equal(mainOut, 'served-by-acc-b')
+  const afterStatus = remote.status()
+  assert.equal(afterStatus.pinnedSessions?.['sess-pin-fo'], undefined, 'stale pin to exhausted acc-a must be released once acc-b takes over')
+  assert.equal(afterStatus.sessionAccounts?.['sess-pin-fo'], 'acc-b', 'sessionAccounts must immediately reflect acc-b')
+  const pillSnap = await runtime.quotaForModel('gemini-3.8-flash', false, 'sess-pin-fo')
+  assert.equal(pillSnap.accountId, 'acc-b', 'quotaForModel must immediately report acc-b instead of stale pinned acc-a')
+
+  // 4) Windows system slot running `agy usage --json` does NOT inject SSH_CONNECTION (preserves WinCred),
+  //    while non-system isolated slot STILL receives SSH_CONNECTION + WSL_INTEROP.
+  const winEnvs = []
+  const winHome = mkdtempSync(join(tmpdir(), 'agy-win-usage-'))
+  const usageJson = JSON.stringify({
+    command: {
+      name: 'usage',
+      data: {
+        groups: [{
+          name: 'Gemini Models',
+          buckets: [{ id: 'g-wk', name: 'Weekly', window: 'weekly', remaining_fraction: 0.9, reset_time: weeklyReset }],
+        }],
+      },
+    },
+  })
+  const winReader = new QuotaReader(
+    () => 'agy.exe',
+    async (argv, _timeout, env) => {
+      winEnvs.push({ argv, env: { ...env } })
+      return { code: 0, stdout: usageJson, stderr: '' }
+    },
+    60_000,
+    undefined,
+    60_000,
+    60_000,
+    { version: () => '1.6.0', platform: 'win32' },
+  )
+  await winReader.readFor(
+    'default',
+    {},
+    true,
+    { id: 'default', label: 'This Mac', system: true, enabled: true, homeDir: winHome, geminiDir: winHome, appDir: join(winHome, 'agy'), workspace: winHome, logFile: join(winHome, 'acp.log'), contextWindow: 0, visibleModels: [], priority: 1, weight: 1, env: {} },
+    { cliOnlyQuota: true },
+  )
+  await winReader.readFor(
+    'acc-sub',
+    { USERPROFILE: join(winHome, 'sub'), WSL_INTEROP: 'dsh-isolated-slot' },
+    true,
+    { id: 'acc-sub', label: 'Sub', system: false, enabled: true, homeDir: join(winHome, 'sub'), geminiDir: join(winHome, 'sub'), appDir: join(winHome, 'sub', 'agy'), workspace: join(winHome, 'sub'), logFile: join(winHome, 'sub', 'acp.log'), contextWindow: 0, visibleModels: [], priority: 1, weight: 1, env: {} },
+    { cliOnlyQuota: true },
+  )
+  const sysCall = winEnvs.find(c => c.argv[1] === 'usage' && !c.env.WSL_INTEROP)
+  const subCall = winEnvs.find(c => c.argv[1] === 'usage' && c.env.WSL_INTEROP === 'dsh-isolated-slot')
+  assert.ok(sysCall, 'system slot invoked agy usage --json')
+  assert.equal(sysCall.env.SSH_CONNECTION, undefined, 'system slot on Windows must NOT set SSH_CONNECTION so WinCred is used')
+  assert.equal(sysCall.env.AGY_CLI_DISABLE_AUTO_UPDATE, '1')
+  assert.ok(subCall, 'isolated non-system slot invoked agy usage --json')
+  assert.ok(subCall.env.SSH_CONNECTION, 'non-system slot keeps nonInteractiveCliEnv isolation')
+})

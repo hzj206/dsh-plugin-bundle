@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path';
 import { SYSTEM_ACCOUNT_ID } from './accounts.js';
 import { AuthRejectedError, inspectCloudCodeAccount, parseTosSuspended, parseVerificationRequired, summarizeClaudeGptLabel, summarizeGeminiLabel, TosSuspendedError, VerificationRequiredError, } from './cloudcode.js';
 import { EFFORTS } from './config.js';
+import { hasFileSession } from './credential-files.js';
 import { cliHomeCredentialDir, slotHasLocalRefreshToken, syncSlotCredentialMirror } from './credential.js';
 import { GPT_OSS_CONTEXT_WINDOW, UNLOCKED_CONTEXT_WINDOW, usageCommand } from './preflight.js';
 import { classifyCliAuthPromptFromLog, delay, isInteractiveAuthPrompt, isPermanentAuthErrorText, nonInteractiveCliEnv, redactSecrets, Semaphore, } from './util.js';
@@ -496,6 +497,7 @@ export class QuotaReader {
     modelsTtlMs;
     transientAuthRetryDelayMs;
     version;
+    platform;
     /**
      * @param binary - returns the agy executable for CLI fallback.
      * @param run - helper command runner.
@@ -516,6 +518,7 @@ export class QuotaReader {
         this.modelsTtlMs = Math.max(0, options.modelsTtlMs ?? DEFAULT_MODELS_TTL_MS);
         this.transientAuthRetryDelayMs = Math.max(0, options.transientAuthRetryDelayMs ?? DEFAULT_TRANSIENT_AUTH_RETRY_DELAY_MS);
         this.version = options.version;
+        this.platform = options.platform ?? process.platform;
         this.cliSemaphore = new Semaphore(Math.max(1, options.maxCliConcurrency ?? DEFAULT_MAX_CLI_CONCURRENCY));
         this.loadDiskCache();
     }
@@ -871,7 +874,22 @@ export class QuotaReader {
             || (Date.now() - lastModelsAt >= this.modelsTtlMs));
         const usageArgv = usageCommand(binary, this.version?.());
         const isDedicatedUsage = usageArgv[1] === 'usage';
-        const probeEnv = nonInteractiveCliEnv(env);
+        // `agy >= 1.5.22` dedicated `usage --json` is already non-interactive and
+        // exits cleanly without opening a browser. On the Windows `system: true`
+        // slot, injecting `SSH_CONNECTION` would force `agy` off Windows Credential
+        // Manager onto a potentially stale `~/.gemini/antigravity-cli` token file;
+        // keep WinCred active for the system slot while preserving file-backed
+        // isolation on all non-system slots and legacy `-p /usage` calls.
+        const preserveWinCred = isDedicatedUsage
+            && layout?.system === true
+            && this.platform === 'win32'
+            && !hasFileSession(layout.homeDir, env);
+        const probeEnv = preserveWinCred
+            ? {
+                ...env,
+                ...(env.AGY_CLI_DISABLE_AUTO_UPDATE === undefined ? { AGY_CLI_DISABLE_AUTO_UPDATE: '1' } : {}),
+            }
+            : nonInteractiveCliEnv(env);
         const release = await this.cliSemaphore.acquire();
         try {
             // Run `usage` first and `models` sequentially afterwards so two `agy`

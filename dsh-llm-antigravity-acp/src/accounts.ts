@@ -192,12 +192,16 @@ export interface AccountStatus {
   authChannel?: LoginChannel
   /** Both Unified and legacy credentials exist in this account's own storage. */
   dualChannel?: boolean
-  /** Cached weekly remaining fraction per quota family (`0..1`) for quick composer display. */
+  /** Cached remaining fractions per quota family (`0..1`) for quick composer display. */
   quotaSummary?: {
     gemini?: number
     claude?: number
     argon?: number
     primary?: number
+    /** Active 5-hour / short-window remaining fraction per family when present and not paused/elapsed. */
+    geminiShort?: number
+    claudeShort?: number
+    argonShort?: number
   }
   /** True when Google requires browser verification for this account (403 VALIDATION_REQUIRED). */
   verificationRequired?: boolean

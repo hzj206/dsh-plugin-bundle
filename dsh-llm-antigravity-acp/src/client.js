@@ -3427,14 +3427,17 @@ window.__ModuleLoader__.load({
       const pinnedAccountId = props.sessionId && pinnedMap && typeof pinnedMap[props.sessionId] === 'string'
         ? pinnedMap[props.sessionId]
         : null
+      const hostSessionAccountId = props.sessionId && sessionAccountsMap && typeof sessionAccountsMap[props.sessionId] === 'string'
+        ? sessionAccountsMap[props.sessionId]
+        : null
       const currentAccountId = (quota && typeof quota.accountId === 'string' && quota.accountId.length > 0)
         ? quota.accountId
-        : pinnedAccountId
-          || (props.sessionId && sessionAccountsMap && typeof sessionAccountsMap[props.sessionId] === 'string' ? sessionAccountsMap[props.sessionId] : null)
+        : hostSessionAccountId || pinnedAccountId
       const currentAccountRow = currentAccountId
         ? statusAccounts.find((a) => a.id === currentAccountId) || null
         : null
       const isWinRuntime = runtimeStatus && runtimeStatus.platform === 'win32'
+      const autoResyncKeyRef = React.useRef(null)
 
       const statusSeqRef = React.useRef(0)
       const syncStatus = React.useCallback(() => {
@@ -3662,6 +3665,88 @@ window.__ModuleLoader__.load({
         }
       }, [active, selection && selection.model, refresh])
 
+      // Keep the pill in lockstep with automatic mid-turn account rotation/failover
+      // and turn completion using the host's in-memory status + cache (zero upstream storm).
+      React.useEffect(() => {
+        if (!active || !props.sessionId) return undefined
+        const listStore = props.sessions && props.sessions.list
+        if (!listStore || typeof listStore.subscribe !== 'function' || typeof listStore.getSnapshot !== 'function') {
+          return undefined
+        }
+        const readRunning = () => {
+          try {
+            const snap = listStore.getSnapshot()
+            const row = snap && snap.byId && snap.byId[props.sessionId]
+            return row ? row.running === true : false
+          } catch {
+            return false
+          }
+        }
+        let prevRunning = readRunning()
+        let syncTimer = null
+        let live = true
+        const clearSyncTimer = () => {
+          if (syncTimer !== null) {
+            clearTimeout(syncTimer)
+            syncTimer = null
+          }
+        }
+        const scheduleRunningSync = (delayMs) => {
+          clearSyncTimer()
+          syncTimer = setTimeout(() => {
+            syncTimer = null
+            if (!live || !readRunning()) return
+            if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+              syncStatus()
+            }
+            scheduleRunningSync(8000)
+          }, delayMs)
+        }
+        if (prevRunning) scheduleRunningSync(1200)
+        const onListChange = () => {
+          const nextRunning = readRunning()
+          if (nextRunning === prevRunning) return
+          prevRunning = nextRunning
+          lastActivityAtRef.current = Date.now()
+          if (nextRunning) {
+            scheduleRunningSync(1200)
+          } else {
+            clearSyncTimer()
+            void refresh(false)
+          }
+        }
+        const unsubscribe = listStore.subscribe(onListChange)
+        return () => {
+          live = false
+          clearSyncTimer()
+          if (typeof unsubscribe === 'function') unsubscribe()
+        }
+      }, [active, props.sessionId, props.sessions, syncStatus, refresh])
+
+      // When host status reports that this session is now served by a different
+      // account than the stale quota snapshot on screen (e.g. automatic failover
+      // or proactive 5% rotation), immediately resync the pill to the new account.
+      React.useEffect(() => {
+        if (!active || !hostSessionAccountId) return
+        const shownAccountId = quota && typeof quota.accountId === 'string' && quota.accountId.length > 0
+          ? quota.accountId
+          : null
+        if (shownAccountId === hostSessionAccountId) {
+          autoResyncKeyRef.current = null
+          return
+        }
+        if (!shownAccountId) return
+        const resyncKey = `${props.sessionId || ''}|${(selection && selection.model) || ''}|${hostSessionAccountId}`
+        if (autoResyncKeyRef.current === resyncKey) return
+        autoResyncKeyRef.current = resyncKey
+        const cachedForTarget = modelRef.current ? quotaCacheRef.current[`${modelRef.current}|${hostSessionAccountId}`] : null
+        if (cachedForTarget) {
+          setQuota(cachedForTarget)
+          setError(null)
+        }
+        void refresh(false)
+      }, [active, props.sessionId, selection && selection.model, hostSessionAccountId, quota && quota.accountId, refresh])
+
       React.useEffect(() => {
         if (!open) return undefined
         const onPointerDown = (e) => {
@@ -3748,25 +3833,57 @@ window.__ModuleLoader__.load({
           .filter(Boolean).join(' · ')
       const showPillAccountChip = statusAccounts.length >= 2 && typeof props.client.switchAccount === 'function'
       const showSessionAccountPanel = statusAccounts.length >= 1 && typeof props.client.switchAccount === 'function'
-      const summaryPctFor = (acc) => {
-        if (acc.id === currentAccountId && primary && Number.isFinite(primary.remainingFraction)) {
-          return primary.remainingFraction
-        }
-        const qs = acc.quotaSummary && typeof acc.quotaSummary === 'object' ? acc.quotaSummary : null
-        if (!qs) return null
-        if (modelFamily === 'claude') return typeof qs.claude === 'number' ? qs.claude : null
-        if (modelFamily === 'argon') {
-          if (typeof qs.argon === 'number') return qs.argon
-          if ((acc.subscriptionTier === 'ULTRA' || acc.argonSharedWithGemini === true) && typeof qs.gemini === 'number') return qs.gemini
-          return null
-        }
-        return typeof qs.gemini === 'number' ? qs.gemini : (typeof qs.primary === 'number' ? qs.primary : null)
-      }
       const rawBuckets = group ? group.buckets : []
       const buckets = sortBuckets(rawBuckets)
       const primary = rawBuckets.find(isWeeklyBucket) || rawBuckets[0]
       const short = buckets.find((b) => isShortBucket(b) && !bucketPaused(b))
       const secondary = primary ? buckets.filter((b) => b !== primary) : []
+      const summaryWindowFor = (acc) => {
+        let weekly = null
+        let shortFrac = null
+        if (acc.id === currentAccountId) {
+          if (primary && Number.isFinite(primary.remainingFraction)) weekly = primary.remainingFraction
+          if (short && Number.isFinite(short.remainingFraction)) shortFrac = short.remainingFraction
+        }
+        const qs = acc.quotaSummary && typeof acc.quotaSummary === 'object' ? acc.quotaSummary : null
+        if (qs) {
+          if (weekly === null) {
+            if (modelFamily === 'claude') {
+              if (typeof qs.claude === 'number') weekly = qs.claude
+            } else if (modelFamily === 'argon') {
+              if (typeof qs.argon === 'number') weekly = qs.argon
+              else if ((acc.subscriptionTier === 'ULTRA' || acc.argonSharedWithGemini === true) && typeof qs.gemini === 'number') weekly = qs.gemini
+            } else {
+              if (typeof qs.gemini === 'number') weekly = qs.gemini
+              else if (typeof qs.primary === 'number') weekly = qs.primary
+            }
+          }
+          if (shortFrac === null) {
+            if (modelFamily === 'claude') {
+              if (typeof qs.claudeShort === 'number') shortFrac = qs.claudeShort
+            } else if (modelFamily === 'argon') {
+              if (typeof qs.argonShort === 'number') shortFrac = qs.argonShort
+              else if ((acc.subscriptionTier === 'ULTRA' || acc.argonSharedWithGemini === true) && typeof qs.geminiShort === 'number') shortFrac = qs.geminiShort
+            } else {
+              if (typeof qs.geminiShort === 'number') shortFrac = qs.geminiShort
+            }
+          }
+        }
+        const shortCritical = shortFrac !== null && (
+          shortFrac <= 0.005
+          || (shortFrac < 0.15 && (weekly === null || shortFrac < weekly))
+        )
+        const familyCooldown = Array.isArray(acc.cooldowns)
+          ? acc.cooldowns.find((c) => {
+            if (!c || typeof c !== 'object') return false
+            if (c.family === modelFamily) return true
+            if (modelFamily === 'argon' && c.family === 'gemini' && (acc.subscriptionTier === 'ULTRA' || acc.argonSharedWithGemini === true)) return true
+            if (modelFamily === 'claude' && c.family === 'gpt-oss') return true
+            return false
+          }) || null
+          : null
+        return { weekly, shortFrac, shortCritical, familyCooldown }
+      }
       // Surface a critically low or exhausted 5-hour window right on the collapsed
       // pill so a 0%/<15% 5h bottleneck is never hidden behind a healthy weekly bar.
       const pillBucket = short && (
@@ -4069,7 +4186,9 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dsh-agy-session-switcher-head' },
               h('span', { className: 'dsh-agy-session-switcher-title' },
                 props.sessionId
-                  ? (pinnedAccountId ? t('Session account (pinned)', '当前会话账号（已指定）') : t('Session account', '当前会话账号'))
+                  ? (pinnedAccountId && (!currentAccountId || pinnedAccountId === currentAccountId)
+                    ? t('Session account (pinned)', '当前会话账号（已指定）')
+                    : t('Session account', '当前会话账号'))
                   : t('Default account', '默认账号')),
               pinnedAccountId && props.sessionId ? h('button', {
                 type: 'button',
@@ -4087,10 +4206,16 @@ window.__ModuleLoader__.load({
                 const canSelect = hasCred && !blocked
                 const rowTier = acc.subscriptionTier ? String(acc.subscriptionTier).toUpperCase() : ''
                 const rowTierCls = compactTierClass(rowTier)
-                const frac = summaryPctFor(acc)
+                const win = summaryWindowFor(acc)
+                const frac = win.weekly
                 const isSwitchingThis = switchingId === acc.id
                 const displayName = accountTitle(acc)
                 const rowSubtitle = acc.email && acc.email !== displayName ? acc.email : ''
+                const quotaTip = [
+                  win.weekly !== null ? `${t('Wk', '周')} ${pct(win.weekly)}` : '',
+                  win.shortFrac !== null ? `${t('5h', '5小时')} ${pct(win.shortFrac)}` : '',
+                  win.familyCooldown ? t('Cooling down', '冷却中') : '',
+                ].filter(Boolean).join(' · ')
                 return h('button', {
                   key: acc.id,
                   type: 'button',
@@ -4100,7 +4225,7 @@ window.__ModuleLoader__.load({
                   'data-agy-pill-account-selected': isSelected ? 'true' : 'false',
                   disabled: !canSelect || switchingId !== null,
                   style: statusAccounts.length < 2 && isSelected ? { cursor: 'default' } : undefined,
-                  title: [displayName, rowSubtitle, acc.subscriptionName || rowTier, hasAuthError ? acc.authError : ''].filter(Boolean).join(' · '),
+                  title: [displayName, rowSubtitle, acc.subscriptionName || rowTier, quotaTip, hasAuthError ? acc.authError : ''].filter(Boolean).join(' · '),
                   onClick: () => {
                     if (!canSelect) return
                     if (isSelected && (pinnedAccountId === acc.id || statusAccounts.length < 2)) return
@@ -4121,9 +4246,17 @@ window.__ModuleLoader__.load({
                           ? h('span', { 'data-agy-pill-auth-expired': 'true', className: 'dsh-agy-acc-status-warn' }, t('Expired', '凭据失效'))
                           : !hasCred
                             ? h('span', { className: 'dsh-agy-acc-status-muted' }, t('Signed out', '未登录'))
-                            : frac !== null
-                              ? h('span', { className: frac < 0.15 ? 'dsh-agy-acc-pct-low' : 'dsh-agy-acc-pct' }, pct(frac))
-                              : null))
+                            : win.shortCritical
+                              ? h('span', {
+                                className: 'dsh-agy-acc-pct-low',
+                                'data-agy-acc-bottleneck': '5h',
+                              }, `5h ${pct(win.shortFrac)}`)
+                              : frac !== null
+                                ? h('span', {
+                                  className: (frac < 0.15 || win.familyCooldown) ? 'dsh-agy-acc-pct-low' : 'dsh-agy-acc-pct',
+                                  ...(win.familyCooldown ? { 'data-agy-acc-cooldown': 'true' } : {}),
+                                }, pct(frac))
+                                : null))
               })),
             statusAccounts.length === 1 ? h('div', {
               'data-agy-single-account-hint': 'true',
@@ -4764,7 +4897,12 @@ window.__ModuleLoader__.load({
             name: 'conversation.input.right',
             id: 'antigravity-acp-quota',
             order: 1001,
-            inject: (sessionId) => ({ store: scope.modelDirectories.directoryFor(sessionId).store, client, sessionId }),
+            inject: (sessionId) => ({
+              store: scope.modelDirectories.directoryFor(sessionId).store,
+              client,
+              sessionId,
+              sessions: scope.sessions || (typeof scope.get === 'function' ? scope.get('sessions') : undefined),
+            }),
           }, QuotaPill)), 'antigravity-acp: quota pill')
           scope.effect(() => scope.slots.inject('conversation.input.model.parameters', () => scope.slots.register({
             name: 'conversation.input.model.parameters',

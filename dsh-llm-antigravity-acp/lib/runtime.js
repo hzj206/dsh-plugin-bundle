@@ -26,7 +26,7 @@ import { labeled } from './labels.js';
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.js';
 import { McpBridge } from './mcp-bridge.js';
 import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW, loginArgs, prepareHome, presetContextWindowFor, readVersion, resolveAgyBinary, supportsUnifiedLogin, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, } from './preflight.js';
-import { blockingExhaustedBucket, effectiveRemainingFraction, groupKindOf, isWeeklyBucket, QUOTA_EXHAUSTED_FRACTION, QuotaReader, resolveModelQuota, } from './quota.js';
+import { blockingExhaustedBucket, effectiveRemainingFraction, groupKindOf, isBucketActive, isShortBucket, isWeeklyBucket, QUOTA_EXHAUSTED_FRACTION, QuotaReader, resolveModelQuota, } from './quota.js';
 import { AUTO_WARMUP_SCAN_INTERVAL_MS, AUTO_WARMUP_STEP_DELAY_MS, AUTO_WARMUP_STEP_JITTER_MS, collectWeeklyWarmupBuckets, MANUAL_WARMUP_ACCOUNT_CONCURRENCY, MANUAL_WARMUP_BUCKET_DELAY_MS, pendingWeeklyWarmupFamilies, pickWarmupModelForGroup, WARMUP_POST_REFRESH_DELAY_MS, warmupAccountKey, WarmupHistoryStore, } from './warmup.js';
 import { RouteHealth } from './route-health.js';
 import { RunFingerprintCache } from './run-fingerprint.js';
@@ -233,6 +233,7 @@ export class AntigravityRuntime {
         }, this.runCmd, host.config.quotaTtlMs, host.cloudCodeTransport, undefined, undefined, {
             cacheFile: join(this.primaryHome, 'quota-cache.json'),
             version: () => this.primaryPreflight()?.version,
+            platform: this.platform,
         });
         for (const slot of this.slots.values()) {
             const persistedSnap = this.quota.peekFor(slot.layout.id);
@@ -1128,14 +1129,16 @@ export class AntigravityRuntime {
     }
     collectSessionAccounts() {
         const out = {};
+        // Explicit pins seed idle sessions, while a live main conversation's actual
+        // serving account always wins (e.g. mid-turn failover off an exhausted pin).
+        for (const [sid, entry] of this.sessionAccountPins.entries()) {
+            if (this.slots.has(entry.accountId))
+                out[sid] = entry.accountId;
+        }
         for (const conv of this.conversations.values()) {
             if (conv.purpose === MAIN_PURPOSE && conv.dshSessionId !== undefined && conv.accountId !== undefined && this.slots.has(conv.accountId)) {
                 out[conv.dshSessionId] = conv.accountId;
             }
-        }
-        for (const [sid, entry] of this.sessionAccountPins.entries()) {
-            if (this.slots.has(entry.accountId))
-                out[sid] = entry.accountId;
         }
         return out;
     }
@@ -1319,12 +1322,24 @@ export class AntigravityRuntime {
      * @param sessionId - DSH session that owns the conversation being described.
      * @returns the account layout, or undefined when no account serves the model.
      */
+    liveMainConversationAccount(sessionId) {
+        if (sessionId === undefined || sessionId.length === 0)
+            return undefined;
+        for (const conv of this.conversations.values()) {
+            if (conv.dshSessionId === sessionId && conv.purpose === MAIN_PURPOSE && conv.accountId !== undefined && this.slots.has(conv.accountId)) {
+                return conv.accountId;
+            }
+        }
+        return undefined;
+    }
     accountForModel(model, sessionId) {
-        // Explicit per-session pin always owns this conversation's quota pill so the
-        // user sees that exact account's numbers (and truthful entitlement notice if
-        // the pinned account does not offer the currently chosen model).
+        // Explicit per-session pin owns this conversation's quota pill so the user
+        // sees that exact account's numbers (and truthful entitlement notice if the
+        // pinned account does not offer the currently chosen model), UNLESS the live
+        // conversation has already failed over to a different serving account.
+        const liveAccountId = this.liveMainConversationAccount(sessionId);
         const pinnedId = sessionId !== undefined ? this.sessionAccountPins.get(sessionId)?.accountId : undefined;
-        if (pinnedId !== undefined) {
+        if (pinnedId !== undefined && (liveAccountId === undefined || liveAccountId === pinnedId)) {
             const pinnedSlot = this.slots.get(pinnedId);
             if (pinnedSlot !== undefined)
                 return pinnedSlot.layout;
@@ -1353,21 +1368,21 @@ export class AntigravityRuntime {
         return this.pool.list().find(layout => layout.enabled && this.servesModel(layout.id, model));
     }
     /**
-     * Account bound to the main conversation of one DSH session (explicit pin,
-     * live conversation binding, or persisted session index).
+     * Account bound to the main conversation of one DSH session (live conversation
+     * binding first so active failovers are never masked, then explicit pin, then
+     * persisted session index).
      * @param sessionId - DSH session id.
      * @returns the account key, or undefined when unbound.
      */
     sessionAccount(sessionId) {
         if (sessionId === undefined || sessionId.length === 0)
             return undefined;
+        const live = this.liveMainConversationAccount(sessionId);
+        if (live !== undefined)
+            return live;
         const pinned = this.sessionAccountPins.get(sessionId)?.accountId;
         if (pinned !== undefined && this.slots.has(pinned))
             return pinned;
-        for (const conv of this.conversations.values()) {
-            if (conv.dshSessionId === sessionId && conv.purpose === MAIN_PURPOSE && conv.accountId !== undefined)
-                return conv.accountId;
-        }
         const persisted = this.sessions.get(sessionId)?.accountId;
         if (persisted !== undefined && this.slots.has(persisted))
             return persisted;
@@ -1446,16 +1461,27 @@ export class AntigravityRuntime {
             const cachedQuota = this.quota.peekFor(layout.id);
             let quotaSummary;
             if (cachedQuota?.status === 'ok' && cachedQuota.groups.length > 0) {
+                const summaryNow = Date.now();
                 const pickWeekly = (kind) => {
-                    const g = cachedQuota.groups.find(entry => entry.kind === kind);
+                    const g = cachedQuota.groups.find(entry => groupKindOf(entry) === kind);
                     if (g === undefined)
                         return undefined;
                     const b = g.buckets.find(item => isWeeklyBucket(item) && !item.disabled) ?? g.buckets.find(item => !item.disabled);
                     return b !== undefined && Number.isFinite(b.remainingFraction) ? b.remainingFraction : undefined;
                 };
+                const pickShort = (kind) => {
+                    const g = cachedQuota.groups.find(entry => groupKindOf(entry) === kind);
+                    if (g === undefined)
+                        return undefined;
+                    const b = g.buckets.find(item => isShortBucket(item) && isBucketActive(item, summaryNow));
+                    return b !== undefined && Number.isFinite(b.remainingFraction) ? b.remainingFraction : undefined;
+                };
                 const gemini = pickWeekly('gemini');
                 const claude = pickWeekly('claude');
                 const argon = pickWeekly('argon');
+                const geminiShort = pickShort('gemini');
+                const claudeShort = pickShort('claude');
+                const argonShort = pickShort('argon');
                 const primary = gemini ?? claude ?? argon;
                 if (primary !== undefined || gemini !== undefined || claude !== undefined || argon !== undefined) {
                     quotaSummary = {
@@ -1463,6 +1489,9 @@ export class AntigravityRuntime {
                         ...(claude !== undefined ? { claude } : {}),
                         ...(argon !== undefined ? { argon } : {}),
                         ...(primary !== undefined ? { primary } : {}),
+                        ...(geminiShort !== undefined ? { geminiShort } : {}),
+                        ...(claudeShort !== undefined ? { claudeShort } : {}),
+                        ...(argonShort !== undefined ? { argonShort } : {}),
                     };
                 }
             }
@@ -1893,11 +1922,29 @@ export class AntigravityRuntime {
                 if (layout === undefined)
                     throw this.poolExhausted(family, attempted, options.model, cooldownKey);
                 const slot = this.slotFor(layout.id);
+                let releasedStalePin = false;
+                const releaseStalePinIfSwitched = () => {
+                    if (releasedStalePin
+                        || purpose !== MAIN_PURPOSE
+                        || options.sessionId === undefined
+                        || pinnedId === undefined
+                        || layout.id === pinnedId) {
+                        return;
+                    }
+                    releasedStalePin = true;
+                    if (this.sessionAccountPins.get(options.sessionId)?.accountId === pinnedId) {
+                        this.sessionAccountPins.delete(options.sessionId);
+                        writeSessionAccountPins(this.sessionAccountsFile, this.sessionAccountPins);
+                        this.host.log.info(`antigravity-acp: session "${options.sessionId}" failed over from pinned "${pinnedId}" to "${layout.id}"; released stale session pin`);
+                    }
+                };
                 try {
                     for await (const chunk of this.attempt(conv, slot, options)) {
                         emitted = true;
+                        releaseStalePinIfSwitched();
                         yield chunk;
                     }
+                    releaseStalePinIfSwitched();
                     return;
                 }
                 catch (error) {

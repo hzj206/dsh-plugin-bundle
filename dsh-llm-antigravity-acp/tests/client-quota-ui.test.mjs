@@ -4191,3 +4191,147 @@ test('SettingsCard & AccountsPanel render Tier 1/2 controls: Quota rotation, Wee
   assert.equal(findOne(view.tree, (n) => n.props && n.props['data-agy-warmup-btn'] === 'default'), null)
   view.unmount()
 })
+
+test('QuotaPill (v0.6.22) surfaces 5h 0% bottlenecks on switcher rows and syncs immediately when a turn auto-switches accounts', async () => {
+  let running = false
+  const listSubs = new Set()
+  const sessionsMock = {
+    list: {
+      getSnapshot: () => ({ byId: { 'sess-auto-sync': { id: 'sess-auto-sync', running } } }),
+      subscribe: (cb) => {
+        listSubs.add(cb)
+        return () => listSubs.delete(cb)
+      },
+    },
+  }
+  const setRunning = (next) => {
+    running = next
+    for (const cb of [...listSubs]) cb()
+  }
+
+  let activeServingId = 'acc-a'
+  let pinned = { 'sess-auto-sync': 'acc-a' }
+  const makeStatus = () => ({
+    state: 'ready',
+    version: '1.6.0',
+    platform: 'win32',
+    contextWindow: 1_048_576,
+    configuredContextWindow: 0,
+    defaultEffort: 'high',
+    longDecodeContinuations: 3,
+    pinnedSessions: { ...pinned },
+    sessionAccounts: { 'sess-auto-sync': activeServingId },
+    accounts: [
+      {
+        id: 'acc-a',
+        label: 'Account A',
+        email: 'a@example.com',
+        system: false,
+        enabled: true,
+        hasRefreshToken: true,
+        subscriptionTier: 'PRO',
+        subscriptionName: 'Google AI Pro',
+        quotaSummary: { gemini: 0.75, geminiShort: 0, primary: 0.75 },
+      },
+      {
+        id: 'acc-b',
+        label: 'Huangzejian (副号)',
+        email: 'b@example.com',
+        system: false,
+        enabled: true,
+        hasRefreshToken: true,
+        subscriptionTier: 'PRO',
+        subscriptionName: 'Google AI Pro',
+        quotaSummary: { gemini: 0.87, geminiShort: 0.52, primary: 0.87 },
+      },
+    ],
+  })
+  const makeQuota = () => (activeServingId === 'acc-a'
+    ? {
+        status: 'ok',
+        model: 'gemini-4-neon',
+        accountId: 'acc-a',
+        accountLabel: 'Account A',
+        subscriptionTier: 'PRO',
+        subscriptionName: 'Google AI Pro',
+        updatedAt: new Date(FIXED_NOW).toISOString(),
+        groups: [{
+          kind: 'gemini',
+          name: 'Gemini',
+          description: '',
+          buckets: [
+            { id: 'g-wk', name: 'Weekly', window: 'weekly', remainingFraction: 0.75, resetTime: isoAfterHours(48) },
+            { id: 'g-5h', name: '5-hour', window: '5h', remainingFraction: 0, resetTime: isoAfterHours(3) },
+          ],
+        }],
+      }
+    : {
+        status: 'ok',
+        model: 'gemini-4-neon',
+        accountId: 'acc-b',
+        accountLabel: 'Huangzejian (副号)',
+        subscriptionTier: 'PRO',
+        subscriptionName: 'Google AI Pro',
+        updatedAt: new Date(FIXED_NOW).toISOString(),
+        groups: [{
+          kind: 'gemini',
+          name: 'Gemini',
+          description: '',
+          buckets: [
+            { id: 'g-wk', name: 'Weekly', window: 'weekly', remainingFraction: 0.87, resetTime: isoAfterHours(84) },
+            { id: 'g-5h', name: '5-hour', window: '5h', remainingFraction: 0.52, resetTime: isoAfterHours(4) },
+          ],
+        }],
+      })
+
+  const { registered, mount, intervals, store } = loadClientPlugin({
+    language: 'zh-CN',
+    sessions: sessionsMock,
+    remoteService: {
+      status: async () => makeStatus(),
+      quota: async () => makeQuota(),
+      switchAccount: async () => makeStatus(),
+    },
+  })
+  store.setCurrent({ provider: 'antigravity', model: 'gemini-4-neon' })
+
+  const slot = registered.get('conversation.input.right')
+  const view = mount(slot.Component, slot.meta.inject('sess-auto-sync'))
+  await flush()
+
+  // Initial mount: acc-a is shown with 5h 0% bottleneck, and only 1 poll interval exists
+  assert.equal(intervals.size, 1, 'turn watcher must not add extra background setIntervals')
+  const pillBefore = findOne(view.tree, (n) => n.tag === 'button')
+  assert.match(textOf(pillBefore), /5 小时 0%/)
+  assert.match(textOf(pillBefore), /Account A/)
+
+  // Open popover and verify switcher row shows red `5h 0%` instead of misleading healthy `75%`
+  pillBefore.props.onClick()
+  await flush()
+  const rowA = findOne(view.tree, (n) => n.props && n.props['data-agy-pill-switch-account'] === 'acc-a')
+  const rowB = findOne(view.tree, (n) => n.props && n.props['data-agy-pill-switch-account'] === 'acc-b')
+  assert.ok(rowA && rowB)
+  const bottleneckA = findOne(rowA, (n) => n.props && n.props['data-agy-acc-bottleneck'] === '5h')
+  assert.ok(bottleneckA, 'exhausted 5h account row must show 5h bottleneck badge')
+  assert.equal(textOf(bottleneckA), '5h 0%')
+  assert.match(rowA.props.title, /周 75% · 5小时 0%/)
+  assert.match(textOf(rowB), /87%/)
+
+  // Simulate turn starting -> backend auto-fails-over to acc-b and releases stale pin -> turn finishes
+  setRunning(true)
+  activeServingId = 'acc-b'
+  pinned = {}
+  setRunning(false)
+  await flush()
+  await flush()
+
+  // Pill & popover immediately reflect acc-b WITHOUT waiting 5 minutes or clicking Refresh!
+  const pillAfter = findOne(view.tree, (n) => n.tag === 'button')
+  assert.match(textOf(pillAfter), /周 87%/)
+  assert.match(textOf(pillAfter), /Huangzejian \(副号\)/)
+  const rowBAfter = findOne(view.tree, (n) => n.props && n.props['data-agy-pill-switch-account'] === 'acc-b')
+  assert.equal(rowBAfter?.props['data-agy-pill-account-selected'], 'true', 'acc-b must now be selected in switcher')
+  assert.equal(findOne(view.tree, (n) => n.props && n.props['data-agy-session-unpin'] === 'true'), null, 'stale pin header clears after failover')
+  assert.equal(intervals.size, 1, 'no extra intervals leaked')
+  view.unmount()
+})
